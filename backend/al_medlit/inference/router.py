@@ -7,6 +7,7 @@ from al_medlit.auth.tenancy import (
     assert_document_resource_access,
     assert_project_member,
     assert_task_assigned,
+    get_project_scoped_resource,
     has_assignment_bypass,
     lock_document_resource_for_mutation,
     lock_project_member_for_mutation,
@@ -31,7 +32,6 @@ from al_medlit.inference.schemas import (
     PredictionReviewRead,
 )
 from al_medlit.model_artifacts.service import artifact_package_access_restrictions
-from al_medlit.training.compute_profiles import get_compute_profile
 from al_medlit.training.models import ComputeProfile, ModelCheckpoint
 from al_medlit.workspace.capability_dependencies import enforce_capability
 
@@ -176,8 +176,14 @@ def launch_inference_run(
         min_role="trainer",
     )
     enforce_capability(db, project_id=project_id, key="inference")
-    profile = get_compute_profile(db, payload.compute_profile_id)
-    if profile.project_id == project_id and profile.backend == "ssh_slurm":
+    profile = get_project_scoped_resource(
+        db,
+        ComputeProfile,
+        payload.compute_profile_id,
+        project_id=project_id,
+        detail="Compute profile not found in project",
+    )
+    if profile.backend == "ssh_slurm":
         enforce_capability(db, project_id=project_id, key="hpc_training")
     checkpoint = db.get(ModelCheckpoint, payload.checkpoint_id)
     _require_checkpoint_execution_access(

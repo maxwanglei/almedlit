@@ -12,6 +12,7 @@ from al_medlit.annotation.models import Annotation
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import (
     assert_project_member,
+    get_project_scoped_resource,
     has_assignment_bypass,
     resource_access_clause,
 )
@@ -383,8 +384,14 @@ def launch_inference_run(
             or retention.purged_at is not None
         ):
             raise ValidationError("Model package is archived or unavailable")
-    profile = db.get(ComputeProfile, data.compute_profile_id)
-    if profile is None or profile.project_id != project_id or profile.status != "active":
+    profile = get_project_scoped_resource(
+        db,
+        ComputeProfile,
+        data.compute_profile_id,
+        project_id=project_id,
+        detail="Compute profile not found in project",
+    )
+    if profile.status != "active":
         raise ValidationError("Compute profile is not active in project")
     if profile.backend == "local" and not synthetic_smoke:
         from al_medlit.training.model_types.catalog import get_builtin_model_descriptor

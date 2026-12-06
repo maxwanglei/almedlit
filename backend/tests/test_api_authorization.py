@@ -1275,3 +1275,554 @@ def test_feedback_set_enforces_role_and_run_state_guards(client, db):
         run_after = db.get(models.FeedbackRun, rule_run_id)
         assert run_after.status == blocked_status
         assert run_after.output_feedback_set_version_id is None
+
+
+def test_co_learning_endpoints_hide_foreign_and_nonexistent_references_uniformly(client, db):
+    from al_medlit.annotation.models import AnnotationCorrection
+    from al_medlit.auth.models import User
+    from al_medlit.co_learning.error_guideline_learning import service as co_service
+    from al_medlit.co_learning.error_guideline_learning.schemas import ErrorPatternCreate
+    from al_medlit.workspace import capability_service
+
+    headers, resources = _create_tenant_fixture(db)
+    owner_a = db.query(User).filter(User.username == "authz-owner-a").one()
+    owner_b = db.query(User).filter(User.username == "authz-owner-b").one()
+    capability_service.set_capability(
+        db,
+        resources.workspace_a_id,
+        preset="full",
+        actor_user_id=owner_a.id,
+    )
+
+    pattern_a = co_service.create_error_pattern(
+        db,
+        ErrorPatternCreate(
+            project_id=resources.project_a_id,
+            task_type="entity",
+            error_type="boundary_error",
+            description="Project A pattern",
+        ),
+    )
+    pattern_b = co_service.create_error_pattern(
+        db,
+        ErrorPatternCreate(
+            project_id=resources.project_b_id,
+            task_type="entity",
+            error_type="boundary_error",
+            description="Project B pattern",
+        ),
+    )
+    atom_a = co_service.draft_guideline_atom(db, pattern_a.id, manager_id=owner_a.username)
+    atom_b = co_service.draft_guideline_atom(db, pattern_b.id, manager_id=owner_b.username)
+    correction_a = AnnotationCorrection(
+        project_id=resources.project_a_id,
+        document_id=resources.document_a_id,
+        original_annotation_id=resources.annotation_a_id,
+        created_by_user_id=owner_a.id,
+    )
+    correction_b = AnnotationCorrection(
+        project_id=resources.project_b_id,
+        document_id=resources.document_b_id,
+        original_annotation_id=resources.annotation_b_id,
+        created_by_user_id=owner_b.id,
+    )
+    db.add_all([correction_a, correction_b])
+    db.commit()
+
+    # 1. POST /training-actions: project_id authorized first (403); child IDs scoped -> 404.
+    for candidate_atom_id in (atom_b.id, 999999):
+        unauth = client.post(
+            "/api/co-learning/error-guideline/training-actions",
+            json={
+                "project_id": resources.project_b_id,
+                "guideline_atom_id": candidate_atom_id,
+                "action_type": "add_hard_examples",
+                "target_model": "bert_ner",
+            },
+            headers=headers.owner_a,
+        )
+        assert unauth.status_code == 403, unauth.text
+
+    foreign_pat = client.post(
+        "/api/co-learning/error-guideline/training-actions",
+        json={
+            "project_id": resources.project_a_id,
+            "error_pattern_id": pattern_b.id,
+            "action_type": "add_hard_examples",
+            "target_model": "bert_ner",
+        },
+        headers=headers.owner_a,
+    )
+    missing_pat = client.post(
+        "/api/co-learning/error-guideline/training-actions",
+        json={
+            "project_id": resources.project_a_id,
+            "error_pattern_id": 999999,
+            "action_type": "add_hard_examples",
+            "target_model": "bert_ner",
+        },
+        headers=headers.owner_a,
+    )
+    assert foreign_pat.status_code == 404, foreign_pat.text
+    assert missing_pat.status_code == 404, missing_pat.text
+    assert foreign_pat.json() == missing_pat.json()
+
+    foreign_atom = client.post(
+        "/api/co-learning/error-guideline/training-actions",
+        json={
+            "project_id": resources.project_a_id,
+            "guideline_atom_id": atom_b.id,
+            "action_type": "add_hard_examples",
+            "target_model": "bert_ner",
+        },
+        headers=headers.owner_a,
+    )
+    missing_atom = client.post(
+        "/api/co-learning/error-guideline/training-actions",
+        json={
+            "project_id": resources.project_a_id,
+            "guideline_atom_id": 999999,
+            "action_type": "add_hard_examples",
+            "target_model": "bert_ner",
+        },
+        headers=headers.owner_a,
+    )
+    assert foreign_atom.status_code == 404, foreign_atom.text
+    assert missing_atom.status_code == 404, missing_atom.text
+    assert foreign_atom.json() == missing_atom.json()
+
+    valid_action = client.post(
+        "/api/co-learning/error-guideline/training-actions",
+        json={
+            "project_id": resources.project_a_id,
+            "error_pattern_id": pattern_a.id,
+            "guideline_atom_id": atom_a.id,
+            "action_type": "add_hard_examples",
+            "target_model": "bert_ner",
+        },
+        headers=headers.owner_a,
+    )
+    assert valid_action.status_code == 200, valid_action.text
+
+    # 2. POST /micro-question-templates with project_id set: project auth first, atom scoped -> 404.
+    for candidate_atom_id in (atom_b.id, 999999):
+        unauth_mq = client.post(
+            "/api/co-learning/error-guideline/micro-question-templates",
+            json={
+                "project_id": resources.project_b_id,
+                "guideline_atom_id": candidate_atom_id,
+                "error_type": "boundary_error",
+                "question_text": "Probe?",
+            },
+            headers=headers.owner_a,
+        )
+        assert unauth_mq.status_code == 403, unauth_mq.text
+
+    foreign_mq = client.post(
+        "/api/co-learning/error-guideline/micro-question-templates",
+        json={
+            "project_id": resources.project_a_id,
+            "guideline_atom_id": atom_b.id,
+            "error_type": "boundary_error",
+            "question_text": "Probe?",
+        },
+        headers=headers.owner_a,
+    )
+    missing_mq = client.post(
+        "/api/co-learning/error-guideline/micro-question-templates",
+        json={
+            "project_id": resources.project_a_id,
+            "guideline_atom_id": 999999,
+            "error_type": "boundary_error",
+            "question_text": "Probe?",
+        },
+        headers=headers.owner_a,
+    )
+    assert foreign_mq.status_code == 404, foreign_mq.text
+    assert missing_mq.status_code == 404, missing_mq.text
+    assert foreign_mq.json() == missing_mq.json()
+
+    # 3. POST /micro-question-templates with project_id=None + guideline_atom_id: uniform 404.
+    for caller in (headers.owner_a, headers.member_a):
+        null_proj_foreign = client.post(
+            "/api/co-learning/error-guideline/micro-question-templates",
+            json={
+                "project_id": None,
+                "guideline_atom_id": atom_b.id,
+                "error_type": "boundary_error",
+                "question_text": "Probe?",
+            },
+            headers=caller,
+        )
+        null_proj_missing = client.post(
+            "/api/co-learning/error-guideline/micro-question-templates",
+            json={
+                "project_id": None,
+                "guideline_atom_id": 999999,
+                "error_type": "boundary_error",
+                "question_text": "Probe?",
+            },
+            headers=caller,
+        )
+        assert null_proj_foreign.status_code == 404, null_proj_foreign.text
+        assert null_proj_missing.status_code == 404, null_proj_missing.text
+        assert null_proj_foreign.json() == null_proj_missing.json()
+
+    # Same-workspace non-manager still gets 403; manager succeeds and derives project_id.
+    assert (
+        client.post(
+            "/api/co-learning/error-guideline/micro-question-templates",
+            json={
+                "project_id": None,
+                "guideline_atom_id": atom_a.id,
+                "error_type": "boundary_error",
+                "question_text": "Member probe?",
+            },
+            headers=headers.member_a,
+        ).status_code
+        == 403
+    )
+    derived_mq = client.post(
+        "/api/co-learning/error-guideline/micro-question-templates",
+        json={
+            "project_id": None,
+            "guideline_atom_id": atom_a.id,
+            "error_type": "boundary_error",
+            "question_text": "Derived project?",
+        },
+        headers=headers.owner_a,
+    )
+    assert derived_mq.status_code == 200, derived_mq.text
+    assert derived_mq.json()["project_id"] == resources.project_a_id
+
+    # Global template (project_id=None, guideline_atom_id=None) requires superuser.
+    assert (
+        client.post(
+            "/api/co-learning/error-guideline/micro-question-templates",
+            json={
+                "project_id": None,
+                "guideline_atom_id": None,
+                "error_type": "boundary_error",
+                "question_text": "Global non-root?",
+            },
+            headers=headers.owner_a,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/co-learning/error-guideline/micro-question-templates",
+            json={
+                "project_id": None,
+                "guideline_atom_id": None,
+                "error_type": "boundary_error",
+                "question_text": "Global root?",
+            },
+            headers=headers.superuser,
+        ).status_code
+        == 200
+    )
+
+    # 4. Sibling ID-addressed endpoints in co_learning also hide foreign IDs as 404.
+    for path_template, foreign_id, own_id, body in (
+        (
+            "/api/co-learning/error-guideline/patterns/from-correction/{id}",
+            correction_b.id,
+            correction_a.id,
+            None,
+        ),
+        (
+            "/api/co-learning/error-guideline/patterns/{id}/draft-guideline-atom",
+            pattern_b.id,
+            pattern_a.id,
+            {"use_llm": False},
+        ),
+        (
+            "/api/co-learning/error-guideline/guideline-atoms/{id}/approve",
+            atom_b.id,
+            atom_a.id,
+            {"approved_by": "ignored"},
+        ),
+    ):
+        foreign_resp = client.post(
+            path_template.format(id=foreign_id),
+            json=body,
+            headers=headers.owner_a,
+        )
+        missing_resp = client.post(
+            path_template.format(id=999999),
+            json=body,
+            headers=headers.owner_a,
+        )
+        assert foreign_resp.status_code == 404, (path_template, foreign_resp.text)
+        assert missing_resp.status_code == 404, (path_template, missing_resp.text)
+        assert foreign_resp.json() == missing_resp.json()
+
+        # Same-workspace annotator remains 403 on own project's record.
+        own_member_resp = client.post(
+            path_template.format(id=own_id),
+            json=body,
+            headers=headers.member_a,
+        )
+        assert own_member_resp.status_code == 403, (path_template, own_member_resp.text)
+
+
+def test_lineage_endpoints_hide_foreign_resources_as_404(client, db, tmp_path):
+    from al_medlit.auth.models import User
+    from al_medlit.core.storage import LocalObjectStorage
+    from al_medlit.corpus.models import Document
+    from al_medlit.lineage.models import AnnotationSet, LineageArtifact
+    from al_medlit.lineage.schemas import CorpusSnapshotCreate, CorpusSnapshotDocumentCreate
+    from al_medlit.lineage.service import freeze_corpus_snapshot
+    from al_medlit.workspace import capability_service
+
+    headers, resources = _create_tenant_fixture(db)
+    owner_a = db.query(User).filter(User.username == "authz-owner-a").one()
+    owner_b = db.query(User).filter(User.username == "authz-owner-b").one()
+    capability_service.set_capability(
+        db,
+        resources.workspace_a_id,
+        preset="full",
+        actor_user_id=owner_a.id,
+    )
+
+    storage = LocalObjectStorage(tmp_path)
+    doc_a = db.get(Document, resources.document_a_id)
+    doc_b = db.get(Document, resources.document_b_id)
+    struct_a = doc_a.active_structure_version
+    struct_b = doc_b.active_structure_version
+
+    snapshot_a = freeze_corpus_snapshot(
+        db,
+        storage,
+        project_id=resources.project_a_id,
+        data=CorpusSnapshotCreate(
+            name="snapshot-a",
+            documents=[
+                CorpusSnapshotDocumentCreate(
+                    document_id=doc_a.id,
+                    structure_version_id=struct_a.id,
+                    group_key=str(doc_a.id),
+                    source_hash=struct_a.source_hash,
+                )
+            ],
+        ),
+        actor_user_id=owner_a.id,
+    )
+    snapshot_b = freeze_corpus_snapshot(
+        db,
+        storage,
+        project_id=resources.project_b_id,
+        data=CorpusSnapshotCreate(
+            name="snapshot-b",
+            documents=[
+                CorpusSnapshotDocumentCreate(
+                    document_id=doc_b.id,
+                    structure_version_id=struct_b.id,
+                    group_key=str(doc_b.id),
+                    source_hash=struct_b.source_hash,
+                )
+            ],
+        ),
+        actor_user_id=owner_b.id,
+    )
+
+    ann_artifact_a = LineageArtifact(
+        project_id=resources.project_a_id,
+        artifact_type="annotation_set",
+        content_hash="a" * 64,
+        storage_key="authz/ann-set-a.json",
+        content_type="application/json",
+        size_bytes=2,
+        manifest={},
+        created_by_user_id=owner_a.id,
+    )
+    ann_artifact_b = LineageArtifact(
+        project_id=resources.project_b_id,
+        artifact_type="annotation_set",
+        content_hash="b" * 64,
+        storage_key="authz/ann-set-b.json",
+        content_type="application/json",
+        size_bytes=2,
+        manifest={},
+        created_by_user_id=owner_b.id,
+    )
+    db.add_all([ann_artifact_a, ann_artifact_b])
+    db.flush()
+
+    ann_set_a = AnnotationSet(
+        project_id=resources.project_a_id,
+        artifact_id=ann_artifact_a.id,
+        corpus_snapshot_id=snapshot_a.id,
+        name="ann-set-a",
+        target_version_ids=[],
+        block_count=0,
+        reviewed_region_count=0,
+    )
+    ann_set_b = AnnotationSet(
+        project_id=resources.project_b_id,
+        artifact_id=ann_artifact_b.id,
+        corpus_snapshot_id=snapshot_b.id,
+        name="ann-set-b",
+        target_version_ids=[],
+        block_count=0,
+        reviewed_region_count=0,
+    )
+    db.add_all([ann_set_a, ann_set_b])
+    db.commit()
+
+    for path_template, own_id, foreign_id in (
+        ("/api/corpus-snapshots/{id}", snapshot_a.id, snapshot_b.id),
+        ("/api/annotation-sets/{id}", ann_set_a.id, ann_set_b.id),
+        (
+            "/api/lineage/artifacts/{id}/graph",
+            snapshot_a.artifact_id,
+            snapshot_b.artifact_id,
+        ),
+    ):
+        for caller in (headers.owner_a, headers.member_a):
+            foreign_resp = client.get(path_template.format(id=foreign_id), headers=caller)
+            missing_resp = client.get(path_template.format(id=999999), headers=caller)
+            assert foreign_resp.status_code == 404, (path_template, foreign_resp.text)
+            assert missing_resp.status_code == 404, (path_template, missing_resp.text)
+            assert foreign_resp.json() == missing_resp.json()
+
+        # Same-workspace annotator lacks min_role="trainer" -> 403.
+        assert (
+            client.get(path_template.format(id=own_id), headers=headers.member_a).status_code
+            == 403
+        )
+        # Same-workspace owner and superuser succeed.
+        assert (
+            client.get(path_template.format(id=own_id), headers=headers.owner_a).status_code == 200
+        )
+        assert (
+            client.get(path_template.format(id=foreign_id), headers=headers.superuser).status_code
+            == 200
+        )
+        assert (
+            client.get(path_template.format(id=999999), headers=headers.superuser).status_code
+            == 404
+        )
+
+
+def test_inference_launch_hides_foreign_compute_profile_as_404(client, db):
+    from test_inference_candidate_queries import _inference_scope
+
+    from al_medlit.core.exceptions import NotFoundError
+    from al_medlit.inference import service as inference_service
+    from al_medlit.inference.schemas import InferenceRunCreate
+    from al_medlit.project.models import Project
+    from al_medlit.training.models import ComputeProfile
+    from al_medlit.workspace import capability_service
+    from al_medlit.workspace import service as workspace_service
+    from al_medlit.workspace.models import WorkspaceMember
+
+    scope = _inference_scope(db, with_window=False)
+    db.query(WorkspaceMember).filter(WorkspaceMember.user_id == scope.user.id).update(
+        {"role": "admin"}
+    )
+    capability_service.set_capability(
+        db,
+        scope.project.workspace_id,
+        preset="full",
+        actor_user_id=scope.user.id,
+    )
+    db.query(WorkspaceMember).filter(WorkspaceMember.user_id == scope.user.id).update(
+        {"role": "trainer"}
+    )
+
+    other_owner = _make_user(db, "other-infer-owner")
+    other_ws = workspace_service.create_team_workspace(db, other_owner, name="Other Infer WS")
+    capability_service.set_capability(
+        db,
+        other_ws.id,
+        preset="full",
+        actor_user_id=other_owner.id,
+    )
+    other_project = Project(name="Other Infer Project", workspace_id=other_ws.id)
+    db.add(other_project)
+    db.flush()
+    foreign_local_profile = ComputeProfile(
+        project_id=other_project.id,
+        name="foreign-local",
+        backend="local",
+        config={},
+        status="active",
+        created_by_user_id=other_owner.id,
+    )
+    foreign_slurm_profile = ComputeProfile(
+        project_id=other_project.id,
+        name="foreign-slurm",
+        backend="ssh_slurm",
+        config={"host": "cluster.example.org"},
+        status="active",
+        created_by_user_id=other_owner.id,
+    )
+    db.add_all([foreign_local_profile, foreign_slurm_profile])
+    db.commit()
+
+    trainer_headers = _headers_for(scope.user)
+    other_headers = _headers_for(other_owner)
+
+    # Unauthorized caller on scope.project.id gets 403 regardless of compute_profile_id.
+    for profile_id in (scope.run.compute_profile_id, 999999):
+        unauth = client.post(
+            f"/api/projects/{scope.project.id}/inference/runs",
+            json={
+                "name": "unauth-probe",
+                "corpus_snapshot_id": scope.run.corpus_snapshot_id,
+                "checkpoint_id": scope.run.checkpoint_id,
+                "compute_profile_id": profile_id,
+                "target_version_ids": [scope.target_version.id],
+                "idempotency_key": f"unauth-probe-{profile_id}",
+            },
+            headers=other_headers,
+        )
+        assert unauth.status_code == 403, unauth.text
+
+    # Authorized trainer in scope.project gets uniform 404 for foreign vs nonexistent profile.
+    missing_resp = client.post(
+        f"/api/projects/{scope.project.id}/inference/runs",
+        json={
+            "name": "missing-profile-probe",
+            "corpus_snapshot_id": scope.run.corpus_snapshot_id,
+            "checkpoint_id": scope.run.checkpoint_id,
+            "compute_profile_id": 999999,
+            "target_version_ids": [scope.target_version.id],
+            "idempotency_key": "probe-missing-profile",
+        },
+        headers=trainer_headers,
+    )
+    assert missing_resp.status_code == 404, missing_resp.text
+
+    for foreign_profile in (foreign_local_profile, foreign_slurm_profile):
+        foreign_resp = client.post(
+            f"/api/projects/{scope.project.id}/inference/runs",
+            json={
+                "name": f"foreign-profile-probe-{foreign_profile.id}",
+                "corpus_snapshot_id": scope.run.corpus_snapshot_id,
+                "checkpoint_id": scope.run.checkpoint_id,
+                "compute_profile_id": foreign_profile.id,
+                "target_version_ids": [scope.target_version.id],
+                "idempotency_key": f"probe-foreign-profile-{foreign_profile.id}",
+            },
+            headers=trainer_headers,
+        )
+        assert foreign_resp.status_code == 404, foreign_resp.text
+        assert foreign_resp.json() == missing_resp.json()
+
+        with pytest.raises(NotFoundError, match="Compute profile not found"):
+            inference_service.launch_inference_run(
+                db,
+                project_id=scope.project.id,
+                data=InferenceRunCreate(
+                    name=f"svc-foreign-{foreign_profile.id}",
+                    corpus_snapshot_id=scope.run.corpus_snapshot_id,
+                    checkpoint_id=scope.run.checkpoint_id,
+                    compute_profile_id=foreign_profile.id,
+                    target_version_ids=[scope.target_version.id],
+                    idempotency_key=f"svc-foreign-profile-{foreign_profile.id}",
+                ),
+                actor_user_id=scope.user.id,
+            )

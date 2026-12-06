@@ -267,6 +267,49 @@ def assert_project_member_if_exists(
     return assert_workspace_member(db, user, project.workspace_id, min_role=min_role)
 
 
+def get_member_accessible_project_resource[T](
+    db: Session,
+    user: User,
+    model: type[T],
+    resource_id: int,
+    *,
+    detail: str,
+) -> T:
+    """Fetch a project-owned resource visible to a workspace member or superuser."""
+    query = db.query(model).filter(model.id == resource_id)
+    if not user.is_superuser:
+        query = query.join(Project, Project.id == model.project_id).join(
+            WorkspaceMember,
+            and_(
+                WorkspaceMember.workspace_id == Project.workspace_id,
+                WorkspaceMember.user_id == user.id,
+            ),
+        )
+    resource = query.first()
+    if resource is None:
+        raise NotFoundError(detail)
+    return resource
+
+
+def get_project_scoped_resource[T](
+    db: Session,
+    model: type[T],
+    resource_id: int,
+    *,
+    project_id: int,
+    detail: str,
+) -> T:
+    """Fetch a resource scoped to ``project_id``, hiding foreign IDs as 404."""
+    resource = (
+        db.query(model)
+        .filter(model.id == resource_id, model.project_id == project_id)
+        .first()
+    )
+    if resource is None:
+        raise NotFoundError(detail)
+    return resource
+
+
 def lock_project_member_for_mutation(
     db: Session,
     user: User,

@@ -3,9 +3,12 @@ from sqlalchemy.orm import Session
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
-from al_medlit.auth.tenancy import assert_project_member, lock_project_member_for_mutation
+from al_medlit.auth.tenancy import (
+    assert_project_member,
+    get_member_accessible_project_resource,
+    lock_project_member_for_mutation,
+)
 from al_medlit.core.database import get_db
-from al_medlit.core.exceptions import NotFoundError
 from al_medlit.core.storage import ObjectStorage, get_object_storage
 from al_medlit.lineage import service
 from al_medlit.lineage.models import AnnotationSet, CorpusSnapshot, LineageArtifact
@@ -64,18 +67,39 @@ def list_corpus_snapshots(
     )
 
 
+def _require_lineage_resource[T](
+    db: Session,
+    current_user: User,
+    model: type[T],
+    resource_id: int,
+    *,
+    detail: str,
+) -> T:
+    resource = get_member_accessible_project_resource(
+        db,
+        current_user,
+        model,
+        resource_id,
+        detail=detail,
+    )
+    assert_project_member(db, current_user, resource.project_id, min_role="trainer")
+    enforce_capability(db, project_id=resource.project_id, key="lineage")
+    return resource
+
+
 @router.get("/corpus-snapshots/{snapshot_id}", response_model=CorpusSnapshotRead)
 def get_corpus_snapshot(
     snapshot_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    snapshot = db.get(CorpusSnapshot, snapshot_id)
-    if snapshot is None:
-        raise NotFoundError("Corpus snapshot not found")
-    assert_project_member(db, current_user, snapshot.project_id, min_role="trainer")
-    enforce_capability(db, project_id=snapshot.project_id, key="lineage")
-    return snapshot
+    return _require_lineage_resource(
+        db,
+        current_user,
+        CorpusSnapshot,
+        snapshot_id,
+        detail="Corpus snapshot not found",
+    )
 
 
 @router.post(
@@ -127,12 +151,13 @@ def get_annotation_set(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    annotation_set = db.get(AnnotationSet, annotation_set_id)
-    if annotation_set is None:
-        raise NotFoundError("Annotation set not found")
-    assert_project_member(db, current_user, annotation_set.project_id, min_role="trainer")
-    enforce_capability(db, project_id=annotation_set.project_id, key="lineage")
-    return annotation_set
+    return _require_lineage_resource(
+        db,
+        current_user,
+        AnnotationSet,
+        annotation_set_id,
+        detail="Annotation set not found",
+    )
 
 
 @router.get(
@@ -144,11 +169,13 @@ def get_lineage_graph(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    artifact = db.get(LineageArtifact, artifact_id)
-    if artifact is None:
-        raise NotFoundError("Lineage artifact not found")
-    assert_project_member(db, current_user, artifact.project_id, min_role="trainer")
-    enforce_capability(db, project_id=artifact.project_id, key="lineage")
+    _require_lineage_resource(
+        db,
+        current_user,
+        LineageArtifact,
+        artifact_id,
+        detail="Lineage artifact not found",
+    )
     artifacts, edges = service.lineage_graph(db, artifact_id)
     return {
         "artifacts": artifacts,
