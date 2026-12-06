@@ -551,3 +551,94 @@ def test_ssh_slurm_compute_profile_requires_superuser_and_validates_config(
         headers=manager_b_headers,
     )
     assert unset_root_mgr.status_code == 403
+
+
+def test_create_project_without_workspace_id_requires_system_default_membership(client, db):
+    from al_medlit.project.models import Project
+    from al_medlit.workspace import service as workspace_service
+    from al_medlit.workspace.models import Workspace
+
+    user_a = _make_user(db, "default-hijack-user-a")
+    user_b = _make_user(db, "default-hijack-user-b")
+    superuser = _make_user(db, "default-hijack-root", is_superuser=True)
+
+    user_a_default = workspace_service.create_team_workspace(db, user_a, "Default")
+    db.commit()
+
+    user_a_headers = _headers_for(user_a)
+    user_b_headers = _headers_for(user_b)
+    superuser_headers = _headers_for(superuser)
+
+    # Non-superuser admin of a user-created "Default" workspace must get 403,
+    # must not create a system Default workspace, and must not write into user A's "Default".
+    hijack_resp = client.post(
+        "/api/projects",
+        json={"name": "hijack-null-ws", "workspace_id": None},
+        headers=user_a_headers,
+    )
+    assert hijack_resp.status_code == 403, hijack_resp.text
+
+    omitted_resp = client.post(
+        "/api/projects",
+        json={"name": "hijack-omitted-ws"},
+        headers=user_b_headers,
+    )
+    assert omitted_resp.status_code == 403, omitted_resp.text
+
+    db.expire_all()
+    assert (
+        db.query(Workspace)
+        .filter(
+            Workspace.name == "Default",
+            Workspace.kind == "team",
+            Workspace.created_by.is_(None),
+        )
+        .first()
+        is None
+    )
+    assert (
+        db.query(Project)
+        .filter(Project.name.in_(["hijack-null-ws", "hijack-omitted-ws"]))
+        .all()
+        == []
+    )
+    assert db.query(Project).filter(Project.workspace_id == user_a_default.id).all() == []
+
+    # Superuser creating a project without workspace_id provisions the system Default workspace.
+    root_resp = client.post(
+        "/api/projects",
+        json={"name": "root-system-default-project", "workspace_id": None},
+        headers=superuser_headers,
+    )
+    assert root_resp.status_code == 200, root_resp.text
+    system_default_id = root_resp.json()["workspace_id"]
+    assert system_default_id != user_a_default.id
+
+    # Once system Default exists, non-members and non-manager members still get 403.
+    non_member_resp = client.post(
+        "/api/projects",
+        json={"name": "non-member-after-system-default", "workspace_id": None},
+        headers=user_a_headers,
+    )
+    assert non_member_resp.status_code == 403, non_member_resp.text
+
+    workspace_service.add_member(db, system_default_id, user_b.id, role="trainer")
+    db.commit()
+    trainer_resp = client.post(
+        "/api/projects",
+        json={"name": "trainer-after-system-default", "workspace_id": None},
+        headers=user_b_headers,
+    )
+    assert trainer_resp.status_code == 403, trainer_resp.text
+
+    db.expire_all()
+    assert (
+        db.query(Project)
+        .filter(
+            Project.name.in_(
+                ["non-member-after-system-default", "trainer-after-system-default"]
+            )
+        )
+        .all()
+        == []
+    )

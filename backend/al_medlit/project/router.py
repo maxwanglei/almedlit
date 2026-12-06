@@ -40,7 +40,13 @@ def create_project(
 ):
     workspace_id = payload.workspace_id
     if workspace_id is None:
-        workspace_id = workspace_service.ensure_default_workspace(db).id
+        if current_user.is_superuser:
+            workspace_id = workspace_service.ensure_default_workspace(db).id
+        else:
+            default_workspace = workspace_service.get_default_workspace(db)
+            if default_workspace is None:
+                raise ForbiddenError("You are not a member of this workspace")
+            workspace_id = default_workspace.id
         payload = payload.model_copy(update={"workspace_id": workspace_id})
     assert_workspace_member(db, current_user, workspace_id, min_role="manager")
     db.query(User).filter(User.id == current_user.id).populate_existing().with_for_update().one()

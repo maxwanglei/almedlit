@@ -2167,3 +2167,118 @@ def test_ensure_default_workspace_handles_integrity_error(db):
         ws = service.ensure_default_workspace(db)
         assert ws.name == "Default"
         assert ws.kind == "team"
+
+
+def test_ensure_default_workspace_ignores_user_created_default_and_isolates_bootstrap_admin(
+    db, monkeypatch
+):
+    from al_medlit.core.config import settings
+    from al_medlit.workspace import service
+    from al_medlit.workspace.models import Workspace
+    from scripts.bootstrap_admin import bootstrap_admin
+
+    db.query(Workspace).filter(Workspace.name == "Default", Workspace.kind == "team").delete()
+    db.flush()
+
+    user_a = _make_user(db, "default-name-user-a")
+    user_ws = service.create_team_workspace(db, user_a, "Default")
+    db.flush()
+    assert user_ws.created_by == user_a.id
+
+    monkeypatch.setattr(settings, "bootstrap_admin_username", "isolated-boot-admin")
+    monkeypatch.setattr(settings, "bootstrap_admin_password", "strong-admin-password")
+    boot_admin = bootstrap_admin(db)
+
+    system_ws = service.ensure_default_workspace(db)
+    assert system_ws.id != user_ws.id
+    assert system_ws.created_by is None
+    assert system_ws.name == "Default"
+    assert system_ws.kind == "team"
+    assert service.get_member(db, user_ws.id, boot_admin.id) is None
+    boot_member = service.get_member(db, system_ws.id, boot_admin.id)
+    assert boot_member is not None
+    assert boot_member.role == "admin"
+
+
+def test_ensure_default_workspace_integrity_error_preserves_uncommitted_caller_objects(db):
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import IntegrityError
+
+    from al_medlit.auth.models import User
+    from al_medlit.workspace import service
+    from al_medlit.workspace.models import Workspace
+
+    db.query(Workspace).filter(Workspace.name == "Default", Workspace.kind == "team").delete()
+    db.flush()
+
+    caller_user = User(username="uncommitted-caller-user", password_hash="x")
+    db.add(caller_user)
+    db.flush()
+    caller_user_id = caller_user.id
+
+    # A user-created "Default" workspace must not be selected by the retry query either.
+    user_ws = service.create_team_workspace(db, caller_user, "Default")
+    db.flush()
+
+    # Simulate the winning concurrent system "Default" row already in DB after initial check.
+    winning_system_ws = Workspace(
+        name="Default",
+        kind="team",
+        created_by=None,
+        capability_preset="full",
+        capability_overrides=[],
+    )
+    db.add(winning_system_ws)
+    db.flush()
+    winning_system_ws_id = winning_system_ws.id
+
+    original_query = db.query
+    original_flush = db.flush
+    workspace_query_calls = 0
+    flush_calls = 0
+
+    class _EmptyFirstQuery:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def filter(self, *args, **kwargs):
+            self._inner = self._inner.filter(*args, **kwargs)
+            return self
+
+        def order_by(self, *args, **kwargs):
+            self._inner = self._inner.order_by(*args, **kwargs)
+            return self
+
+        def first(self):
+            return None
+
+    def simulated_race_query(*entities, **kwargs):
+        nonlocal workspace_query_calls
+        q = original_query(*entities, **kwargs)
+        if entities == (Workspace,):
+            workspace_query_calls += 1
+            if workspace_query_calls == 1:
+                return _EmptyFirstQuery(q)
+        return q
+
+    def simulated_conflict_flush(*args, **kwargs):
+        nonlocal flush_calls
+        flush_calls += 1
+        if flush_calls == 1:
+            raise IntegrityError("mock uniqueness violation", params=None, orig=None)
+        return original_flush(*args, **kwargs)
+
+    with (
+        patch.object(db, "query", side_effect=simulated_race_query),
+        patch.object(db, "flush", side_effect=simulated_conflict_flush),
+    ):
+        ws = service.ensure_default_workspace(db)
+
+    assert flush_calls == 1
+    assert ws.id == winning_system_ws_id
+    assert ws.id != user_ws.id
+    assert ws.created_by is None
+    preserved_user = db.query(User).filter(User.id == caller_user_id).first()
+    assert preserved_user is not None
+    assert preserved_user.username == "uncommitted-caller-user"

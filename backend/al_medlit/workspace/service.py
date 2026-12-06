@@ -192,14 +192,23 @@ def create_team_workspace(db: Session, user: User, name: str) -> Workspace:
     return ws
 
 
-def ensure_default_workspace(db: Session) -> Workspace:
-    """Create the default workspace without changing an existing capability policy."""
-    ws = (
+def get_default_workspace(db: Session) -> Workspace | None:
+    """Return the system-owned Default workspace without creating it."""
+    return (
         db.query(Workspace)
-        .filter(Workspace.name == "Default", Workspace.kind == "team")
+        .filter(
+            Workspace.name == "Default",
+            Workspace.kind == "team",
+            Workspace.created_by.is_(None),
+        )
         .order_by(Workspace.id)
         .first()
     )
+
+
+def ensure_default_workspace(db: Session) -> Workspace:
+    """Create the default workspace without changing an existing capability policy."""
+    ws = get_default_workspace(db)
     if ws is not None:
         return ws
 
@@ -210,16 +219,12 @@ def ensure_default_workspace(db: Session) -> Workspace:
         capability_preset="full",
         capability_overrides=[],
     )
-    db.add(ws)
     try:
-        db.flush()
+        with begin_savepoint(db):
+            db.add(ws)
+            db.flush()
     except IntegrityError:
-        db.rollback()
-        ws = (
-            db.query(Workspace)
-            .filter(Workspace.name == "Default", Workspace.kind == "team")
-            .first()
-        )
+        ws = get_default_workspace(db)
         if ws is None:
             raise
     return ws
