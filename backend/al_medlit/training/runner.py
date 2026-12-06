@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 
 from al_medlit.core.archive import (
+    FORBIDDEN_PICKLE_SUFFIXES,
     ArchiveExtractionError,
     ArchiveExtractionLimits,
     extract_zip_bounded,
@@ -773,12 +774,20 @@ def _train_real_checkpoint(
     raw_config: dict,
     staged_model_archive: Path | None = None,
 ) -> dict:
+    from pydantic import ValidationError as PydanticValidationError
+
+    from al_medlit.training.model_types.evidence_block_sentence_tagger.config import (
+        EvidenceBlockSentenceTaggerConfig,
+    )
+
+    try:
+        config = EvidenceBlockSentenceTaggerConfig.model_validate(raw_config)
+    except PydanticValidationError as exc:
+        raise RunnerError(str(exc)) from exc
+
     try:
         import torch
 
-        from al_medlit.training.model_types.evidence_block_sentence_tagger.config import (
-            EvidenceBlockSentenceTaggerConfig,
-        )
         from al_medlit.training.model_types.evidence_block_sentence_tagger.dataset import (
             balanced_class_weights,
             encode_labels,
@@ -791,19 +800,18 @@ def _train_real_checkpoint(
     except ImportError as exc:  # pragma: no cover - depends on optional worker image
         raise RunnerError("Install the optional 'ml' dependencies for real training") from exc
 
-    resolved_config = dict(raw_config)
     if staged_model_archive is not None:
         model_root = _resolve_hf_model_root(
             staged_model_archive,
             label="staged base model",
         )
-        resolved_config.pop("staged_base_model_artifact_id", None)
-        resolved_config.pop("base_model_asset_id", None)
-        resolved_config["local_model_path"] = str(model_root)
-    config = EvidenceBlockSentenceTaggerConfig.model_validate(resolved_config)
+        config = config.model_copy(update={"local_model_path": str(model_root)})
     try:
         bundle = build_sentence_tagger(config)
-    except MissingMLDependencyError as exc:  # pragma: no cover - optional worker image
+    except (
+        MissingMLDependencyError,
+        ValueError,
+    ) as exc:  # pragma: no cover - optional worker image
         raise RunnerError(str(exc)) from exc
     rows = _rewindow_transformer_rows(
         _selected_training_rows(dataset_path, target_version_id),
@@ -1306,7 +1314,12 @@ def _extract_zip(
     limits: ArchiveExtractionLimits | None = None,
 ) -> Path:
     try:
-        return extract_zip_bounded(archive_path, destination, limits=limits)
+        return extract_zip_bounded(
+            archive_path,
+            destination,
+            limits=limits,
+            forbidden_suffixes=FORBIDDEN_PICKLE_SUFFIXES,
+        )
     except ArchiveExtractionError as exc:
         raise RunnerError(f"Unsafe checkpoint archive: {exc}") from exc
 

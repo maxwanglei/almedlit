@@ -22,7 +22,7 @@ class EvidenceBlockSentenceTaggerConfig(BaseModel):
     class_weighting: Literal["none", "balanced"] = "balanced"
     loss: Literal["cross_entropy"] = "cross_entropy"
     use_crf: Literal[False] = False
-    local_files_only: bool = True
+    local_files_only: Literal[True] = True
     # Deterministic, dependency-free execution used by CI and smoke tests. It
     # exercises the complete orchestration/artifact/lineage path without
     # pretending to be a scientific model checkpoint.
@@ -46,11 +46,14 @@ class EvidenceBlockSentenceTaggerConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_model_source_and_context(self):
+        if self.local_model_path is not None:
+            raise ValueError(
+                "External local_model_path is not allowed; stage an approved base model"
+            )
         remote_source = self.model_id is not None
         staged_source = self.staged_base_model_artifact_id is not None
         catalog_source = self.base_model_asset_id is not None
-        local_source = self.local_model_path is not None
-        source_count = sum((remote_source, staged_source, catalog_source, local_source))
+        source_count = sum((remote_source, staged_source, catalog_source))
         if not self.synthetic_mode and source_count != 1:
             raise ValueError(
                 "Exactly one immutable model source is required"

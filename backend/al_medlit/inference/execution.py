@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from sqlalchemy.orm import Session
 
 from al_medlit.core.archive import (
+    FORBIDDEN_PICKLE_SUFFIXES,
     ArchiveExtractionError,
     ArchiveExtractionLimits,
     extract_zip_bounded,
@@ -89,7 +90,12 @@ def _extract_checkpoint(
     limits: ArchiveExtractionLimits | None = None,
 ) -> Path:
     try:
-        extracted = extract_zip_bounded(archive_path, destination, limits=limits)
+        extracted = extract_zip_bounded(
+            archive_path,
+            destination,
+            limits=limits,
+            forbidden_suffixes=FORBIDDEN_PICKLE_SUFFIXES,
+        )
     except ArchiveExtractionError as exc:
         raise ConflictError(f"Unsafe checkpoint archive: {exc}") from exc
     return extracted / "checkpoint"

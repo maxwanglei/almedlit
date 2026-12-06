@@ -618,6 +618,7 @@ def _load_base_model(config: EvidencePeftConfig, root: Path):
     load_kwargs = {
         "local_files_only": True,
         "trust_remote_code": False,
+        "use_safetensors": True,
     }
     runtime_device = "npu" if config.device == "ascend" else config.device
     if isinstance(config, EvidenceQLoRAConfig):

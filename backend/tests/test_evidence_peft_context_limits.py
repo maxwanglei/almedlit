@@ -140,3 +140,48 @@ def test_unspecified_tokenizer_limit_does_not_replace_recipe_limit():
         }
     ]
     assert len(training.prepare_peft_examples(rows, tokenizer, config())) == 1
+
+
+def test_load_base_model_enforces_safetensors_and_offline_mode(monkeypatch, tmp_path):
+    tokenizer = Tokenizer(256)
+    model = SimpleNamespace(
+        config=SimpleNamespace(max_position_embeddings=256),
+        to=lambda device: None,
+    )
+    tokenizer_calls = []
+    model_calls = []
+
+    def fake_tokenizer(root, **kwargs):
+        tokenizer_calls.append((root, kwargs))
+        return tokenizer
+
+    def fake_model(root, **kwargs):
+        model_calls.append((root, kwargs))
+        return model
+
+    monkeypatch.setattr(training, "require_peft_preflight", lambda cfg: None)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(device=lambda device: device))
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=fake_tokenizer),
+            AutoModelForCausalLM=SimpleNamespace(from_pretrained=fake_model),
+        ),
+    )
+
+    training._load_base_model(config(), tmp_path)
+
+    assert tokenizer_calls == [
+        (tmp_path, {"local_files_only": True, "trust_remote_code": False})
+    ]
+    assert model_calls == [
+        (
+            tmp_path,
+            {
+                "local_files_only": True,
+                "trust_remote_code": False,
+                "use_safetensors": True,
+            },
+        )
+    ]

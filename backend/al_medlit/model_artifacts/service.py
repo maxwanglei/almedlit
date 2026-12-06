@@ -15,6 +15,7 @@ from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from al_medlit.core.archive import FORBIDDEN_PICKLE_SUFFIXES
 from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
 from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, StoredObject
@@ -92,10 +93,9 @@ def _access_mode_restrictions(mode: object) -> PackageAccessRestrictions:
     return PackageAccessRestrictions(requires_manager=True, execution_only=True)
 
 
-_FORBIDDEN_SUFFIXES = {
+_FORBIDDEN_SUFFIXES = FORBIDDEN_PICKLE_SUFFIXES | {
     ".7z",
     ".bat",
-    ".bin",
     ".bz2",
     ".cmd",
     ".dll",
@@ -103,10 +103,6 @@ _FORBIDDEN_SUFFIXES = {
     ".exe",
     ".gz",
     ".jar",
-    ".pkl",
-    ".pickle",
-    ".pt",
-    ".pth",
     ".ps1",
     ".py",
     ".pyc",

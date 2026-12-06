@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from al_medlit.core.archive import FORBIDDEN_PICKLE_SUFFIXES
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.training.recipe_registry import training_recipes
 from al_medlit.training.trainers.contracts import (
@@ -21,9 +22,7 @@ from al_medlit.training.trainers.contracts import (
     TrainingPlan,
 )
 
-FORBIDDEN_ARTIFACT_SUFFIXES = frozenset(
-    {".bin", ".ckpt", ".joblib", ".pickle", ".pkl", ".pt", ".pth"}
-)
+FORBIDDEN_ARTIFACT_SUFFIXES = FORBIDDEN_PICKLE_SUFFIXES | {".joblib"}
 PACKAGE_IMPORTS = {
     "accelerate": "accelerate",
     "bitsandbytes": "bitsandbytes",

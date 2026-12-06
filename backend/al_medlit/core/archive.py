@@ -8,10 +8,15 @@ import stat
 import struct
 import zipfile
 import zlib
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal
+
+FORBIDDEN_PICKLE_SUFFIXES = frozenset(
+    {".bin", ".ckpt", ".pickle", ".pkl", ".pt", ".pth"}
+)
 
 _END_OF_CENTRAL_DIRECTORY_SIGNATURE = b"PK\x05\x06"
 _CENTRAL_DIRECTORY_MEMBER_SIGNATURE = b"PK\x01\x02"
@@ -130,10 +135,30 @@ def _validate_zip_inventory(source: BinaryIO, limits: ArchiveExtractionLimits) -
         raise ArchiveExtractionError("Archive member count does not match its directory")
 
 
+def validate_archive_member_suffix(
+    member_name: str,
+    *,
+    forbidden_suffixes: Collection[str] = FORBIDDEN_PICKLE_SUFFIXES,
+) -> None:
+    """Reject archive members with pickle-bearing or unsafe serialized extensions."""
+
+    normalized_forbidden = {suffix.lower() for suffix in forbidden_suffixes}
+    member_path = PurePosixPath(member_name)
+    if (
+        member_path.suffix.lower() in normalized_forbidden
+        or member_path.name.lower() in normalized_forbidden
+    ):
+        raise ArchiveExtractionError(
+            f"Archive member uses a forbidden extension: {member_name}"
+        )
+
+
 def _validated_archive_members(
     archive: zipfile.ZipFile,
     destination: Path,
     limits: ArchiveExtractionLimits,
+    *,
+    forbidden_suffixes: Collection[str] = FORBIDDEN_PICKLE_SUFFIXES,
 ) -> list[tuple[zipfile.ZipInfo, Path]]:
     members = archive.infolist()
     if len(members) > limits.max_members:
@@ -152,6 +177,11 @@ def _validated_archive_members(
             raise ArchiveExtractionError("Archive contains unsupported member flags")
         zipfile._check_compression(member.compress_type)
         is_directory = member.is_dir()
+        if not is_directory and forbidden_suffixes:
+            validate_archive_member_suffix(
+                member.filename,
+                forbidden_suffixes=forbidden_suffixes,
+            )
         if member.create_system == 3:
             file_type = stat.S_IFMT(member.external_attr >> 16)
             expected_type = stat.S_IFDIR if is_directory else stat.S_IFREG
@@ -192,6 +222,7 @@ def extract_zip_bounded(
     destination: str | Path,
     *,
     limits: ArchiveExtractionLimits | None = None,
+    forbidden_suffixes: Collection[str] = FORBIDDEN_PICKLE_SUFFIXES,
 ) -> Path:
     """Extract a ZIP after preflight checks and enforce limits while streaming."""
 
@@ -217,6 +248,7 @@ def extract_zip_bounded(
                     archive,
                     resolved_destination,
                     extraction_limits,
+                    forbidden_suffixes=forbidden_suffixes,
                 )
                 total_written = 0
                 for member, path in members:

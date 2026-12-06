@@ -21,7 +21,7 @@ class SentenceTaggerBundle:
         target = Path(destination)
         target.mkdir(parents=True, exist_ok=True)
         self.tokenizer.save_pretrained(target)
-        self.model.encoder.save_pretrained(target / "encoder")
+        self.model.encoder.save_pretrained(target / "encoder", safe_serialization=True)
         # The classifier is persisted without executable pickle payloads.
         try:
             from safetensors.torch import save_file
@@ -31,8 +31,24 @@ class SentenceTaggerBundle:
             self.model.classifier.state_dict(),
             target / "sentence_classifier.safetensors",
         )
+        # Avoid leaking worker-local staged paths when an immutable model source is recorded.
+        persisted_config = (
+            self.config.model_copy(update={"local_model_path": None})
+            if (
+                self.config.local_model_path is not None
+                and any(
+                    (
+                        self.config.model_id is not None,
+                        self.config.base_model_asset_id is not None,
+                        self.config.staged_base_model_artifact_id is not None,
+                        self.config.synthetic_mode,
+                    )
+                )
+            )
+            else self.config
+        )
         (target / "al-medlit-model.json").write_text(
-            self.config.model_dump_json(indent=2),
+            persisted_config.model_dump_json(indent=2),
             encoding="utf-8",
         )
 
@@ -48,17 +64,23 @@ def build_sentence_tagger(
             "Evidence-block model construction requires the optional torch/transformers ML extra"
         ) from exc
 
+    if not config.local_files_only:
+        raise ValueError("Sentence tagger requires local_files_only=True")
     source = config.local_model_path or config.model_id
     if source is None:
         raise ValueError("A staged model artifact must be resolved to local_model_path first")
-    load_kwargs = {
+    tokenizer_kwargs = {
         "trust_remote_code": False,
-        "local_files_only": config.local_files_only,
+        "local_files_only": True,
     }
-    if config.model_id is not None:
-        load_kwargs["revision"] = config.revision
-    tokenizer = AutoTokenizer.from_pretrained(source, **load_kwargs)
-    encoder = AutoModel.from_pretrained(source, **load_kwargs)
+    if config.local_model_path is None and config.model_id is not None:
+        tokenizer_kwargs["revision"] = config.revision
+    tokenizer = AutoTokenizer.from_pretrained(source, **tokenizer_kwargs)
+    encoder = AutoModel.from_pretrained(
+        source,
+        **tokenizer_kwargs,
+        use_safetensors=True,
+    )
     tokenizer.add_special_tokens(
         {
             "additional_special_tokens": [
@@ -106,6 +128,7 @@ def load_sentence_tagger(checkpoint_directory: str | Path) -> SentenceTaggerBund
         root / "encoder",
         trust_remote_code=False,
         local_files_only=True,
+        use_safetensors=True,
     )
     SentenceTagger = _sentence_tagger_class(torch)
     model = SentenceTagger(encoder)
