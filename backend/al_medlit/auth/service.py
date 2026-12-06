@@ -3,7 +3,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from al_medlit.core.exceptions import ConflictError, RateLimitedError, Unauthori
 
 LOGIN_FAILED_EVENT = "auth.login_failed"
 LOGIN_SUCCEEDED_EVENT = "auth.login_succeeded"
+LOGIN_THROTTLED_EVENT = "auth.login_throttled"
 # The username field is attacker-controlled free text, so cap what reaches the
 # audit row.
 MAX_AUDITED_USERNAME_LENGTH = 120
@@ -64,31 +65,44 @@ def _timing_equalizer_hash() -> str:
 
 
 def authenticate_user(db: Session, username: str, password: str) -> User | None:
-    # Password reset and bootstrap password rotation use the same User-row lock.
-    # Refresh after waiting so a login can never verify an old hash and then
-    # overwrite a newer password with a legacy-hash upgrade.
-    user = (
-        db.query(User)
-        .filter(User.username == username)
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
+    user = get_user_by_username(db, username)
     if user is None or not user.is_active:
         # Burn an equivalent bcrypt round before giving up. Returning here
         # directly would make the unknown-account path measurably faster than a
         # wrong password, turning login into a username oracle.
         verify_password(password, _timing_equalizer_hash())
         return None
-    valid, updated_hash = verify_password_and_update(password, user.password_hash)
-    if not valid:
+    verified_hash = user.password_hash
+    valid, updated_hash = verify_password_and_update(password, verified_hash)
+    if not valid or user_has_forbidden_bootstrap_password(user):
         return None
-    if user_has_forbidden_bootstrap_password(user):
+
+    # Password reset and bootstrap password rotation use the same User-row lock.
+    # Acquire the lock only after verification passes so failed logins cannot
+    # hold User row locks during bcrypt, then refresh via populate_existing()
+    # and re-verify if the hash rotated concurrently so an old password can
+    # never succeed or overwrite a newer password with a legacy-hash upgrade.
+    locked_user = (
+        db.query(User)
+        .filter(User.id == user.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if locked_user is None or not locked_user.is_active:
         return None
-    if updated_hash is not None and updated_hash != user.password_hash:
-        user.password_hash = updated_hash
+    if locked_user.password_hash != verified_hash:
+        valid, updated_hash = verify_password_and_update(
+            password, locked_user.password_hash
+        )
+        if not valid:
+            return None
+    if user_has_forbidden_bootstrap_password(locked_user):
+        return None
+    if updated_hash is not None and updated_hash != locked_user.password_hash:
+        locked_user.password_hash = updated_hash
         db.flush()
-    return user
+    return locked_user
 
 
 def _aware(value: datetime) -> datetime:
@@ -121,15 +135,11 @@ def _recent_login_failure_count(db: Session, username: str) -> int:
     # module-level import would close a cycle.
     from al_medlit.administration.models import AdminAuditEvent
 
-    user = get_user_by_username(db, username)
-    identity = AdminAuditEvent.details["username_fingerprint"].as_string() == (
-        _username_fingerprint(username)
-    )
-    if user is not None:
-        identity = or_(identity, AdminAuditEvent.target_user_id == user.id)
-    window_start = datetime.now(UTC) - timedelta(
+    fingerprint = _username_fingerprint(username.strip())
+    cutoff = datetime.now(UTC) - timedelta(
         minutes=settings.login_failure_window_minutes
     )
+    window_start = cutoff
     # A successful login is the owner demonstrating control of the account, so
     # it retires the failures that preceded it. The audit table is append-only,
     # which makes "count since the last success" the only way to clear a streak.
@@ -137,7 +147,8 @@ def _recent_login_failure_count(db: Session, username: str) -> int:
         db.query(func.max(AdminAuditEvent.created_at))
         .filter(
             AdminAuditEvent.event_type == LOGIN_SUCCEEDED_EVENT,
-            identity,
+            AdminAuditEvent.subject_fingerprint == fingerprint,
+            AdminAuditEvent.created_at >= cutoff,
         )
         .scalar()
     )
@@ -147,7 +158,7 @@ def _recent_login_failure_count(db: Session, username: str) -> int:
         db.query(func.count(AdminAuditEvent.id))
         .filter(
             AdminAuditEvent.event_type == LOGIN_FAILED_EVENT,
-            identity,
+            AdminAuditEvent.subject_fingerprint == fingerprint,
             AdminAuditEvent.created_at > window_start,
         )
         .scalar()
@@ -168,6 +179,18 @@ def _assert_failed_login_not_throttled(db: Session, username: str) -> None:
     )
 
 
+def _resolve_login_audit_subject(
+    db: Session, username: str
+) -> tuple[User | None, str, dict[str, object]]:
+    normalized_username = username.strip()
+    candidate = get_user_by_username(db, normalized_username)
+    fingerprint = _username_fingerprint(normalized_username)
+    details: dict[str, object] = {"username_fingerprint": fingerprint}
+    if candidate is not None:
+        details["username"] = candidate.username[:MAX_AUDITED_USERNAME_LENGTH]
+    return candidate, fingerprint, details
+
+
 def record_login_failure(db: Session, username: str) -> None:
     """Stage an audit event for a rejected login attempt.
 
@@ -178,19 +201,14 @@ def record_login_failure(db: Session, username: str) -> None:
 
     from al_medlit.administration.events import record_admin_event
 
-    candidate = get_user_by_username(db, username.strip())
+    candidate, fingerprint, details = _resolve_login_audit_subject(db, username)
     if candidate is None:
         reason = "unknown_user"
     elif not candidate.is_active:
         reason = "inactive_account"
     else:
         reason = "bad_password"
-    details = {
-        "reason": reason,
-        "username_fingerprint": _username_fingerprint(username),
-    }
-    if candidate is not None:
-        details["username"] = candidate.username[:MAX_AUDITED_USERNAME_LENGTH]
+    details["reason"] = reason
     record_admin_event(
         db,
         event_type=LOGIN_FAILED_EVENT,
@@ -198,6 +216,25 @@ def record_login_failure(db: Session, username: str) -> None:
         # account under attack is the target.
         actor_user_id=None,
         target_user_id=candidate.id if candidate is not None else None,
+        subject_fingerprint=fingerprint,
+        details=details,
+    )
+
+
+def record_login_throttled(db: Session, username: str) -> None:
+    """Stage an audit event when a login attempt is rejected by rate throttling."""
+
+    from al_medlit.administration.events import record_admin_event
+
+    candidate, fingerprint, details = _resolve_login_audit_subject(db, username)
+    details["reason"] = "throttled"
+    details["threshold"] = settings.login_failure_threshold
+    record_admin_event(
+        db,
+        event_type=LOGIN_THROTTLED_EVENT,
+        actor_user_id=None,
+        target_user_id=candidate.id if candidate is not None else None,
+        subject_fingerprint=fingerprint,
         details=details,
     )
 
@@ -205,14 +242,16 @@ def record_login_failure(db: Session, username: str) -> None:
 def record_login_success(db: Session, user: User) -> None:
     from al_medlit.administration.events import record_admin_event
 
+    fingerprint = _username_fingerprint(user.username)
     record_admin_event(
         db,
         event_type=LOGIN_SUCCEEDED_EVENT,
         actor_user_id=user.id,
         target_user_id=user.id,
+        subject_fingerprint=fingerprint,
         details={
             "is_superuser": user.is_superuser,
-            "username_fingerprint": _username_fingerprint(user.username),
+            "username_fingerprint": fingerprint,
         },
     )
 
@@ -229,7 +268,12 @@ def authenticate_login(db: Session, username: str, password: str) -> User:
     _lock_login_identity(db, username)
     user = authenticate_user(db, username, password)
     if user is None:
-        _assert_failed_login_not_throttled(db, username)
+        try:
+            _assert_failed_login_not_throttled(db, username)
+        except RateLimitedError:
+            record_login_throttled(db, username)
+            db.commit()
+            raise
         record_login_failure(db, username)
         db.commit()
         raise UnauthorizedError("Invalid username or password")

@@ -559,7 +559,9 @@ def test_public_registration_accepts_twelve_utf8_bytes(client):
     assert login.status_code == 200
 
 
-def test_login_rejects_password_over_passlib_limit_without_server_error(client):
+def test_login_rejects_password_over_passlib_limit_without_server_error(client, db):
+    from al_medlit.auth import service
+
     password = "strong-password"
     registered = client.post(
         "/api/auth/register",
@@ -572,7 +574,8 @@ def test_login_rejects_password_over_passlib_limit_without_server_error(client):
         json={"username": "oversized-login", "password": "x" * 4097},
     )
 
-    assert response.status_code == 401
+    assert response.status_code == 422
+    assert service.authenticate_user(db, "oversized-login", "x" * 4097) is None
 
 
 @pytest.mark.parametrize(

@@ -388,15 +388,124 @@ def test_status_mutation_does_not_emit_a_directory_read_event(client, db):
     assert len(_events(db, "account.deactivated")) == 1
 
 
-@pytest.mark.parametrize("event_type", ["auth.login_failed", "auth.login_succeeded"])
-def test_login_audit_events_are_append_only(client, db, event_type):
+@pytest.mark.parametrize(
+    "event_type",
+    ["auth.login_failed", "auth.login_succeeded", "auth.login_throttled"],
+)
+def test_login_audit_events_are_append_only(client, db, monkeypatch, event_type):
+    from al_medlit.core.config import settings
+
+    monkeypatch.setattr(settings, "login_failure_threshold", 1)
     _make_user(db, "immutable-audit")
     db.commit()
-    _login(client, "immutable-audit", "wrong-password")
-    _login(client, "immutable-audit", "a-secure-password")
+    assert _login(client, "immutable-audit", "wrong-password").status_code == 401
+    assert _login(client, "immutable-audit", "wrong-password").status_code == 429
+    assert _login(client, "immutable-audit", "a-secure-password").status_code == 200
 
     event = _events(db, event_type)[0]
     event.details = {"tampered": True}
     with pytest.raises(ValueError, match="append-only"):
         db.flush()
     db.rollback()
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [
+        ("u" * 256, "valid-password"),
+        ("valid-user", "p" * 257),
+    ],
+)
+def test_login_request_rejects_oversized_fields_with_422(client, db, username, password):
+    response = _login(client, username, password)
+    assert response.status_code == 422
+    assert _events(db, "auth.login_failed") == []
+
+
+def test_login_request_accepts_maximum_length_fields(client):
+    response = _login(client, "u" * 255, "p" * 256)
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_throttled_login_attempts_emit_audit_events_with_subject_fingerprint(
+    client, db, monkeypatch, known
+):
+    from al_medlit.auth.service import _username_fingerprint
+    from al_medlit.core.config import settings
+
+    monkeypatch.setattr(settings, "login_failure_threshold", 2)
+    username = "throttle-audited" if known else "ghost-throttle-audited"
+    user = _make_user(db, username) if known else None
+    db.commit()
+
+    assert _login(client, username, "wrong-1").status_code == 401
+    assert _login(client, username, "wrong-2").status_code == 401
+    assert _login(client, username, "wrong-3").status_code == 429
+    assert _login(client, username, "wrong-4").status_code == 429
+
+    expected_fp = _username_fingerprint(username)
+    failed = _events(db, "auth.login_failed")
+    throttled = _events(db, "auth.login_throttled")
+    assert len(failed) == 2
+    assert len(throttled) == 2
+    for row in failed + throttled:
+        assert row.actor_user_id is None
+        assert row.target_user_id == (user.id if known else None)
+        assert row.subject_fingerprint == expected_fp
+        assert row.details["username_fingerprint"] == expected_fp
+        if known:
+            assert row.details["username"] == username
+        else:
+            assert "username" not in row.details
+
+    if known:
+        assert _login(client, username, "a-secure-password").status_code == 200
+        succeeded = _events(db, "auth.login_succeeded")
+        assert len(succeeded) == 1
+        assert succeeded[0].subject_fingerprint == expected_fp
+
+
+def test_recent_login_failure_count_uses_indexed_subject_fingerprint(db, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from al_medlit.administration.models import AdminAuditEvent
+    from al_medlit.auth import service
+    from al_medlit.core.config import settings
+
+    monkeypatch.setattr(settings, "login_failure_threshold", 3)
+    _make_user(db, "indexed-lookup")
+    db.commit()
+
+    # Record events without JSON details["username_fingerprint"] or target_user_id
+    # to confirm both failure-count and last-success queries filter on indexed
+    # AdminAuditEvent.subject_fingerprint rather than scanning JSON details.
+    fp = service._username_fingerprint("indexed-lookup")
+    now = datetime.now(UTC)
+    db.add(
+        AdminAuditEvent(
+            event_type=service.LOGIN_FAILED_EVENT,
+            actor_user_id=None,
+            target_user_id=None,
+            subject_fingerprint=fp,
+            details={"reason": "bad_password"},
+            created_at=now - timedelta(seconds=2),
+        )
+    )
+    db.commit()
+
+    assert service._recent_login_failure_count(db, "indexed-lookup") == 1
+
+    db.add(
+        AdminAuditEvent(
+            event_type=service.LOGIN_SUCCEEDED_EVENT,
+            actor_user_id=None,
+            target_user_id=None,
+            subject_fingerprint=fp,
+            details={},
+            created_at=now - timedelta(seconds=1),
+        )
+    )
+    db.commit()
+
+    assert service._recent_login_failure_count(db, "indexed-lookup") == 0

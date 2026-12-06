@@ -1,6 +1,16 @@
 from datetime import datetime
 
-from sqlalchemy import DDL, Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, event
+from sqlalchemy import (
+    DDL,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    event,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from al_medlit.core.database import Base
@@ -67,12 +77,25 @@ class AccountActionToken(Base, IntPrimaryKeyMixin, TimestampMixin):
 
 class AdminAuditEvent(Base, IntPrimaryKeyMixin):
     __tablename__ = "admin_audit_events"
+    __table_args__ = (
+        Index(
+            "ix_admin_audit_events_event_subject_created",
+            "event_type",
+            "subject_fingerprint",
+            "created_at",
+        ),
+    )
 
     event_type: Mapped[str] = mapped_column(String(120), index=True)
     # Deliberately retain identifiers without foreign keys. Audit history must
     # survive any future out-of-band account/workspace removal workflow.
     actor_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     target_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    subject_fingerprint: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
     workspace_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
