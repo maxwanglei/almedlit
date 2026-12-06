@@ -6,6 +6,7 @@ import time
 from threading import Event, Thread
 
 from al_medlit.core.database import SessionLocal
+from al_medlit.inference.execution import reconcile_stale_inference_runs
 from al_medlit.training.run_execution import reconcile_stale_training_runs
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ def reconcile_once(stop_requested: Event) -> None:
 
     with SessionLocal() as db:
         reconcile_stale_training_runs(db, should_stop=stop_requested.is_set)
+        if not stop_requested.is_set():
+            reconcile_stale_inference_runs(db, should_stop=stop_requested.is_set)
         if not stop_requested.is_set():
             reconcile_feedback_scoring_runs(db)
 

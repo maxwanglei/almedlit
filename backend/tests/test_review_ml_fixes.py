@@ -8,7 +8,7 @@ import pytest
 from al_medlit.core.exceptions import ConflictError
 from al_medlit.core.storage import ObjectStorageError
 from al_medlit.inference import execution
-from al_medlit.training.compute.base import JobBundle
+from al_medlit.training.compute.base import ComputeSubmission, JobBundle
 from al_medlit.training.evaluation.evidence import EvidenceEvaluationReport, comparison_tier
 from al_medlit.training.model_types.evidence_peft import training
 from al_medlit.training.model_types.evidence_peft.config import EvidenceLoRAConfig
@@ -37,6 +37,7 @@ def test_failed_remote_attempt_does_not_remove_retry_files(tmp_path, monkeypatch
             id=run_id,
             project_id=7,
             status="running" if phase == "finalization" else "queued",
+            external_job_id=None,
             compute_profile=SimpleNamespace(backend="ssh_slurm"),
             metrics={"remote_result_ready": phase == "finalization"},
             diagnostics_artifact_id=None,
@@ -58,16 +59,30 @@ def test_failed_remote_attempt_does_not_remove_retry_files(tmp_path, monkeypatch
         run.status = "succeeded"
         return run
 
-    def build(db, storage, *, run_id, work_root, **kwargs):
+    bundle_sessions = {}
+
+    def stage_bundle(db, storage, *, run_id, work_root, **kwargs):
         directory = Path(work_root) / f"inference-run-{run_id}"
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "job.json").write_text("result")
-        return JobBundle(job_key="inference-1", command=("infer",), local_bundle_path=directory)
+        bundle = JobBundle(
+            job_key="inference-1", command=("infer",), local_bundle_path=directory
+        )
+        bundle_sessions[str(directory)] = db.name
+        return SimpleNamespace(bundle=bundle)
 
-    def submit(db, *, run_id, bundle, **kwargs):
-        read_retry_output(db, bundle.local_bundle_path / "job.json")
+    def submit_bundle(backend_obj, bundle):
+        session_name = bundle_sessions[str(bundle.local_bundle_path)]
+        read_retry_output(
+            SimpleNamespace(name=session_name),
+            bundle.local_bundle_path / "job.json",
+        )
+        return ComputeSubmission(external_job_id="slurm:1", status="submitted")
+
+    def commit_submission(db, *, run_id, submission, **_kwargs):
         run = run_for_session(db, run_id)
-        run.status = "submitted"
+        run.status = submission.status
+        run.external_job_id = submission.external_job_id
         return run
 
     def record_orphans(*args, **kwargs):
@@ -76,8 +91,9 @@ def test_failed_remote_attempt_does_not_remove_retry_files(tmp_path, monkeypatch
     monkeypatch.setattr(execution.service, "get_inference_run", run_for_session)
     monkeypatch.setattr(execution.service, "lock_inference_run", run_for_session)
     monkeypatch.setattr(execution, "_finalize_locked_remote_inference", finalize)
-    monkeypatch.setattr(execution, "build_inference_bundle", build)
-    monkeypatch.setattr(execution.service, "submit_inference_run", submit)
+    monkeypatch.setattr(execution, "_stage_and_upload_inference_bundle", stage_bundle)
+    monkeypatch.setattr(execution, "_submit_remote_bundle", submit_bundle)
+    monkeypatch.setattr(execution, "_commit_remote_submission", commit_submission)
     monkeypatch.setattr(execution, "_record_orphans", record_orphans)
     monkeypatch.setattr(execution, "_record_orphan_if_unreferenced", record_orphans)
     backend = object.__new__(execution.SSHSlurmComputeBackend)

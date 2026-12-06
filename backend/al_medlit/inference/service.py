@@ -17,7 +17,7 @@ from al_medlit.auth.tenancy import (
     resource_access_clause,
 )
 from al_medlit.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
-from al_medlit.core.storage import ObjectStorage, ObjectStorageError
+from al_medlit.core.storage import ObjectStorage, ObjectStorageError, StoredObject
 from al_medlit.corpus.models import Document, DocumentSentence
 from al_medlit.evidence import service as evidence_service
 from al_medlit.evidence.models import EvidenceTargetVersion
@@ -750,53 +750,104 @@ def store_inference_diagnostics(
     diagnostics: dict,
     actor_user_id: int | None,
     commit: bool = True,
+    stored: StoredObject | None = None,
 ) -> int:
-    run = get_inference_run(db, run_id)
-    compressed = gzip.compress(canonical_json_bytes(diagnostics), mtime=0)
-    workspace_id = db.get(Project, run.project_id).workspace_id
-    key = (
-        f"workspaces/{workspace_id}/inference/{run.id}/"
-        f"{uuid4().hex}-diagnostics.json.gz"
-    )
-    stored = storage.put_stream(
-        key,
-        BytesIO(compressed),
-        length=len(compressed),
-        content_type="application/gzip",
-    )
-    artifact = register_stored_artifact(
-        db,
-        project_id=run.project_id,
-        artifact_type="inference_diagnostics",
-        stored=stored,
-        manifest={
-            "schema_version": "inference-diagnostics-v1",
-            "run_id": run.id,
-            "checkpoint_id": run.checkpoint_id,
-            "corpus_snapshot_id": run.corpus_snapshot_id,
-            "compression": "gzip",
-        },
-        created_by_user_id=actor_user_id,
-        schema_version="inference-diagnostics-v1",
-    )
-    add_lineage_edge(
-        db,
-        upstream_artifact_id=run.checkpoint.artifact_id,
-        downstream_artifact_id=artifact.id,
-        relationship_type="produced_diagnostics",
-    )
-    add_lineage_edge(
-        db,
-        upstream_artifact_id=run.corpus_snapshot.artifact_id,
-        downstream_artifact_id=artifact.id,
-        relationship_type="inferred_over",
-    )
-    run.diagnostics_artifact_id = artifact.id
-    if commit:
-        db.commit()
-    else:
-        db.flush()
-    return artifact.id
+    from al_medlit.lineage.service import _record_orphan_if_unreferenced
+
+    uploaded_key: str | None = None
+    if stored is None:
+        run = get_inference_run(db, run_id)
+        project_id = run.project_id
+        workspace_id = db.get(Project, project_id).workspace_id
+        if commit:
+            db.rollback()
+        compressed = gzip.compress(canonical_json_bytes(diagnostics), mtime=0)
+        key = (
+            f"workspaces/{workspace_id}/inference/{run_id}/"
+            f"{uuid4().hex}-diagnostics.json.gz"
+        )
+        uploaded_key = key
+        stored = storage.put_stream(
+            key,
+            BytesIO(compressed),
+            length=len(compressed),
+            content_type="application/gzip",
+        )
+    try:
+        if commit:
+            project_id = (
+                db.query(InferenceRun.project_id)
+                .filter(InferenceRun.id == run_id)
+                .scalar()
+            )
+            if project_id is None:
+                raise NotFoundError("Inference run not found")
+            (
+                db.query(Project)
+                .filter(Project.id == project_id)
+                .populate_existing()
+                .with_for_update()
+                .one()
+            )
+            run = lock_inference_run(db, run_id)
+            if run.diagnostics_artifact_id is not None:
+                existing_id = run.diagnostics_artifact_id
+                db.rollback()
+                if uploaded_key is not None:
+                    _record_orphan_if_unreferenced(
+                        db,
+                        uploaded_key,
+                        origin="inference_diagnostics_superseded",
+                        error=ConflictError("Inference diagnostics already stored"),
+                    )
+                return existing_id
+        else:
+            run = get_inference_run(db, run_id)
+
+        artifact = register_stored_artifact(
+            db,
+            project_id=run.project_id,
+            artifact_type="inference_diagnostics",
+            stored=stored,
+            manifest={
+                "schema_version": "inference-diagnostics-v1",
+                "run_id": run.id,
+                "checkpoint_id": run.checkpoint_id,
+                "corpus_snapshot_id": run.corpus_snapshot_id,
+                "compression": "gzip",
+            },
+            created_by_user_id=actor_user_id,
+            schema_version="inference-diagnostics-v1",
+        )
+        add_lineage_edge(
+            db,
+            upstream_artifact_id=run.checkpoint.artifact_id,
+            downstream_artifact_id=artifact.id,
+            relationship_type="produced_diagnostics",
+        )
+        add_lineage_edge(
+            db,
+            upstream_artifact_id=run.corpus_snapshot.artifact_id,
+            downstream_artifact_id=artifact.id,
+            relationship_type="inferred_over",
+        )
+        run.diagnostics_artifact_id = artifact.id
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+        return artifact.id
+    except Exception as exc:
+        if commit:
+            db.rollback()
+            if uploaded_key is not None:
+                _record_orphan_if_unreferenced(
+                    db,
+                    uploaded_key,
+                    origin="inference_diagnostics_rollback",
+                    error=exc,
+                )
+        raise
 
 
 def submit_inference_run(

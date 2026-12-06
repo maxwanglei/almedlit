@@ -32,6 +32,9 @@ from al_medlit.core.exceptions import (
     ValidationError,
 )
 from al_medlit.core.storage import ObjectStorage
+from al_medlit.inference.execution import (
+    reconcile_stale_inference_runs as reconcile_stale_inference_runs,
+)
 from al_medlit.model_artifacts import quota as artifact_quota
 from al_medlit.model_artifacts import service as artifact_service
 from al_medlit.model_artifacts.models import (

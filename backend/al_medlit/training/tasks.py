@@ -84,11 +84,14 @@ def execute_training_run_task(training_run_id: int) -> int:
 
 @app.task(name="al_medlit.training.reconcile_training_runs")
 def reconcile_training_runs_task() -> list[int]:
+    from al_medlit.inference.execution import reconcile_stale_inference_runs
     from al_medlit.training.run_execution import reconcile_stale_training_runs
 
     db = SessionLocal()
     try:
-        return reconcile_stale_training_runs(db)
+        recovered = reconcile_stale_training_runs(db)
+        reconcile_stale_inference_runs(db)
+        return recovered
     finally:
         db.close()
 

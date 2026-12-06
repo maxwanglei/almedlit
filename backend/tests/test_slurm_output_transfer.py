@@ -240,3 +240,136 @@ def test_artifact_download_command_rejects_remote_shell_metacharacters(tmp_path)
             remote_relative_path="outputs/result;touch-pwned",
             local_destination=tmp_path / "result",
         )
+
+
+def test_retrieve_remote_result_rejects_missing_infer_log_before_scheduler_append(tmp_path):
+    from al_medlit.inference import execution
+
+    result_payload = b'{"schema_version":"inference-window-logits-v1","windows":[]}'
+    manifest = _manifest(
+        {
+            "inference-result.json": {
+                "size_bytes": len(result_payload),
+                "checksum_sha256": _sha256(result_payload),
+            }
+        }
+    )
+    manifest = manifest.replace(b'"kind":"training"', b'"kind":"inference"').replace(
+        b'"status":"succeeded"',
+        b'"job_key":"inference:7","status":"succeeded"',
+    )
+    scheduler_stdout = b"scheduler stdout line\n"
+    runner = TransferRunner(
+        [
+            ("stat", len(manifest)),
+            ("download", manifest),
+            ("stat", len(result_payload)),
+            ("download", result_payload),
+            # collect_scheduler_logs: test -f/stat/download stdout, test -f stderr (missing)
+            ("stat", ""),
+            ("stat", len(scheduler_stdout)),
+            ("download", scheduler_stdout),
+            ("error", ""),
+        ]
+    )
+    backend = _backend(tmp_path, runner)
+    output_root = tmp_path / "outputs"
+
+    with pytest.raises(execution._CorruptRemoteOutputError, match="infer\\.log"):
+        execution._retrieve_remote_result(backend, run_id=7, output_root=output_root)
+
+    assert (output_root / "scheduler.stdout").is_file()
+    assert not (output_root / "infer.log").exists()
+
+
+def test_remote_cleanup_executes_zero_db_queries_with_real_slurm_backend(
+    db, object_storage, tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import event
+    from test_inference_candidate_queries import _inference_scope
+
+    from al_medlit.training import remote_cleanup
+
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.write_text("cluster.example.org ssh-ed25519 AAAA\n", encoding="utf-8")
+    scope = _inference_scope(db, run_status="failed")
+    scope.run.compute_profile.backend = "ssh_slurm"
+    scope.run.compute_profile.config = {
+        "site_profile": "generic",
+        "host": "cluster.example.org",
+        "username": "researcher",
+        "known_hosts_file": str(known_hosts),
+        "remote_root": "/scratch/al-medlit",
+        "resources": {"account": "project-1", "partition": "gpu"},
+        "apptainer_image": "/images/al-medlit.sif",
+        "apptainer_module": "apptainer/1.3.6",
+    }
+    scope.run.completed_at = datetime.now(UTC) - timedelta(days=8)
+    db.commit()
+
+    scheduler_stderr = b"slurm step failed\n"
+    runner = TransferRunner(
+        [
+            ("error", ""),  # test -f scheduler.stdout -> absent
+            ("stat", ""),  # test -f scheduler.stderr -> present
+            ("stat", len(scheduler_stderr)),
+            ("download", scheduler_stderr),
+            ("stat", ""),  # rm -rf job dir
+            ("error", ""),  # test -d .base-model-cache -> absent
+        ]
+    )
+    engine = db.get_bind()
+    recording = False
+    recorded_queries: list[str] = []
+
+    def on_query(_conn, _cursor, statement, _params, _context, _executemany):
+        if recording:
+            recorded_queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", on_query)
+    orig_run = runner.run
+    orig_put_stream = object_storage.put_stream
+
+    def checked_run(argv, **kwargs):
+        nonlocal recording
+        assert not db.in_transaction()
+        recording = True
+        try:
+            return orig_run(argv, **kwargs)
+        finally:
+            recording = False
+
+    def checked_put_stream(*args, **kwargs):
+        nonlocal recording
+        assert not db.in_transaction()
+        recording = True
+        try:
+            return orig_put_stream(*args, **kwargs)
+        finally:
+            recording = False
+
+    monkeypatch.setattr(runner, "run", checked_run)
+    monkeypatch.setattr(object_storage, "put_stream", checked_put_stream)
+    orig_build = remote_cleanup.build_compute_backend
+
+    def build_with_runner(profile):
+        nonlocal recording
+        assert not db.in_transaction()
+        recording = True
+        try:
+            backend = orig_build(profile)
+            backend.runner = runner
+            return backend
+        finally:
+            recording = False
+
+    monkeypatch.setattr(remote_cleanup, "build_compute_backend", build_with_runner)
+
+    try:
+        assert remote_cleanup.cleanup_remote_inference_jobs(db, object_storage) == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", on_query)
+
+    assert recorded_queries == [], f"Unexpected DB queries during SSH/S3: {recorded_queries}"

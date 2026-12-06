@@ -194,3 +194,172 @@ def test_eager_scheduled_maintenance_skips_tasks_already_run_by_loops(monkeypatc
     assert "al_medlit.inference.cleanup_remote_jobs" in executed
     assert "al_medlit.model_artifacts.garbage_collect" in executed
     assert "al_medlit.model_artifacts.expire_reservations" in executed
+
+
+def test_reconcile_stale_inference_runs_fails_only_stale_local_runs(db, monkeypatch):
+    from test_inference_candidate_queries import _inference_scope
+
+    from al_medlit.core.exceptions import ValidationError
+    from al_medlit.inference import execution
+    from al_medlit.inference import models as inference_models
+    from al_medlit.training.models import ComputeProfile
+
+    now = datetime.now(UTC)
+    stale_scope = _inference_scope(db, run_status="running")
+    stale_scope.run.started_at = now - timedelta(hours=2)
+    stale_scope.run.external_job_id = f"local:inference-{stale_scope.run.id}"
+
+    fresh_run = inference_models.InferenceRun(
+        project_id=stale_scope.project.id,
+        corpus_snapshot_id=stale_scope.run.corpus_snapshot_id,
+        checkpoint_id=stale_scope.run.checkpoint_id,
+        compute_profile_id=stale_scope.run.compute_profile_id,
+        name="Fresh local run",
+        target_version_ids=stale_scope.run.target_version_ids,
+        window_config={},
+        decoder_config={},
+        status="running",
+        idempotency_key="fresh-local-run",
+        external_job_id="local:fresh",
+        started_at=now - timedelta(minutes=5),
+        created_by_user_id=stale_scope.user.id,
+    )
+    slurm_profile = ComputeProfile(
+        project_id=stale_scope.project.id,
+        name="slurm-profile",
+        backend="ssh_slurm",
+        config={},
+        status="active",
+        created_by_user_id=stale_scope.user.id,
+    )
+    db.add_all([fresh_run, slurm_profile])
+    db.flush()
+
+    remote_run = inference_models.InferenceRun(
+        project_id=stale_scope.project.id,
+        corpus_snapshot_id=stale_scope.run.corpus_snapshot_id,
+        checkpoint_id=stale_scope.run.checkpoint_id,
+        compute_profile_id=slurm_profile.id,
+        name="Old remote run",
+        target_version_ids=stale_scope.run.target_version_ids,
+        window_config={},
+        decoder_config={},
+        status="running",
+        idempotency_key="old-remote-run",
+        external_job_id="slurm:101",
+        started_at=now - timedelta(days=3),
+        created_by_user_id=stale_scope.user.id,
+    )
+    queued_run = inference_models.InferenceRun(
+        project_id=stale_scope.project.id,
+        corpus_snapshot_id=stale_scope.run.corpus_snapshot_id,
+        checkpoint_id=stale_scope.run.checkpoint_id,
+        compute_profile_id=stale_scope.run.compute_profile_id,
+        name="Queued local run",
+        target_version_ids=stale_scope.run.target_version_ids,
+        window_config={},
+        decoder_config={},
+        status="queued",
+        idempotency_key="queued-local-run",
+        created_by_user_id=stale_scope.user.id,
+    )
+    db.add_all([remote_run, queued_run])
+    db.commit()
+
+    with pytest.raises(ValidationError):
+        execution.reconcile_stale_inference_runs(db, now=now, stale_after_seconds=30)
+
+    recovered = execution.reconcile_stale_inference_runs(
+        db, now=now, stale_after_seconds=3600
+    )
+    assert recovered == [stale_scope.run.id]
+    db.expire_all()
+
+    stale_after = db.get(inference_models.InferenceRun, stale_scope.run.id)
+    assert stale_after.status == "failed"
+    assert stale_after.completed_at is not None
+    assert stale_after.failure_reason
+    assert db.get(inference_models.InferenceRun, fresh_run.id).status == "running"
+    assert db.get(inference_models.InferenceRun, remote_run.id).status == "running"
+    assert db.get(inference_models.InferenceRun, queued_run.id).status == "queued"
+
+    # Default timeout comes from settings.training_max_runtime_seconds.
+    monkeypatch.setattr(settings, "training_max_runtime_seconds", 120)
+    assert execution.reconcile_stale_inference_runs(db, now=now) == [fresh_run.id]
+    db.expire_all()
+    assert db.get(inference_models.InferenceRun, fresh_run.id).status == "failed"
+
+
+def test_maintenance_and_celery_task_reconcile_stale_local_inference(
+    db, testing_session_factory, monkeypatch
+):
+    from test_inference_candidate_queries import _inference_scope
+
+    from al_medlit.inference import models as inference_models
+    from al_medlit.training import tasks
+
+    monkeypatch.setattr(settings, "training_max_runtime_seconds", 120)
+    monkeypatch.setattr(maintenance, "SessionLocal", testing_session_factory)
+    monkeypatch.setattr(tasks, "SessionLocal", testing_session_factory)
+
+    scope1 = _inference_scope(db, run_status="running")
+    scope1.run.started_at = datetime.now(UTC) - timedelta(minutes=10)
+    scope1.run.external_job_id = f"local:inference-{scope1.run.id}"
+    db.commit()
+
+    maintenance.reconcile_once(Event())
+    db.expire_all()
+    assert db.get(inference_models.InferenceRun, scope1.run.id).status == "failed"
+
+    run2 = inference_models.InferenceRun(
+        project_id=scope1.project.id,
+        corpus_snapshot_id=scope1.run.corpus_snapshot_id,
+        checkpoint_id=scope1.run.checkpoint_id,
+        compute_profile_id=scope1.run.compute_profile_id,
+        name="Task stale local run",
+        target_version_ids=scope1.run.target_version_ids,
+        window_config={},
+        decoder_config={},
+        status="running",
+        idempotency_key="task-stale-local-run",
+        external_job_id="local:task-stale",
+        started_at=datetime.now(UTC) - timedelta(minutes=10),
+        created_by_user_id=scope1.user.id,
+    )
+    db.add(run2)
+    db.commit()
+
+    training_ids = tasks.reconcile_training_runs_task()
+    assert training_ids == []
+    db.expire_all()
+    assert db.get(inference_models.InferenceRun, run2.id).status == "failed"
+
+
+def test_shutdown_after_lock_stops_before_inference_mutation(db, monkeypatch):
+    from test_inference_candidate_queries import _inference_scope
+
+    from al_medlit.inference import execution, service
+    from al_medlit.inference import models as inference_models
+
+    scope = _inference_scope(db, run_status="running")
+    scope.run.started_at = datetime.now(UTC) - timedelta(hours=2)
+    scope.run.external_job_id = f"local:inference-{scope.run.id}"
+    db.commit()
+
+    stop_requested = Event()
+    original_lock = service.lock_inference_run
+
+    def stop_after_lock(*args, **kwargs):
+        result = original_lock(*args, **kwargs)
+        stop_requested.set()
+        return result
+
+    monkeypatch.setattr(service, "lock_inference_run", stop_after_lock)
+    assert (
+        execution.reconcile_stale_inference_runs(
+            db, stale_after_seconds=3600, should_stop=stop_requested.is_set
+        )
+        == []
+    )
+    db.expire_all()
+    assert db.get(inference_models.InferenceRun, scope.run.id).status == "running"
