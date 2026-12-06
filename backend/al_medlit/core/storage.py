@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -91,20 +92,74 @@ class LocalObjectStorage:
     def __init__(self, root_dir: str | Path) -> None:
         self.root = Path(root_dir)
 
+    @staticmethod
+    def _validate_relative_name(
+        value: str,
+        *,
+        allow_empty: bool,
+        allow_trailing_slash: bool,
+        kind: str,
+    ) -> None:
+        """Reject traversal, empty segments, backslashes, or root-targeting names."""
+        if not isinstance(value, str) or "\x00" in value or "\\" in value or value.startswith("/"):
+            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+        if not value:
+            if allow_empty:
+                return
+            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+        if value.endswith("/"):
+            if not allow_trailing_slash:
+                raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+            trimmed = value[:-1]
+            if not trimmed:
+                raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+        else:
+            trimmed = value
+        if any(segment in {"", ".", ".."} for segment in trimmed.split("/")):
+            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+
     def _path(self, key: str) -> Path:
+        self._validate_relative_name(
+            key,
+            allow_empty=False,
+            allow_trailing_slash=False,
+            kind="key",
+        )
         self.root.mkdir(parents=True, exist_ok=True)
-        path = (self.root / key).resolve()
-        if not path.is_relative_to(self.root.resolve()):
+        root_resolved = self.root.resolve()
+        path = (root_resolved / key).resolve()
+        if path == root_resolved or not path.is_relative_to(root_resolved):
             raise ObjectStorageError(f"Invalid object key: {key!r}")
         return path
 
     def list_objects(self, prefix: str) -> Iterator[StorageInventoryObject]:
-        candidate = self._path(prefix)
-        directory = candidate if not prefix or prefix.endswith("/") else candidate.parent
+        self._validate_relative_name(
+            prefix,
+            allow_empty=True,
+            allow_trailing_slash=True,
+            kind="prefix",
+        )
+        self.root.mkdir(parents=True, exist_ok=True)
+        root_resolved = self.root.resolve()
+        if not prefix:
+            directory = root_resolved
+        else:
+            candidate = (root_resolved / prefix).resolve()
+            if not candidate.is_relative_to(root_resolved):
+                raise ObjectStorageError(f"Invalid object prefix: {prefix!r}")
+            directory = candidate if prefix.endswith("/") else candidate.parent
+        return self._iter_objects(directory, root_resolved, prefix)
+
+    def _iter_objects(
+        self,
+        directory: Path,
+        root_resolved: Path,
+        prefix: str,
+    ) -> Iterator[StorageInventoryObject]:
         if not directory.is_dir():
             return
         for path in directory.rglob("*"):
-            key = path.relative_to(self.root.resolve()).as_posix()
+            key = path.relative_to(root_resolved).as_posix()
             if key.startswith(prefix) and path.is_file() and not path.is_symlink():
                 yield StorageInventoryObject(
                     key=key,
@@ -142,6 +197,8 @@ class LocalObjectStorage:
             raise ObjectStorageError("length must be non-negative")
 
         path = self._path(key)
+        if path.is_dir():
+            raise ObjectStorageError(f"Invalid object key: {key!r}")
         path.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         size = 0
@@ -186,6 +243,10 @@ class LocalObjectStorage:
         path = self._path(key)
         if not path.is_file():
             raise ObjectNotFoundError(f"Object not found: {key!r}")
+        return self._iter_file_bytes(path, chunk_size)
+
+    @staticmethod
+    def _iter_file_bytes(path: Path, chunk_size: int) -> Iterator[bytes]:
         with path.open("rb") as source:
             while chunk := source.read(chunk_size):
                 yield chunk
@@ -235,7 +296,10 @@ class LocalObjectStorage:
         )
 
     def delete(self, key: str) -> None:
-        self._path(key).unlink(missing_ok=True)
+        path = self._path(key)
+        if path.is_dir():
+            raise ObjectStorageError(f"Invalid object key: {key!r}")
+        path.unlink(missing_ok=True)
 
 
 class MinioObjectStorage:
@@ -303,9 +367,15 @@ class MinioObjectStorage:
             secure=secure,
             http_client=http_client,
         )
+        from minio.error import S3Error
+
         with _minio_errors():
             if not self.client.bucket_exists(bucket):
-                self.client.make_bucket(bucket)
+                try:
+                    self.client.make_bucket(bucket)
+                except S3Error as exc:
+                    if exc.code != "BucketAlreadyOwnedByYou":
+                        raise
 
     def _server_side_encryption(self):
         if self.encryption_mode == "none":
@@ -348,7 +418,16 @@ class MinioObjectStorage:
         if length is not None and length < 0:
             raise ObjectStorageError("length must be non-negative")
 
-        hashing_stream = _HashingReader(stream)
+        if length == 0:
+            extra = stream.read(1)
+            if not isinstance(extra, bytes):
+                raise ObjectStorageError("Object streams must yield bytes")
+            if extra:
+                raise ObjectStorageError(
+                    f"Stream length mismatch for {key!r}: expected 0, received more than 0"
+                )
+
+        hashing_stream = _HashingReader(stream, expected_length=length, key=key)
         kwargs: dict = {}
         object_length = -1 if length is None else length
         if length is None:
@@ -366,7 +445,6 @@ class MinioObjectStorage:
                 **kwargs,
             )
         if length is not None and hashing_stream.size_bytes != length:
-            self.delete(key)
             raise ObjectStorageError(
                 f"Stream length mismatch for {key!r}: expected {length}, "
                 f"received {hashing_stream.size_bytes}"
@@ -465,30 +543,89 @@ def _minio_http_error():
 
 @contextmanager
 def _minio_errors():
-    from minio.error import S3Error
+    from minio.error import MinioException
     from urllib3.exceptions import HTTPError
 
     try:
         yield
-    except (S3Error, HTTPError) as exc:
+    except (MinioException, HTTPError) as exc:
         raise ObjectStorageError(str(exc)) from exc
 
 
 class _HashingReader:
     """File-like adapter used to checksum a MinIO upload without buffering it."""
 
-    def __init__(self, source: BinaryIO) -> None:
+    def __init__(
+        self,
+        source: BinaryIO,
+        *,
+        expected_length: int | None = None,
+        key: str = "",
+    ) -> None:
         self.source = source
+        self._expected_length = expected_length
+        self._key = key
         self._digest = hashlib.sha256()
         self.size_bytes = 0
 
-    def read(self, size: int = -1) -> bytes:
+    def _raise_length_mismatch(self, detail: str) -> None:
+        raise ObjectStorageError(
+            f"Stream length mismatch for {self._key!r}: "
+            f"expected {self._expected_length}, {detail}"
+        )
+
+    def _read_chunk(self, size: int) -> bytes:
         chunk = self.source.read(size)
-        if chunk and not isinstance(chunk, bytes):
+        if not isinstance(chunk, bytes):
             raise ObjectStorageError("Object streams must yield bytes")
-        if chunk:
-            self._digest.update(chunk)
-            self.size_bytes += len(chunk)
+        return chunk
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if self._expected_length is None:
+            chunk = self._read_chunk(size)
+            if chunk:
+                self._digest.update(chunk)
+                self.size_bytes += len(chunk)
+            return chunk
+
+        remaining = self._expected_length - self.size_bytes
+        if remaining <= 0:
+            extra = self._read_chunk(1)
+            if extra:
+                self._raise_length_mismatch(f"received more than {self._expected_length}")
+            return b""
+
+        if size < 0:
+            chunks: list[bytes] = []
+            while True:
+                step = min(1024 * 1024, (self._expected_length - self.size_bytes) + 1)
+                chunk = self._read_chunk(step)
+                if not chunk:
+                    break
+                self._digest.update(chunk)
+                self.size_bytes += len(chunk)
+                if self.size_bytes > self._expected_length:
+                    self._raise_length_mismatch(f"received more than {self._expected_length}")
+                chunks.append(chunk)
+            if self.size_bytes != self._expected_length:
+                self._raise_length_mismatch(f"received {self.size_bytes}")
+            return b"".join(chunks)
+
+        chunk = self._read_chunk(min(size, remaining + 1))
+        if not chunk:
+            if self.size_bytes < self._expected_length:
+                self._raise_length_mismatch(f"received {self.size_bytes}")
+            return b""
+        self._digest.update(chunk)
+        self.size_bytes += len(chunk)
+        if self.size_bytes > self._expected_length:
+            self._raise_length_mismatch(f"received more than {self._expected_length}")
+        if self.size_bytes == self._expected_length:
+            extra = self._read_chunk(1)
+            if extra:
+                self._raise_length_mismatch(f"received more than {self._expected_length}")
         return chunk
 
     @property
@@ -514,11 +651,14 @@ def build_object_storage() -> ObjectStorage:
 
 
 _storage: ObjectStorage | None = None
+_storage_lock = threading.Lock()
 
 
 def get_object_storage() -> ObjectStorage:
     """FastAPI dependency. Lazily built so importing the app never dials MinIO."""
     global _storage
     if _storage is None:
-        _storage = build_object_storage()
+        with _storage_lock:
+            if _storage is None:
+                _storage = build_object_storage()
     return _storage

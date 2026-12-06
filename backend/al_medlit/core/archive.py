@@ -60,6 +60,10 @@ def _validate_zip_inventory(source: BinaryIO, limits: ArchiveExtractionLimits) -
 
     source.seek(0, 2)
     archive_size = source.tell()
+    if archive_size > limits.max_archive_bytes:
+        raise ArchiveExtractionError(
+            f"Archive exceeds the {limits.max_archive_bytes}-byte input limit"
+        )
     tail_size = min(
         archive_size,
         _END_OF_CENTRAL_DIRECTORY.size + _MAX_ZIP_COMMENT_BYTES,
@@ -182,7 +186,7 @@ def _validated_archive_members(
                 member.filename,
                 forbidden_suffixes=forbidden_suffixes,
             )
-        if member.create_system == 3:
+        if member.create_system in (3, 19):
             file_type = stat.S_IFMT(member.external_attr >> 16)
             expected_type = stat.S_IFDIR if is_directory else stat.S_IFREG
             if file_type not in (0, expected_type):
@@ -215,6 +219,20 @@ def _validated_archive_members(
             )
         validated.append((member, path))
     return validated
+
+
+def _ensure_directory(directory: Path, root: Path, created_dirs: list[Path]) -> None:
+    """Create missing directories under ``root`` and record them for failure rollback."""
+
+    relative = directory.relative_to(root)
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if not current.exists() and not current.is_symlink():
+            current.mkdir()
+            created_dirs.append(current)
+        elif not current.is_dir():
+            current.mkdir(exist_ok=True)
 
 
 def extract_zip_bounded(
@@ -250,17 +268,20 @@ def extract_zip_bounded(
                     extraction_limits,
                     forbidden_suffixes=forbidden_suffixes,
                 )
+                created_files: list[Path] = []
+                created_dirs: list[Path] = []
                 total_written = 0
-                for member, path in members:
-                    if member.is_dir():
-                        path.mkdir(parents=True, exist_ok=True)
-                        continue
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    member_written = 0
-                    target_opened = False
-                    try:
+                try:
+                    for member, path in members:
+                        if member.is_dir():
+                            _ensure_directory(path, resolved_destination, created_dirs)
+                            continue
+                        _ensure_directory(path.parent, resolved_destination, created_dirs)
+                        member_written = 0
+                        existed_before = path.exists() or path.is_symlink()
                         with archive.open(member) as source, path.open("wb") as target:
-                            target_opened = True
+                            if not existed_before:
+                                created_files.append(path)
                             while chunk := source.read(1024 * 1024):
                                 member_written += len(chunk)
                                 if member_written > extraction_limits.max_member_bytes:
@@ -273,11 +294,14 @@ def extract_zip_bounded(
                                         "Archive exceeded its total extraction limit"
                                     )
                                 target.write(chunk)
-                    except Exception:
-                        if target_opened:
-                            with suppress(OSError):
-                                path.unlink(missing_ok=True)
-                        raise
+                except Exception:
+                    for created_file in reversed(created_files):
+                        with suppress(OSError):
+                            created_file.unlink(missing_ok=True)
+                    for created_dir in reversed(created_dirs):
+                        with suppress(OSError):
+                            created_dir.rmdir()
+                    raise
     except ArchiveExtractionError:
         raise
     except zipfile.BadZipFile as exc:

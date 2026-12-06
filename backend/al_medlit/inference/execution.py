@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -811,6 +812,7 @@ def build_inference_bundle(
     run_id: int,
     backend: SSHSlurmComputeBackend,
     work_root: str | Path | None = None,
+    uploaded_keys: list[str] | None = None,
 ) -> JobBundle:
     run = service.get_inference_run(db, run_id)
     project = db.get(Project, run.project_id)
@@ -996,7 +998,12 @@ def build_inference_bundle(
         bundle_files.extend(item["path"] for item in base_model["package"]["files"])
     archive_path = directory / "job-bundle.zip"
     _deterministic_zip(archive_path, directory, bundle_files)
-    key = f"projects/{run.project_id}/inference/runs/{run.id}/job-bundle.zip"
+    key = (
+        f"projects/{run.project_id}/inference/runs/{run.id}/"
+        f"{uuid4().hex}-job-bundle.zip"
+    )
+    if uploaded_keys is not None:
+        uploaded_keys.append(key)
     stored = storage.put_file(key, archive_path, content_type="application/zip")
     artifact = register_stored_artifact(
         db,
@@ -1318,13 +1325,17 @@ def _finalize_locked_remote_inference(
             diagnostics_artifact_id=diagnostics_artifact_id,
             commit=False,
         )
+    log_key = (
+        f"projects/{run.project_id}/inference/runs/{run.id}/"
+        f"{uuid4().hex}-infer.log"
+    )
+    if uploaded_keys is not None:
+        uploaded_keys.append(log_key)
     stored_log = storage.put_file(
-        f"projects/{run.project_id}/inference/runs/{run.id}/infer.log",
+        log_key,
         log_path,
         content_type="text/plain",
     )
-    if uploaded_keys is not None:
-        uploaded_keys.append(stored_log.key)
     log_artifact = register_stored_artifact(
         db,
         project_id=run.project_id,
@@ -1390,7 +1401,7 @@ def execute_inference_run(
             if work_root is not None
             else Path(settings.local_attempt_root)
         )
-        bundle_key = f"projects/{run.project_id}/inference/runs/{run.id}/job-bundle.zip"
+        uploaded_keys: list[str] = []
         try:
             root.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(
@@ -1402,6 +1413,7 @@ def execute_inference_run(
                     run_id=run.id,
                     backend=selected_backend,
                     work_root=temporary,
+                    uploaded_keys=uploaded_keys,
                 )
                 run = service.submit_inference_run(
                     db,
@@ -1411,18 +1423,18 @@ def execute_inference_run(
                 )
         except ObjectStorageError as exc:
             db.rollback()
-            _record_orphan_if_unreferenced(
+            _record_orphans(
                 db,
-                bundle_key,
+                uploaded_keys,
                 origin="inference_bundle_rollback",
                 error=exc,
             )
             raise ConflictError(str(exc)) from exc
         except Exception as exc:
             db.rollback()
-            _record_orphan_if_unreferenced(
+            _record_orphans(
                 db,
-                bundle_key,
+                uploaded_keys,
                 origin="inference_bundle_rollback",
                 error=exc,
             )

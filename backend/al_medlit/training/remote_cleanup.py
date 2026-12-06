@@ -5,6 +5,7 @@ import logging
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -112,8 +113,13 @@ def cleanup_remote_inference_jobs(
                     ]
                     if logs:
                         payload = "\n".join(logs).encode()
+                        log_key = (
+                            f"projects/{project_id}/inference/runs/{run_id}/"
+                            f"{uuid4().hex}-scheduler.log"
+                        )
+                        uploaded_key = log_key
                         stored_log = storage.put_stream(
-                            f"projects/{project_id}/inference/runs/{run_id}/scheduler.log",
+                            log_key,
                             io.BytesIO(payload),
                             length=len(payload),
                             content_type="text/plain",
