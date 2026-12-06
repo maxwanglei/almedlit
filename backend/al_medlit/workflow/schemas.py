@@ -250,6 +250,16 @@ class SplitMapCreate(InputModel):
 class SplitMapRead(SplitMapCreate, ReadModel):
     content_hash: str
     created_by_user_id: int | None
+    split_counts: dict[str, int] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def populate_split_counts(self):
+        if not self.split_counts and self.assignments:
+            counts: dict[str, int] = {}
+            for split_name in self.assignments.values():
+                counts[split_name] = counts.get(split_name, 0) + 1
+            self.split_counts = counts
+        return self
 
 
 class TrainingDatasetVersionCreate(InputModel):

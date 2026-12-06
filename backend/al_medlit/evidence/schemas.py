@@ -158,6 +158,14 @@ class EvidenceAdjudicationCreate(BaseModel):
     solo_gold: bool = False
 
 
+class EvidenceReviewerCoverageRead(BaseModel):
+    reviewer_user_id: int
+    start_sentence_id: int
+    end_sentence_id: int
+    start_sentence_ordinal: int
+    end_sentence_ordinal: int
+
+
 class EvidenceComparisonBlock(BaseModel):
     annotation_id: int
     annotator_user_id: int | None
@@ -178,3 +186,4 @@ class EvidenceAdjudicationRead(BaseModel):
     structure_version_id: int
     guideline_version_id: int
     blocks: list[EvidenceComparisonBlock]
+    reviewed_coverage: list[EvidenceReviewerCoverageRead] = Field(default_factory=list)

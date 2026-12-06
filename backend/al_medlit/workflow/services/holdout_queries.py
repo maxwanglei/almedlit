@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import String, and_, case, cast, func, literal, or_, select, true, type_coerce
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from al_medlit.core.types import JSONType
 from al_medlit.workflow import models
@@ -224,6 +224,22 @@ def historical_assignments(
                     tokens
                 )
             )
+        for value in (
+            item.payload["doi"].as_string(),
+            item.payload["metadata"]["doi"].as_string(),
+        ):
+            normalized_doi = func.lower(func.trim(cast(value, String), _IDENTITY_WHITESPACE))
+            for prefix in (
+                "https://doi.org/",
+                "http://doi.org/",
+                "https://dx.doi.org/",
+                "http://dx.doi.org/",
+                "doi:",
+            ):
+                normalized_doi = func.replace(normalized_doi, prefix, "")
+            predicates.append(
+                (literal("doi:") + func.trim(normalized_doi, _IDENTITY_WHITESPACE)).in_(tokens)
+            )
         # Older prepared records can keep identities only on their origins.
         origin_array = _json_member(db, provenance, "origins")
         if db.get_bind().dialect.name == "postgresql":
@@ -291,3 +307,395 @@ def historical_assignments(
             bool(is_protected),
             field or "text",
         )
+
+
+def _sqlite_json_path(*keys):
+    path = literal("$")
+    for key in keys:
+        path = path + literal(".") + func.json_quote(key)
+    return path
+
+
+def _pg_json_nav(root_col, *keys):
+    guards = []
+    cur = root_col
+    for key in keys[:-1]:
+        guards.append(func.jsonb_typeof(cur) == "object")
+        k = literal(key, type_=String()) if isinstance(key, str) else key
+        cur = cur.op("->", return_type=JSONType())(k)
+    guards.append(func.jsonb_typeof(cur) == "object")
+    last_k = literal(keys[-1], type_=String()) if isinstance(keys[-1], str) else keys[-1]
+    leaf = cur.op("->", return_type=JSONType())(last_k)
+    return guards, cur, last_k, leaf
+
+
+def _json_key_not_null(db: Session, root_col, *keys):
+    if db.get_bind().dialect.name == "postgresql":
+        guards, _parent, _last_k, leaf = _pg_json_nav(root_col, *keys)
+        return and_(*guards, leaf.is_not(None), func.jsonb_typeof(leaf) != "null")
+    path = _sqlite_json_path(*keys)
+    return and_(
+        func.json_type(root_col, path).is_not(None),
+        func.json_type(root_col, path) != "null",
+    )
+
+
+def _json_string_member(db: Session, root_col, *keys):
+    if db.get_bind().dialect.name == "postgresql":
+        guards, parent, last_k, leaf = _pg_json_nav(root_col, *keys)
+        text_val = parent.op("->>", return_type=String())(last_k)
+        return case(
+            (and_(*guards, func.jsonb_typeof(leaf) == "string"), text_val),
+            else_=literal(None, type_=String()),
+        )
+    path = _sqlite_json_path(*keys)
+    return case(
+        (
+            func.json_type(root_col, path) == "text",
+            cast(func.json_extract(root_col, path), String),
+        ),
+        else_=literal(None, type_=String()),
+    )
+
+
+def _json_int_or_str_member(db: Session, root_col, *keys):
+    if db.get_bind().dialect.name == "postgresql":
+        guards, parent, last_k, leaf = _pg_json_nav(root_col, *keys)
+        text_val = parent.op("->>", return_type=String())(last_k)
+        return case(
+            (and_(*guards, func.jsonb_typeof(leaf).in_(("string", "number"))), text_val),
+            else_=literal(None, type_=String()),
+        )
+    path = _sqlite_json_path(*keys)
+    return case(
+        (
+            func.json_type(root_col, path).in_(("text", "integer")),
+            cast(func.json_extract(root_col, path), String),
+        ),
+        else_=literal(None, type_=String()),
+    )
+
+
+def _json_positive_int_str_member(db: Session, root_col, key: str):
+    if db.get_bind().dialect.name == "postgresql":
+        k = literal(key, type_=String())
+        leaf = root_col.op("->", return_type=JSONType())(k)
+        txt = root_col.op("->>", return_type=String())(k)
+        return case(
+            (
+                and_(
+                    func.jsonb_typeof(root_col) == "object",
+                    func.jsonb_typeof(leaf) == "number",
+                    txt.is_not(None),
+                    txt != "",
+                    txt != "0",
+                    func.trim(txt, "0123456789") == "",
+                ),
+                txt,
+            ),
+            else_=literal(None, type_=String()),
+        )
+    path = _sqlite_json_path(key)
+    txt = cast(func.json_extract(root_col, path), String)
+    return case(
+        (
+            and_(
+                func.json_type(root_col, path) == "integer",
+                txt.is_not(None),
+                txt != "",
+                txt != "0",
+                func.trim(txt, "0123456789") == "",
+            ),
+            txt,
+        ),
+        else_=literal(None, type_=String()),
+    )
+
+
+def _normalize_pmid_token_sql(expr):
+    trimmed = func.trim(expr, _IDENTITY_WHITESPACE)
+    return case(
+        (
+            and_(
+                trimmed.is_not(None),
+                trimmed != "",
+                func.trim(trimmed, "0123456789") == "",
+            ),
+            literal("pmid:") + trimmed,
+        ),
+        else_=literal(None, type_=String()),
+    )
+
+
+_DOI_PREFIXES = (
+    "https://doi.org/",
+    "http://doi.org/",
+    "https://dx.doi.org/",
+    "http://dx.doi.org/",
+    "doi:",
+)
+
+
+def _normalize_doi_token_sql(expr):
+    lower_trimmed = func.lower(func.trim(expr, _IDENTITY_WHITESPACE))
+    stripped = case(
+        *(
+            (
+                func.substr(lower_trimmed, 1, len(prefix)) == prefix,
+                func.trim(func.substr(lower_trimmed, len(prefix) + 1), _IDENTITY_WHITESPACE),
+            )
+            for prefix in _DOI_PREFIXES
+        ),
+        else_=lower_trimmed,
+    )
+    return case(
+        (and_(stripped.is_not(None), stripped != ""), literal("doi:") + stripped),
+        else_=literal(None, type_=String()),
+    )
+
+
+def _provenance_token_predicates(db: Session, version, item, document_model, prepared, doc_tokens):
+    def _token_match(col):
+        return or_(*(col == token for token in doc_tokens))
+
+    if db.get_bind().dialect.name == "postgresql":
+        guards, _parent, _last_k, item_prov = _pg_json_nav(
+            version.provenance, "items", item.stable_key
+        )
+        safe_item_prov = case(
+            (and_(prepared, *guards, func.jsonb_typeof(item_prov) == "object"), item_prov),
+            else_=literal({}, type_=JSONType()),
+        )
+        raw_prov_tokens = safe_item_prov.op("->", return_type=JSONType())(
+            literal("identity_tokens", type_=String())
+        )
+        safe_prov_tokens = case(
+            (func.jsonb_typeof(raw_prov_tokens) == "array", raw_prov_tokens),
+            else_=literal([], type_=JSONType()),
+        )
+        prov_tokens = func.jsonb_array_elements_text(safe_prov_tokens).table_valued(
+            "value", joins_implicitly=True
+        )
+        raw_origins = safe_item_prov.op("->", return_type=JSONType())(
+            literal("origins", type_=String())
+        )
+        safe_origins = case(
+            (func.jsonb_typeof(raw_origins) == "array", raw_origins),
+            else_=literal([], type_=JSONType()),
+        )
+        origins = func.jsonb_array_elements(safe_origins).table_valued(
+            "value", joins_implicitly=True
+        )
+        origin_obj = type_coerce(origins.c.value, JSONType())
+        raw_origin_tokens = origin_obj.op("->", return_type=JSONType())(
+            literal("identity_tokens", type_=String())
+        )
+        safe_origin_tokens = case(
+            (
+                and_(
+                    func.jsonb_typeof(origin_obj) == "object",
+                    func.jsonb_typeof(raw_origin_tokens) == "array",
+                ),
+                raw_origin_tokens,
+            ),
+            else_=literal([], type_=JSONType()),
+        )
+        origin_tokens = func.jsonb_array_elements_text(safe_origin_tokens).table_valued(
+            "value", joins_implicitly=True
+        )
+        return [
+            select(1)
+            .select_from(prov_tokens)
+            .where(_token_match(prov_tokens.c.value))
+            .correlate(item, version, document_model)
+            .exists(),
+            select(1)
+            .select_from(origins)
+            .join(origin_tokens, true())
+            .where(_token_match(origin_tokens.c.value))
+            .correlate(item, version, document_model)
+            .exists(),
+        ]
+
+    prov_tokens_path = _sqlite_json_path("items", item.stable_key, "identity_tokens")
+    safe_prov_tokens = case(
+        (
+            and_(prepared, func.json_type(version.provenance, prov_tokens_path) == "array"),
+            func.json_extract(version.provenance, prov_tokens_path),
+        ),
+        else_=literal("[]"),
+    )
+    prov_tokens = func.json_each(safe_prov_tokens).table_valued(
+        "value", "type", joins_implicitly=True
+    )
+    origins_path = _sqlite_json_path("items", item.stable_key, "origins")
+    safe_origins = case(
+        (
+            and_(prepared, func.json_type(version.provenance, origins_path) == "array"),
+            func.json_extract(version.provenance, origins_path),
+        ),
+        else_=literal("[]"),
+    )
+    origins = func.json_each(safe_origins).table_valued(
+        "value", "type", joins_implicitly=True
+    )
+    safe_origin_tokens = case(
+        (
+            and_(
+                origins.c.type == "object",
+                func.json_type(origins.c.value, '$."identity_tokens"') == "array",
+            ),
+            func.json_extract(origins.c.value, '$."identity_tokens"'),
+        ),
+        else_=literal("[]"),
+    )
+    origin_tokens = func.json_each(safe_origin_tokens).table_valued(
+        "value", "type", joins_implicitly=True
+    )
+    return [
+        select(1)
+        .select_from(prov_tokens)
+        .where(prov_tokens.c.type == "text", _token_match(prov_tokens.c.value))
+        .correlate(item, version, document_model)
+        .exists(),
+        select(1)
+        .select_from(origins)
+        .join(origin_tokens, true())
+        .where(origin_tokens.c.type == "text", _token_match(origin_tokens.c.value))
+        .correlate(item, version, document_model)
+        .exists(),
+    ]
+
+
+def workflow_protected_document_exists(db: Session, document_model):
+    """Return a correlated EXISTS clause matching documents held out by workflow SplitMaps."""
+    doc_id_token = (
+        literal("project:")
+        + cast(document_model.project_id, String)
+        + ":document:"
+        + cast(document_model.id, String)
+    )
+    doc_pmid_raw = case(
+        (
+            _json_key_not_null(db, document_model.metadata_, "pmid"),
+            _json_int_or_str_member(db, document_model.metadata_, "pmid"),
+        ),
+        (
+            document_model.source.in_(("pmc", "pubmed", "pubmed_abstract")),
+            document_model.external_id,
+        ),
+        else_=literal(None, type_=String()),
+    )
+    doc_pmid_token = _normalize_pmid_token_sql(doc_pmid_raw)
+    doc_doi_token = func.coalesce(
+        _normalize_doi_token_sql(_json_string_member(db, document_model.metadata_, "doi")),
+        case(
+            (
+                document_model.source == "doi",
+                _normalize_doi_token_sql(document_model.external_id),
+            ),
+            else_=literal(None, type_=String()),
+        ),
+    )
+    doc_tokens = (doc_id_token, doc_pmid_token, doc_doi_token)
+
+    split = aliased(models.SplitMap)
+    item = aliased(models.DatasetItem)
+    version = aliased(models.DatasetVersion)
+    owner = aliased(models.TrainingDatasetVersion)
+    if db.get_bind().dialect.name == "postgresql":
+        safe_assignments = case(
+            (func.jsonb_typeof(split.assignments) == "object", split.assignments),
+            else_=literal({}, type_=JSONType()),
+        )
+        safe_protected = case(
+            (func.jsonb_typeof(split.protected_splits) == "array", split.protected_splits),
+            else_=literal([], type_=JSONType()),
+        )
+    else:
+        safe_assignments = case(
+            (func.json_type(split.assignments) == "object", split.assignments),
+            else_=literal("{}"),
+        )
+        safe_protected = case(
+            (func.json_type(split.protected_splits) == "array", split.protected_splits),
+            else_=literal("[]"),
+        )
+    entries = _json_entries(db, safe_assignments)
+    is_protected_split = or_(
+        entries.c.value == "test",
+        _has_value(db, safe_protected, select(entries.c.value).correlate(entries, split)),
+    )
+    trusted = (
+        select(owner.id)
+        .where(
+            owner.project_id == document_model.project_id,
+            owner.dataset_version_id == version.id,
+            owner.preparation_manifest["kind"].as_string() == _PREPARATION_KIND,
+        )
+        .correlate(version, document_model)
+        .exists()
+    )
+    prepared = and_(version.provenance["ingestion"].as_string() == _PREPARATION_KIND, trusted)
+
+    item_doc_id = _json_positive_int_str_member(db, item.payload, "document_id")
+    item_pmid_raw = func.coalesce(
+        func.nullif(_json_int_or_str_member(db, item.payload, "pmid"), ""),
+        func.nullif(_json_int_or_str_member(db, item.payload, "metadata", "pmid"), ""),
+        case(
+            (
+                and_(
+                    or_(
+                        ~_json_key_not_null(db, item.payload, "pmid"),
+                        _json_string_member(db, item.payload, "pmid") == "",
+                    ),
+                    or_(
+                        ~_json_key_not_null(db, item.payload, "metadata", "pmid"),
+                        _json_string_member(db, item.payload, "metadata", "pmid") == "",
+                    ),
+                    _json_string_member(db, item.payload, "source").in_(
+                        ("pmc", "pubmed", "pubmed_abstract")
+                    ),
+                ),
+                _json_int_or_str_member(db, item.payload, "external_id"),
+            ),
+            else_=literal(None, type_=String()),
+        ),
+    )
+    item_doi_raw = func.coalesce(
+        func.nullif(_json_string_member(db, item.payload, "doi"), ""),
+        func.nullif(_json_string_member(db, item.payload, "metadata", "doi"), ""),
+    )
+    match_predicates = [
+        item_doc_id == cast(document_model.id, String),
+        _normalize_pmid_token_sql(item_pmid_raw) == doc_pmid_token,
+        _normalize_doi_token_sql(item_doi_raw) == doc_doi_token,
+        *_provenance_token_predicates(db, version, item, document_model, prepared, doc_tokens),
+    ]
+    return (
+        select(1)
+        .select_from(split)
+        .join(entries, true())
+        .join(
+            item,
+            and_(
+                item.dataset_version_id == split.dataset_version_id,
+                item.stable_key == entries.c.key,
+                item.project_id == document_model.project_id,
+            ),
+        )
+        .join(
+            version,
+            and_(
+                version.id == item.dataset_version_id,
+                version.project_id == document_model.project_id,
+            ),
+        )
+        .where(
+            split.project_id == document_model.project_id,
+            is_protected_split,
+            or_(*match_predicates),
+        )
+        .correlate(document_model)
+        .exists()
+    )

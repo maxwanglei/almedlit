@@ -8,6 +8,11 @@ server_cert="$cert_dir/public.crt"
 server_key="$cert_dir/private.key"
 generated_marker="$cert_dir/.al-medlit-generated"
 
+# Remove an empty directory placeholder if an earlier single-file mount created one.
+if [ -d "$ca_cert" ]; then
+    rmdir "$ca_cert" 2>/dev/null || true
+fi
+
 # Keep a valid generated identity across container restarts. Regenerate the
 # local CA and server certificate when less than 30 days of validity remain.
 if [ -f "$ca_cert" ] && [ -f "$server_cert" ] && [ -f "$server_key" ]; then
@@ -16,11 +21,13 @@ if [ -f "$ca_cert" ] && [ -f "$server_cert" ] && [ -f "$server_key" ]; then
         && openssl verify -CAfile "$ca_cert" "$server_cert" >/dev/null 2>&1 \
         && [ "$(openssl x509 -in "$server_cert" -pubkey -noout)" = \
              "$(openssl pkey -in "$server_key" -pubout 2>/dev/null)" ]; then
-        if [ -n "${MINIO_CERT_OWNER:-}" ]; then
-            chown "$MINIO_CERT_OWNER" "$server_key"
+        if [ -f "$generated_marker" ]; then
+            if [ -n "${MINIO_CERT_OWNER:-}" ]; then
+                chown "$MINIO_CERT_OWNER" "$server_key"
+            fi
+            chmod 755 "$cert_dir" "$cert_dir/CAs"
+            chmod 600 "$server_key"
         fi
-        chmod 755 "$cert_dir" "$cert_dir/CAs"
-        chmod 600 "$server_key"
         exit 0
     fi
 fi

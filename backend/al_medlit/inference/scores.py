@@ -1,6 +1,7 @@
 """Portable score rows shared by local and remote evidence inference."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 SENTENCE_SCORER_MODEL_TYPES = frozenset({"evidence_svm", "evidence_random_forest"})
@@ -36,17 +37,30 @@ def checkpoint_sentence_score_threshold(checkpoint_root: Path, *, model_type: st
 
 
 def sentence_score_probabilities(
-    scores: list[float], *, threshold: float,
+    scores: Sequence[float],
+    *,
+    threshold: float,
+    sentence_ordinals: Sequence[int] | None = None,
 ) -> list[tuple[float, float, float]]:
     rows = []
     inside = False
-    for score in scores:
+    previous_ordinal: int | None = None
+    ordinals = (
+        list(sentence_ordinals)
+        if sentence_ordinals is not None
+        else list(range(len(scores)))
+    )
+    for ordinal, score in zip(ordinals, scores, strict=True):
         probability = float(score)
         positive = probability >= threshold
-        rows.append((1 - probability, 0.0, probability) if inside else (
-            1 - probability, probability, 0.0,
-        ))
+        continues = inside and previous_ordinal is not None and ordinal == previous_ordinal + 1
+        rows.append(
+            (1 - probability, 0.0, probability)
+            if continues
+            else (1 - probability, probability, 0.0)
+        )
         inside = positive
+        previous_ordinal = ordinal
     return rows
 
 

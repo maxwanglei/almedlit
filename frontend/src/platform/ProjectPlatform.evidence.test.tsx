@@ -70,11 +70,16 @@ describe("live evidence setup", () => {
 
   it("offers Open models only when the user has models read access", async () => {
     const inferenceData: PlatformProjectData = { ...sourceData, projectModules: { ...data.projectModules, effective: ["data", "models"] } };
+    const unresolvedInferenceData: PlatformProjectData = {
+      ...inferenceData,
+      projectModules: { ...inferenceData.projectModules, project_id: 0 },
+    };
+    const annotationOnlyAccess = createAccessSnapshot({ workspaceId: 5, workspaceKind: "team", membershipRole: "trainer", effectiveCapabilities: ["annotation"] });
     const inferenceAccess = createAccessSnapshot({ workspaceId: 5, workspaceKind: "team", membershipRole: "trainer", effectiveCapabilities: ["inference"] });
-    const { rerender } = render(<ProjectPlatform {...props} pathname="/projects/7/inference" data={inferenceData} access={inferenceAccess} />);
+    const { rerender } = render(<ProjectPlatform {...props} pathname="/projects/7/inference" data={unresolvedInferenceData} access={annotationOnlyAccess} />);
     await screen.findByText("A compatible trained model is needed");
     expect(screen.queryByRole("button", { name: "Open models" })).toBeNull();
-    rerender(<ProjectPlatform {...props} pathname="/projects/7/inference" data={inferenceData} access={{ ...inferenceAccess, effectiveCapabilities: ["inference", "training"] }} />);
+    rerender(<ProjectPlatform {...props} pathname="/projects/7/inference" data={inferenceData} access={inferenceAccess} />);
     expect(screen.getByRole("button", { name: "Open models" })).toBeTruthy();
   });
 

@@ -11,6 +11,7 @@ import type {
   DocumentSummary,
   EvidenceAdjudicationRead,
   EvidenceAdjudicationCreate,
+  EvidenceComparisonBlock,
   TaskAssignment,
 } from "@/types/api";
 
@@ -183,30 +184,22 @@ export default function EvidenceAdjudicationPanel({
     }
     const operationScope = activeScope.current;
     const isCurrentScope = (): boolean => operationScope === activeScope.current;
-    const effectiveStrategy = strategy;
-    const selectedBlocks = comparison.blocks.filter((block) =>
-      selectedAnnotationIds.includes(block.annotation_id),
-    );
-    const sourceAnnotators = new Set(
-      selectedBlocks
-        .map((block) => block.annotator_user_id)
-        .filter((id): id is number => id !== null),
-    );
-    if (!allowSoloGold && sourceAnnotators.size < 2) {
-      setError(
-        "Select reviewed evidence from at least two distinct annotators.",
-      );
-      return;
-    }
+    const selectedBlocks = selectedAnnotationIds
+      .map((id) => comparison.blocks.find((block) => block.annotation_id === id))
+      .filter((block): block is EvidenceComparisonBlock => block !== undefined);
+    const effectiveStrategy: Strategy =
+      !allowSoloGold && selectedBlocks.length === 1 && strategy === "union"
+        ? "a"
+        : strategy;
     if (
-      effectiveStrategy === "a" && selectedAnnotationIds.length === 0
+      effectiveStrategy === "a" && selectedBlocks.length === 0
     ) {
       setError("Select a source block to retain its boundaries and labels.");
       return;
     }
     if (
       ["b", "union", "intersection"].includes(effectiveStrategy) &&
-      selectedAnnotationIds.length < 2
+      selectedBlocks.length < 2
     ) {
       setError("This boundary strategy requires two source blocks.");
       return;
@@ -227,6 +220,49 @@ export default function EvidenceAdjudicationPanel({
       setRangeError("Enter valid start and end sentence ordinals in ascending order.");
       const invalidStart = customStart.trim() === "" || !Number.isSafeInteger(startOrdinal) || startOrdinal < 0;
       document.getElementById(invalidStart ? "gold-start-ordinal" : "gold-end-ordinal")?.focus();
+      return;
+    }
+
+    let targetStartOrdinal: number;
+    let targetEndOrdinal: number;
+    if (effectiveStrategy === "a") {
+      targetStartOrdinal = selectedBlocks[0].start_sentence_ordinal;
+      targetEndOrdinal = selectedBlocks[0].end_sentence_ordinal;
+    } else if (effectiveStrategy === "b") {
+      targetStartOrdinal = selectedBlocks[1].start_sentence_ordinal;
+      targetEndOrdinal = selectedBlocks[1].end_sentence_ordinal;
+    } else if (effectiveStrategy === "union") {
+      targetStartOrdinal = Math.min(...selectedBlocks.map((block) => block.start_sentence_ordinal));
+      targetEndOrdinal = Math.max(...selectedBlocks.map((block) => block.end_sentence_ordinal));
+    } else if (effectiveStrategy === "intersection") {
+      targetStartOrdinal = Math.max(...selectedBlocks.map((block) => block.start_sentence_ordinal));
+      targetEndOrdinal = Math.min(...selectedBlocks.map((block) => block.end_sentence_ordinal));
+      if (targetStartOrdinal > targetEndOrdinal) {
+        setError("Source blocks have an empty intersection.");
+        return;
+      }
+    } else {
+      targetStartOrdinal = startOrdinal;
+      targetEndOrdinal = endOrdinal;
+    }
+
+    const sourceAnnotators = new Set(
+      selectedBlocks
+        .map((block) => block.annotator_user_id)
+        .filter((id): id is number => id !== null),
+    );
+    const coveringReviewers = (comparison.reviewed_coverage ?? [])
+      .filter(
+        (row) =>
+          row.start_sentence_ordinal <= targetStartOrdinal &&
+          row.end_sentence_ordinal >= targetEndOrdinal,
+      )
+      .map((row) => row.reviewer_user_id);
+    const distinctReviewers = new Set([...sourceAnnotators, ...coveringReviewers]);
+    if (!allowSoloGold && distinctReviewers.size < 2) {
+      setError(
+        "Select reviewed evidence or finalized coverage from at least two distinct annotators.",
+      );
       return;
     }
 
@@ -397,6 +433,17 @@ export default function EvidenceAdjudicationPanel({
                   </tbody>
                 </table>
               </div>
+
+              {comparison.reviewed_coverage && comparison.reviewed_coverage.length > 0 ? (
+                <p className="platform-footnote" role="status">
+                  {`Reviewed coverage (${comparison.reviewed_coverage.length}): ${comparison.reviewed_coverage
+                    .map(
+                      (row) =>
+                        `Reviewer ${row.reviewer_user_id} (Sentences ${row.start_sentence_ordinal}-${row.end_sentence_ordinal})`,
+                    )
+                    .join(", ")}`}
+                </p>
+              ) : null}
 
               <div className="platform-form-grid">
                 <label>

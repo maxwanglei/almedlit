@@ -175,6 +175,10 @@ class HuggingFaceSequenceTrainer(_HuggingFaceTaskTrainer):
             discovered,
             training_input.label_vocabulary,
         )
+        if task_kind != "multilabel_classification" and len(vocabulary) < 2:
+            raise ValidationError(
+                "Classification training requires at least two classes"
+            )
         validation_labels = validate_rows(training_input.validation_rows)
         unknown_validation = validation_labels - set(vocabulary)
         if unknown_validation:
@@ -270,12 +274,15 @@ class HuggingFaceSequenceTrainer(_HuggingFaceTaskTrainer):
         )
         if output_contract["type"] == "multilabel_classification":
             model_config.problem_type = "multi_label_classification"
+        else:
+            model_config.problem_type = "single_label_classification"
         model = transformers.AutoModelForSequenceClassification.from_pretrained(
             base_model_path,
             config=model_config,
             local_files_only=True,
             trust_remote_code=False,
             use_safetensors=True,
+            ignore_mismatched_sizes=True,
         )
         train_rows = self._encode_rows(tokenizer, training_input.rows, config, plan)
         validation_rows = self._encode_rows(
@@ -458,6 +465,7 @@ class HuggingFaceTokenTrainer(_HuggingFaceTaskTrainer):
             local_files_only=True,
             trust_remote_code=False,
             use_safetensors=True,
+            ignore_mismatched_sizes=True,
         )
         train_rows = self._encode_rows(tokenizer, training_input.rows, config, plan)
         validation_rows = self._encode_rows(

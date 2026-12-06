@@ -1,7 +1,7 @@
 import { formatTaskKind } from "@/lib/taskPresentation";
 import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import {
   BrainCircuit,
@@ -565,7 +565,7 @@ function RoundForm({
 }): React.ReactElement {
   const [name, setName] = useState("");
   const initialFeedbackSet = data.feedbackSets.find((set) => set.id === initialFeedbackSetVersionId);
-  const [creationIntentId] = useState(() => crypto.randomUUID());
+  const intentRef = useRef<{ fingerprint: string; id: string }>({ fingerprint: "", id: "" });
   const [cycleId, setCycleId] = useState(initialFeedbackSet ? data.feedbackRuns.find((run) => run.id === initialFeedbackSet.feedback_run_id)?.cycle_id ?? 0 : 0);
   const [taskVersionId, setTaskVersionId] = useState(initialFeedbackSet?.task_version_id ?? defaultTaskVersion);
   const [datasetVersionId, setDatasetVersionId] = useState(initialFeedbackSet?.dataset_version_id ?? data.datasetVersions.find((version) => version.id === defaultDatasetVersion && version.item_count > 0)?.id ?? data.datasetVersions.find((version) => version.item_count > 0)?.id ?? 0);
@@ -648,8 +648,7 @@ function RoundForm({
     <ValidatedForm className="platform-dialog-form" onSubmit={(event) => {
       event.preventDefault();
       if (!selectedDataset?.item_count) return;
-      void onSubmit({
-        creationIntentId,
+      const draftFields = {
         name,
         taskVersionId,
         datasetVersionId,
@@ -657,13 +656,24 @@ function RoundForm({
         splitMapId: targeted ? splitMapId || null : null,
         guidelineRevisionId: compatibleGuidelineRevisions.some((revision) => revision.id === guidelineRevisionId) ? guidelineRevisionId : null,
         feedbackSetVersionId: compatibleFeedbackSets.some((feedbackSet) => feedbackSet.id === feedbackSetVersionId) ? feedbackSetVersionId : null,
-        assistancePolicy: "blind",
-        reannotationMode: targeted ? "targeted_subset" : "full_dataset",
-        selectionStrategy: targeted ? effectiveSelectionStrategy : "all",
+        assistancePolicy: "blind" as const,
+        reannotationMode: (targeted ? "targeted_subset" : "full_dataset") as RoundDraft["reannotationMode"],
+        selectionStrategy: (targeted ? effectiveSelectionStrategy : "all") as RoundDraft["selectionStrategy"],
         selectionLimit,
         annotatorUserIds,
         openToAllAnnotators,
         reason,
+      };
+      const fingerprint = JSON.stringify({
+        ...draftFields,
+        annotatorUserIds: [...draftFields.annotatorUserIds].sort((a, b) => a - b),
+      });
+      if (intentRef.current.fingerprint !== fingerprint) {
+        intentRef.current = { fingerprint, id: crypto.randomUUID() };
+      }
+      void onSubmit({
+        creationIntentId: intentRef.current.id,
+        ...draftFields,
       });
     }}>
       <label><span>Round name</span><NativeInput required value={name} onChange={(event) => setName(event.target.value)} /></label>

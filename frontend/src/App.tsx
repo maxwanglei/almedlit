@@ -34,6 +34,7 @@ import {
 import {
   publishSessionChange,
   removeLegacyToken,
+  setSessionUserId,
   subscribeSessionChanges,
   subscribeMembershipChanges,
 } from "@/auth/session";
@@ -605,6 +606,7 @@ function Application(): React.ReactElement {
   const resetForSessionChange = useCallback((authenticated: boolean): void => {
     sessionGenerationRef.current += 1;
     setSessionGeneration(sessionGenerationRef.current);
+    setSessionUserId(null);
     useProjectWorkspaceStore.getState().reset();
     useEvidenceBlockStore.getState().reset();
     setAuthed(authenticated);
@@ -672,7 +674,13 @@ function Application(): React.ReactElement {
         window.localStorage.removeItem("al-medlit.currentAnnotatorId");
         navigatePathRef.current("/", "replace");
       })
-      .catch(() => {
+      .catch((caught: unknown) => {
+        if (caught instanceof ApiError && caught.status === 401) {
+          window.localStorage.removeItem("al-medlit.currentAnnotatorId");
+          publishSessionChange(false);
+          navigatePathRef.current("/", "replace");
+          return;
+        }
         if (generation === sessionGenerationRef.current) {
           setLogoutError(
             "Sign out could not be confirmed. Your session may still be active. " +
@@ -740,6 +748,15 @@ function Application(): React.ReactElement {
     setBlockedCaps({});
     setProjectsReady(false);
     setWorkbench(null);
+    setResolvedRoundContext(null);
+    setRoundContexts([]);
+    setRoundContextsLoading(false);
+    setRoundContextsError(null);
+    roundContextRequestIdRef.current += 1;
+    roundQueueRequestIdRef.current += 1;
+    setRoundResolutionLoading(false);
+    setRoundResolutionError(null);
+    setPlatformDialog(null);
     setWorkspaceDialogOpen(false);
   }
 
@@ -753,6 +770,7 @@ function Application(): React.ReactElement {
       publishSessionChange(true);
       return;
     }
+    setSessionUserId(me.user.id);
     setMemberships(me.memberships);
     setCurrentUserId(me.user.id);
     setCurrentUsername(me.user.username);
@@ -835,6 +853,7 @@ function Application(): React.ReactElement {
         if (selectedMembership !== null) {
           storePreferredWorkspaceId(me.user.id, selectedMembership.workspace_id);
         }
+        setSessionUserId(me.user.id);
         setMemberships(me.memberships);
         setCurrentUserId(me.user.id);
         setCurrentUsername(me.user.username);
@@ -889,10 +908,10 @@ function Application(): React.ReactElement {
     if (!authed || !sessionReady) {
       return;
     }
-    // Invite acceptance renders ahead of the workspace shell and is not a
-    // workspace route, so the redirect below must not pull a signed-in user
-    // off the invite before they can accept it.
-    if (inviteToken !== null) {
+    // Invite acceptance and account action links render ahead of the workspace shell
+    // and are not workspace routes, so the redirect below must not pull a signed-in
+    // user off them before they finish or confirm.
+    if (inviteToken !== null || accountActionToken !== null) {
       return;
     }
 
@@ -918,6 +937,7 @@ function Application(): React.ReactElement {
       );
     }
   }, [
+    accountActionToken,
     activeMembership,
     authed,
     inviteToken,
@@ -1481,9 +1501,17 @@ function Application(): React.ReactElement {
   );
 
   // Password activation/reset is public because the user may not have a usable
-  // account yet. Completion adopts the returned cookie session and the session
-  // subscription reloads the authenticated shell.
+  // account yet. Wait for any existing cookie session to resolve first so the
+  // page can warn before replacing another signed-in user's session.
   if (accountActionToken !== null) {
+    if (authed && !sessionReady) {
+      if (sessionLoadError) return sessionConnectionFailure;
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <LoadingState label="Checking your session…" />
+        </main>
+      );
+    }
     return (
       <Suspense
         fallback={(
@@ -1494,6 +1522,7 @@ function Application(): React.ReactElement {
       >
         <AccountActionPage
           token={accountActionToken}
+          signedInUsername={authed && sessionReady ? currentUsername : null}
           onCompleted={() => navigatePath("/", "replace")}
         />
       </Suspense>

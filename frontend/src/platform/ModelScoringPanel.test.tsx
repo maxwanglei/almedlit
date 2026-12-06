@@ -163,3 +163,28 @@ it("keeps the two-minute deadline when parent refresh callbacks change", async (
   }
   expect(screen.getByText(/Automatic updates paused/)).toBeTruthy();
 });
+
+it("polls planned scoring runs and reports manual refresh failures in an alert", async () => {
+  mocks.getFeedbackRun.mockResolvedValueOnce(feedbackRun("running")).mockRejectedValueOnce(new Error("Scoring API unreachable"));
+  render(
+    <ModelScoringPanel
+      projectId={7}
+      data={projectData(feedbackRun("planned"))}
+      onCreate={vi.fn()}
+      onRefresh={vi.fn().mockResolvedValue(undefined)}
+    />,
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_000);
+  });
+  expect(mocks.getFeedbackRun).toHaveBeenCalledWith(7, 91);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+  });
+  expect(screen.getByText(/Automatic updates paused/)).toBeTruthy();
+  mocks.getFeedbackRun.mockRejectedValueOnce(new Error("Scoring API unreachable"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+  await act(async () => undefined);
+  expect(screen.getByRole("alert").textContent).toContain("Scoring API unreachable");
+});

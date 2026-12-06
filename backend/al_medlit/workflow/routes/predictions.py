@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
-from al_medlit.auth.tenancy import assert_project_member
+from al_medlit.auth.tenancy import assert_project_member, has_assignment_bypass
 from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import ConflictError
 from al_medlit.project.models import Project
@@ -139,15 +139,19 @@ def prediction_results(
 ):
     _authorize(db, current_user, project_id)
     run = service.get_prediction_run(db, project_id, run_id)
-    output = service._output(db, run)
+    include_protected = has_assignment_bypass(
+        current_user, assert_project_member(db, current_user, project_id)
+    )
+    items, visible_total = service.result_page(
+        db,
+        run,
+        offset=offset,
+        limit=limit,
+        include_protected=include_protected,
+    )
     return {
-        "items": service.result_rows(
-            db, run, offset=offset, limit=limit,
-            include_protected=assert_project_member(
-                db, current_user, project_id
-            ).role in {"manager", "admin"},
-        ),
-        "total": output.candidate_count,
+        "items": items,
+        "total": visible_total,
         "offset": offset,
         "limit": limit,
     }
@@ -173,10 +177,12 @@ def download_predictions(
 ):
     _authorize(db, current_user, project_id)
     run = service.get_prediction_run(db, project_id, run_id)
-    output = service._output(db, run)
-    include_protected = assert_project_member(
-        db, current_user, project_id
-    ).role in {"manager", "admin"}
+    include_protected = has_assignment_bypass(
+        current_user, assert_project_member(db, current_user, project_id)
+    )
+    visible_total = service.visible_result_count(
+        db, run, include_protected=include_protected
+    )
 
     def chunks():
         buffer = io.StringIO(newline="")
@@ -184,7 +190,7 @@ def download_predictions(
         if format == "csv":
             writer.writeheader()
             yield buffer.getvalue()
-        for offset in range(0, output.candidate_count, 200):
+        for offset in range(0, visible_total, 200):
             for row in service.result_rows(
                 db, run, offset=offset, limit=200, include_protected=include_protected
             ):

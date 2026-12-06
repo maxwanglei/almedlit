@@ -36,8 +36,8 @@ LOCAL_ATTEMPT_VOLUME_LINE = "- attempt_data:/var/lib/al-medlit/attempts"
 SECURE_MINIO_LINE = 'AL_MEDLIT_STORAGE_SECURE: "true"'
 MINIO_CA_PATH_LINE = "AL_MEDLIT_STORAGE_CA_CERT_PATH: /etc/al-medlit/minio-certs/CAs/ca.crt"
 MINIO_CERT_MOUNT_LINE = (
-    "- ${AL_MEDLIT_MINIO_CERTS_DIR:-./certs/minio}/CAs/ca.crt:"
-    "/etc/al-medlit/minio-certs/CAs/ca.crt:ro"
+    "- ${AL_MEDLIT_MINIO_CERTS_DIR:-./certs/minio}/CAs:"
+    "/etc/al-medlit/minio-certs/CAs:ro"
 )
 HEAVY_TRAINING_PACKAGES = {
     "bitsandbytes",
@@ -183,13 +183,6 @@ def test_env_example_documents_registration_and_deployment_profile():
 
     assert "AL_MEDLIT_ALLOW_SELF_REGISTRATION=false" in example
     assert "AL_MEDLIT_DEPLOYMENT_PROFILE=laptop" in example
-
-
-def test_backend_makefile_exports_jwt_secret_for_host_dev():
-    makefile = (ROOT_DIR / "backend" / "Makefile").read_text()
-
-    assert "AL_MEDLIT_JWT_SECRET ?=" in makefile
-    assert "export AL_MEDLIT_JWT_SECRET" in makefile
 
 
 def test_frontend_proxy_rate_limits_public_auth_and_api_is_loopback_only():

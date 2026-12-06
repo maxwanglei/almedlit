@@ -585,6 +585,8 @@ def create_project_task(
     db: Session,
     project_id: int,
     data: ProjectTaskCreate,
+    *,
+    commit: bool = True,
 ) -> ProjectTask:
     project = (
         db.query(Project)
@@ -614,8 +616,11 @@ def create_project_task(
     db.add(task)
     _flush_or_conflict(db, conflict_message)
     _sync_project_annotation_schema(db, project_id)
-    _commit_or_conflict(db, conflict_message)
-    db.refresh(task)
+    if commit:
+        _commit_or_conflict(db, conflict_message)
+        db.refresh(task)
+    else:
+        _flush_or_conflict(db, conflict_message)
     return task
 
 
@@ -624,6 +629,8 @@ def update_project_task(
     project_id: int,
     task_id: int,
     data: ProjectTaskUpdate,
+    *,
+    commit: bool = True,
 ) -> ProjectTask:
     project = (
         db.query(Project)
@@ -660,8 +667,11 @@ def update_project_task(
 
     db.flush()
     _sync_project_annotation_schema(db, project_id)
-    db.commit()
-    db.refresh(task)
+    if commit:
+        db.commit()
+        db.refresh(task)
+    else:
+        db.flush()
     return task
 
 
@@ -888,144 +898,191 @@ def ensure_personal_project_self_assignments(
     documents = (
         document_query.order_by(Document.id.asc()).populate_existing().with_for_update().all()
     )
-    if not tasks or not documents:
+    if not documents:
         return []
 
-    task_id_values = [task.id for task in tasks]
     document_id_values = [document.id for document in documents]
-    existing = {
-        (task_id, document_id, scope_key)
-        for task_id, document_id, scope_key in db.query(
-            TaskAssignment.task_id,
-            TaskAssignment.document_id,
-            TaskAssignment.assignment_scope_key,
+    mutated = False
+
+    disabled_task_query = db.query(ProjectTask.id).filter(
+        ProjectTask.project_id == project_id,
+        ProjectTask.enabled.is_(False),
+    )
+    if requested_task_ids is not None:
+        disabled_task_query = disabled_task_query.filter(
+            ProjectTask.id.in_(requested_task_ids)
         )
-        .filter(
-            TaskAssignment.project_id == project_id,
-            TaskAssignment.assignee_user_id == user.id,
-            TaskAssignment.task_id.in_(task_id_values),
-            TaskAssignment.document_id.in_(document_id_values),
-            TaskAssignment.status != "withdrawn",
-        )
-        .all()
-    }
-    open_rounds = {
-        (task_id, document_id, logical_target_id)
-        for task_id, document_id, logical_target_id in db.query(
-            TaskAssignment.task_id,
-            TaskAssignment.document_id,
-            EvidenceTargetVersion.target_id,
-        )
-        .outerjoin(
-            EvidenceTargetVersion,
-            EvidenceTargetVersion.id == TaskAssignment.target_version_id,
-        )
-        .filter(
-            TaskAssignment.project_id == project_id,
-            TaskAssignment.assignee_user_id == user.id,
-            TaskAssignment.task_id.in_(task_id_values),
-            TaskAssignment.document_id.in_(document_id_values),
-            TaskAssignment.status.in_(("assigned", "in_progress", "blocked")),
-        )
-        .all()
-    }
+    disabled_task_ids = [row[0] for row in disabled_task_query.all()]
+    if disabled_task_ids:
+        for assignment in (
+            db.query(TaskAssignment)
+            .filter(
+                TaskAssignment.project_id == project_id,
+                TaskAssignment.assignee_user_id == user.id,
+                TaskAssignment.task_id.in_(disabled_task_ids),
+                TaskAssignment.document_id.in_(document_id_values),
+                TaskAssignment.status == "assigned",
+            )
+            .order_by(TaskAssignment.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
+        ):
+            if not _assignment_has_persisted_work(db, assignment):
+                assignment.status = "withdrawn"
+                mutated = True
 
     assigner = assigned_by_user or user
     created: list[TaskAssignment] = []
-    active_targets_by_task: dict[int, list[EvidenceTarget]] = defaultdict(list)
-    logical_target_by_version: dict[int, int] = {}
-    evidence_task_ids = [task.id for task in tasks if task.annotation_type == "evidence_block"]
-    if evidence_task_ids:
-        for target in (
-            db.query(EvidenceTarget)
+    if tasks:
+        task_id_values = [task.id for task in tasks]
+        existing = {
+            (task_id, document_id, scope_key)
+            for task_id, document_id, scope_key in db.query(
+                TaskAssignment.task_id,
+                TaskAssignment.document_id,
+                TaskAssignment.assignment_scope_key,
+            )
             .filter(
-                EvidenceTarget.task_id.in_(evidence_task_ids),
-                EvidenceTarget.is_active.is_(True),
-                EvidenceTarget.active_version_id.is_not(None),
+                TaskAssignment.project_id == project_id,
+                TaskAssignment.assignee_user_id == user.id,
+                TaskAssignment.task_id.in_(task_id_values),
+                TaskAssignment.document_id.in_(document_id_values),
+                TaskAssignment.status != "withdrawn",
             )
-            .populate_existing()
             .all()
-        ):
-            active_targets_by_task[target.task_id].append(target)
-            if target.active_version_id is not None:
-                logical_target_by_version[target.active_version_id] = target.id
-
-    for assignment in db.query(TaskAssignment).filter(
-        TaskAssignment.project_id == project_id,
-        TaskAssignment.assignee_user_id == user.id,
-        TaskAssignment.task_id.in_(evidence_task_ids),
-        TaskAssignment.document_id.in_(document_id_values),
-        TaskAssignment.status == "assigned",
-        TaskAssignment.target_version_id.is_not(None),
-    ).all():
-        logical_id = _logical_target_id_for_version(db, assignment.target_version_id)
-        active_ids = {
-            target.active_version_id
-            for target in active_targets_by_task[assignment.task_id]
         }
-        if assignment.target_version_id not in active_ids and not (
-            _assignment_has_persisted_work(db, assignment)
-        ):
-            assignment.status = "withdrawn"
-            open_rounds.discard((assignment.task_id, assignment.document_id, logical_id))
-
-    active_guideline = guideline_service.get_active_guideline(db, project_id)
-    for task in tasks:
-        target_versions: list[int | None]
-        if task.annotation_type == "evidence_block":
-            target_versions = sorted(
-                target.active_version_id
-                for target in active_targets_by_task[task.id]
-                if target.active_version_id is not None
+        open_rounds = {
+            (task_id, document_id, logical_target_id)
+            for task_id, document_id, logical_target_id in db.query(
+                TaskAssignment.task_id,
+                TaskAssignment.document_id,
+                EvidenceTargetVersion.target_id,
             )
-        else:
-            target_versions = [None]
-        for document in documents:
-            for target_version_id in target_versions:
-                logical_target_id = (
-                    logical_target_by_version[target_version_id]
-                    if target_version_id is not None
-                    else None
-                )
-                structure_version_id = getattr(
-                    document,
-                    "active_structure_version_id",
-                    None,
-                )
-                guideline_version_id = active_guideline.id if active_guideline is not None else None
-                scope_key = _assignment_scope_key(
-                    target_version_id=target_version_id,
-                    structure_version_id=structure_version_id,
-                    guideline_version_id=guideline_version_id,
-                )
-                if (task.id, document.id, scope_key) in existing:
-                    continue
-                if (task.id, document.id, logical_target_id) in open_rounds:
-                    continue
-                assignment = TaskAssignment(
-                    project_id=project_id,
-                    task_id=task.id,
-                    document_id=document.id,
-                    assignee_user_id=user.id,
-                    annotator_id=user.username,
-                    target_version_id=target_version_id,
-                    structure_version_id=structure_version_id,
-                    guideline_version_id=guideline_version_id,
-                    assignment_scope_key=scope_key,
-                    status="assigned",
-                    assigned_by_user_id=assigner.id,
-                    assigned_by=assigner.username,
-                    metadata_={
-                        "auto_created": True,
-                        "source": "personal_workspace",
-                    },
-                )
-                db.add(assignment)
-                created.append(assignment)
-                existing.add((task.id, document.id, scope_key))
-                open_rounds.add((task.id, document.id, logical_target_id))
+            .outerjoin(
+                EvidenceTargetVersion,
+                EvidenceTargetVersion.id == TaskAssignment.target_version_id,
+            )
+            .filter(
+                TaskAssignment.project_id == project_id,
+                TaskAssignment.assignee_user_id == user.id,
+                TaskAssignment.task_id.in_(task_id_values),
+                TaskAssignment.document_id.in_(document_id_values),
+                TaskAssignment.status.in_(("assigned", "in_progress", "blocked")),
+            )
+            .all()
+        }
 
-    if not created:
+        active_targets_by_task: dict[int, list[EvidenceTarget]] = defaultdict(list)
+        logical_target_by_version: dict[int, int] = {}
+        evidence_task_ids = [
+            task.id for task in tasks if task.annotation_type == "evidence_block"
+        ]
+        if evidence_task_ids:
+            for target in (
+                db.query(EvidenceTarget)
+                .filter(
+                    EvidenceTarget.task_id.in_(evidence_task_ids),
+                    EvidenceTarget.is_active.is_(True),
+                    EvidenceTarget.active_version_id.is_not(None),
+                )
+                .populate_existing()
+                .all()
+            ):
+                active_targets_by_task[target.task_id].append(target)
+                if target.active_version_id is not None:
+                    logical_target_by_version[target.active_version_id] = target.id
+
+            for assignment in (
+                db.query(TaskAssignment)
+                .filter(
+                    TaskAssignment.project_id == project_id,
+                    TaskAssignment.assignee_user_id == user.id,
+                    TaskAssignment.task_id.in_(evidence_task_ids),
+                    TaskAssignment.document_id.in_(document_id_values),
+                    TaskAssignment.status == "assigned",
+                    TaskAssignment.target_version_id.is_not(None),
+                )
+                .order_by(TaskAssignment.id.asc())
+                .populate_existing()
+                .with_for_update()
+                .all()
+            ):
+                logical_id = _logical_target_id_for_version(
+                    db, assignment.target_version_id
+                )
+                active_ids = {
+                    target.active_version_id
+                    for target in active_targets_by_task[assignment.task_id]
+                }
+                if assignment.target_version_id not in active_ids and not (
+                    _assignment_has_persisted_work(db, assignment)
+                ):
+                    assignment.status = "withdrawn"
+                    mutated = True
+                    open_rounds.discard(
+                        (assignment.task_id, assignment.document_id, logical_id)
+                    )
+
+        active_guideline = guideline_service.get_active_guideline(db, project_id)
+        for task in tasks:
+            target_versions: list[int | None]
+            if task.annotation_type == "evidence_block":
+                target_versions = sorted(
+                    target.active_version_id
+                    for target in active_targets_by_task[task.id]
+                    if target.active_version_id is not None
+                )
+            else:
+                target_versions = [None]
+            for document in documents:
+                for target_version_id in target_versions:
+                    logical_target_id = (
+                        logical_target_by_version[target_version_id]
+                        if target_version_id is not None
+                        else None
+                    )
+                    structure_version_id = getattr(
+                        document,
+                        "active_structure_version_id",
+                        None,
+                    )
+                    guideline_version_id = (
+                        active_guideline.id if active_guideline is not None else None
+                    )
+                    scope_key = _assignment_scope_key(
+                        target_version_id=target_version_id,
+                        structure_version_id=structure_version_id,
+                        guideline_version_id=guideline_version_id,
+                    )
+                    if (task.id, document.id, scope_key) in existing:
+                        continue
+                    if (task.id, document.id, logical_target_id) in open_rounds:
+                        continue
+                    assignment = TaskAssignment(
+                        project_id=project_id,
+                        task_id=task.id,
+                        document_id=document.id,
+                        assignee_user_id=user.id,
+                        annotator_id=user.username,
+                        target_version_id=target_version_id,
+                        structure_version_id=structure_version_id,
+                        guideline_version_id=guideline_version_id,
+                        assignment_scope_key=scope_key,
+                        status="assigned",
+                        assigned_by_user_id=assigner.id,
+                        assigned_by=assigner.username,
+                        metadata_={
+                            "auto_created": True,
+                            "source": "personal_workspace",
+                        },
+                    )
+                    db.add(assignment)
+                    created.append(assignment)
+                    existing.add((task.id, document.id, scope_key))
+                    open_rounds.add((task.id, document.id, logical_target_id))
+
+    if not created and not mutated:
         return []
 
     if commit:
@@ -1265,6 +1322,9 @@ def reopen_personal_task_assignment(
     assignment becomes writable for a corrected follow-up submission.
     """
 
+    from al_medlit.auth.tenancy import lock_project_member_for_mutation
+
+    lock_project_member_for_mutation(db, current_user, project_id, lock_workspace=True)
     assignment_scope = (
         db.query(TaskAssignment.task_id, TaskAssignment.document_id)
         .filter(

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, event
+from sqlalchemy import DDL, Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, event
 from sqlalchemy.orm import Mapped, mapped_column
 
 from al_medlit.core.database import Base
@@ -89,3 +89,51 @@ def _reject_audit_event_mutation(_mapper, _connection, _target) -> None:
 
 event.listen(AdminAuditEvent, "before_update", _reject_audit_event_mutation)
 event.listen(AdminAuditEvent, "before_delete", _reject_audit_event_mutation)
+
+event.listen(
+    AdminAuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE OR REPLACE FUNCTION reject_admin_audit_event_mutation()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            RAISE EXCEPTION 'Administrative audit events are append-only';
+            RETURN NULL;
+        END;
+        $$;
+        DROP TRIGGER IF EXISTS trg_admin_audit_events_append_only ON admin_audit_events;
+        CREATE TRIGGER trg_admin_audit_events_append_only
+        BEFORE UPDATE OR DELETE ON admin_audit_events
+        FOR EACH ROW EXECUTE FUNCTION reject_admin_audit_event_mutation();
+        """
+    ).execute_if(dialect="postgresql"),
+)
+event.listen(
+    AdminAuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_admin_audit_events_no_update
+        BEFORE UPDATE ON admin_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'Administrative audit events are append-only');
+        END;
+        """
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    AdminAuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_admin_audit_events_no_delete
+        BEFORE DELETE ON admin_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'Administrative audit events are append-only');
+        END;
+        """
+    ).execute_if(dialect="sqlite"),
+)

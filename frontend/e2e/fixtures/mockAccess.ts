@@ -89,7 +89,7 @@ export function modulesFor(state: MockAccessState, projectId: number) {
     workspace_capabilities: capabilities,
   };
 }
-interface AccessRule { methods: readonly string[]; path: RegExp; role?: WorkspaceRole; capability?: Capability; modules?: readonly ProjectModule[]; allModules?: readonly ProjectModule[]; }
+interface AccessRule { methods: readonly string[]; path: RegExp; role?: WorkspaceRole; capability?: Capability; capabilities?: readonly Capability[]; modules?: readonly ProjectModule[]; allModules?: readonly ProjectModule[]; }
 const rules: AccessRule[] = [
   { methods: ["GET"], path: /^\/api\/(?:auth\/me|training\/recipes)$/ },
   { methods: ["POST"], path: /^\/api\/training\/recipes\/[^/]+\/validate-configuration$/ },
@@ -103,7 +103,8 @@ const rules: AccessRule[] = [
   { methods: ["POST", "PATCH"], path: /^\/api\/projects(?:\/\d+(?:\/tasks)?)?$/, role: "manager" },
   { methods: ["GET"], path: /^\/api\/projects\/\d+\/modules$/, role: "trainer" },
   { methods: ["GET"], path: /^\/api\/workspaces\/\d+\/join-requests$/, role: "admin" },
-  { methods: ["GET"], path: /^\/api\/workspaces\/\d+\/(?:training-contexts|training-runs|models)$/, role: "trainer", capability: "training" },
+  { methods: ["GET"], path: /^\/api\/workspaces\/\d+\/(?:training-contexts|training-runs)$/, role: "trainer", capability: "training" },
+  { methods: ["GET"], path: /^\/api\/workspaces\/\d+\/models$/, role: "trainer", capabilities: ["training", "inference", "lineage"] },
   { methods: ["GET"], path: /^\/api\/workspaces\/\d+\/my-work\/rounds$/, capability: "annotation" },
   { methods: ["GET"], path: /^\/api\/projects\/\d+\/(?:corpus-snapshots|annotation-sets)$/, role: "trainer", capability: "lineage" },
   { methods: ["GET"], path: /^\/api\/projects\/\d+\/exports$/, role: "trainer", capability: "export" },
@@ -167,6 +168,9 @@ export async function enforceMockAccess(route: Route, state: MockAccessState): P
   else if (rule.allModules?.some((module) => !modulesFor(state, projectId).effective.includes(module))) {
     detail = `None of the required project modules are enabled or available: ${rule.allModules.find((module) => !modulesFor(state, projectId).effective.includes(module))}`;
   } else if (rule.capability && !capabilitiesFor(state, workspaceId).effective.includes(rule.capability)) detail = `Capability '${rule.capability}' is not enabled for this workspace`;
+  else if (rule.capabilities && !rule.capabilities.some((cap) => capabilitiesFor(state, workspaceId).effective.includes(cap))) {
+    detail = `None of the required capabilities are enabled for this workspace: ${rule.capabilities.join(", ")}`;
+  }
   if (!detail) return false;
   await route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ detail }) });
   return true;

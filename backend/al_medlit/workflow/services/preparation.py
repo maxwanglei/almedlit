@@ -65,6 +65,23 @@ def _issue(issues: list, code: str, message: str, source_index=None, item_key=No
         )
 
 
+def _normalize_doi(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    for prefix in (
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+    ):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :].strip()
+            break
+    return normalized or None
+
+
 def _identity_tokens(dataset_id: int, item: models.DatasetItem) -> set[str]:
     group = item.group_key if item.group_key is not None else item.stable_key
     tokens = {
@@ -87,6 +104,9 @@ def _identity_tokens(dataset_id: int, item: models.DatasetItem) -> set[str]:
         pmid = payload.get("external_id")
     if isinstance(pmid, (str, int)) and str(pmid).strip().isdigit():
         tokens.add(f"pmid:{str(pmid).strip()}")
+    doi = _normalize_doi(payload.get("doi") or metadata.get("doi"))
+    if doi is not None:
+        tokens.add(f"doi:{doi}")
     return tokens
 
 
@@ -145,16 +165,97 @@ def _unique_dataset_name(db: Session, project_id: int, base: str) -> str:
     return candidate
 
 
+def _project_exposed_identity_tokens(
+    db: Session, project_id: int
+) -> tuple[set[int], set[str]]:
+    """Collect item IDs and canonical identity tokens exposed to model assistance."""
+    from .holdouts import _item_identity
+
+    exposure_items = (
+        db.query(models.DatasetItem)
+        .join(models.RoundItem, models.RoundItem.dataset_item_id == models.DatasetItem.id)
+        .join(
+            models.FeedbackExposure,
+            models.FeedbackExposure.round_item_id == models.RoundItem.id,
+        )
+        .filter(
+            models.FeedbackExposure.project_id == project_id,
+            models.DatasetItem.project_id == project_id,
+        )
+        .distinct()
+        .all()
+    )
+    assisted_decision_items = (
+        db.query(models.DatasetItem)
+        .join(models.RoundItem, models.RoundItem.dataset_item_id == models.DatasetItem.id)
+        .join(
+            models.RoundAnnotationDecision,
+            models.RoundAnnotationDecision.round_item_id == models.RoundItem.id,
+        )
+        .join(
+            models.AnnotationRound,
+            models.AnnotationRound.id == models.RoundItem.annotation_round_id,
+        )
+        .filter(
+            models.AnnotationRound.project_id == project_id,
+            models.AnnotationRound.assistance_policy != "blind",
+            models.AnnotationRound.status != "cancelled",
+            models.DatasetItem.project_id == project_id,
+        )
+        .distinct()
+        .all()
+    )
+    items_by_id = {item.id: item for item in exposure_items}
+    items_by_id.update({item.id: item for item in assisted_decision_items})
+    if not items_by_id:
+        return set(), set()
+
+    version_ids = sorted({item.dataset_version_id for item in items_by_id.values()})
+    versions_by_id: dict[int, models.DatasetVersion] = {}
+    for offset in range(0, len(version_ids), 400):
+        batch = db.query(models.DatasetVersion).filter(
+            models.DatasetVersion.project_id == project_id,
+            models.DatasetVersion.id.in_(version_ids[offset : offset + 400]),
+        )
+        versions_by_id.update((version.id, version) for version in batch)
+
+    provenance_by_version = {
+        version_id: _prepared_provenance_items(db, version)
+        for version_id, version in versions_by_id.items()
+    }
+    exposed_ids: set[int] = set()
+    exposed_tokens: set[str] = set()
+    for item in items_by_id.values():
+        version = versions_by_id.get(item.dataset_version_id)
+        if version is None:
+            continue
+        ids, tokens = _item_identity(
+            version, item, provenance_by_version.get(version.id, {})
+        )
+        exposed_ids.update(ids)
+        exposed_tokens.update(tokens)
+    return exposed_ids, exposed_tokens
+
+
 def _assisted_label_set_keys(
     db: Session, label_set: models.LabelSetVersion
 ) -> tuple[set[str], set[int]]:
     """Retain model assistance through published labels and their version ancestry."""
+    from .holdouts import _item_identity
+
     assisted_keys: set[str] = set()
     assisted_rounds: set[int] = set()
+    in_platform = False
     visited: set[int] = set()
     current = label_set
     while current.id not in visited:
         visited.add(current.id)
+        if (
+            current.source_kind in {"human", "adjudicated"}
+            or current.source_annotation_round_id is not None
+            or bool(current.source_decision_ids)
+        ):
+            in_platform = True
         if current.source_annotation_round_id is not None:
             annotation_round = _scoped(
                 db, models.AnnotationRound, current.source_annotation_round_id,
@@ -202,6 +303,33 @@ def _assisted_label_set_keys(
             or current.task_version_id != label_set.task_version_id
         ):
             raise ValidationError("Parent labels must match the selected dataset and task versions")
+
+    if in_platform and label_set.labels:
+        exposed_ids, exposed_tokens = _project_exposed_identity_tokens(db, label_set.project_id)
+        if exposed_ids or exposed_tokens:
+            dataset_version = _scoped(
+                db,
+                models.DatasetVersion,
+                label_set.dataset_version_id,
+                label_set.project_id,
+                "Dataset version",
+            )
+            provenance_items = _prepared_provenance_items(db, dataset_version)
+            labeled_keys = sorted(label_set.labels.keys())
+            for offset in range(0, len(labeled_keys), 400):
+                batch_items = db.query(models.DatasetItem).filter(
+                    models.DatasetItem.dataset_version_id == label_set.dataset_version_id,
+                    models.DatasetItem.stable_key.in_(labeled_keys[offset : offset + 400]),
+                )
+                for item in batch_items:
+                    if item.stable_key in assisted_keys:
+                        continue
+                    item_ids, item_tokens = _item_identity(
+                        dataset_version, item, provenance_items
+                    )
+                    if item_ids & exposed_ids or item_tokens & exposed_tokens:
+                        assisted_keys.add(item.stable_key)
+
     return assisted_keys & label_set.labels.keys(), assisted_rounds
 
 
@@ -286,6 +414,27 @@ def _resolve_labels(
         if annotation_round.assistance_policy != "blind":
             assisted_keys.update(resolved["labels"])
             ref["assisted_annotation_round_ids"] = [annotation_round.id]
+        else:
+            from .holdouts import _item_identity
+
+            exposed_ids, exposed_tokens = _project_exposed_identity_tokens(db, project_id)
+            if exposed_ids or exposed_tokens:
+                dataset_version = _scoped(
+                    db,
+                    models.DatasetVersion,
+                    source.dataset_version_id,
+                    project_id,
+                    "Dataset version",
+                )
+                provenance_items = _prepared_provenance_items(db, dataset_version)
+                for item in items:
+                    if item.stable_key not in resolved["labels"]:
+                        continue
+                    item_ids, item_tokens = _item_identity(
+                        dataset_version, item, provenance_items
+                    )
+                    if item_ids & exposed_ids or item_tokens & exposed_tokens:
+                        assisted_keys.add(item.stable_key)
         return {
             "labels": resolved["labels"], "ref": ref, "existing": None,
             "assisted_keys": assisted_keys,

@@ -7,7 +7,7 @@ Revises: c0e6f8a3b7d2
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 revision: str = "b7c2e4a91d63"
 down_revision: str | None = "c0e6f8a3b7d2"
@@ -38,20 +38,21 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    duplicate = op.get_bind().execute(
-        sa.text(
-            """
-            SELECT 1 FROM task_assignments
-            GROUP BY task_id, document_id, assignee_user_id, assignment_scope_key
-            HAVING COUNT(*) > 1
-            LIMIT 1
-            """
-        )
-    ).first()
-    if duplicate is not None:
-        raise RuntimeError(
-            "Cannot restore assignment uniqueness after multiple rounds in the same scope"
-        )
+    if not context.is_offline_mode():
+        duplicate = op.get_bind().execute(
+            sa.text(
+                """
+                SELECT 1 FROM task_assignments
+                GROUP BY task_id, document_id, assignee_user_id, assignment_scope_key
+                HAVING COUNT(*) > 1
+                LIMIT 1
+                """
+            )
+        ).first()
+        if duplicate is not None:
+            raise RuntimeError(
+                "Cannot restore assignment uniqueness after multiple rounds in the same scope"
+            )
     op.drop_index(LIVE_INDEX, table_name="task_assignments")
     with op.batch_alter_table("task_assignments") as batch:
         batch.create_unique_constraint(OLD_CONSTRAINT, SCOPE_COLUMNS)

@@ -204,3 +204,24 @@ it("does not call a failed prediction-run request an empty list", async () => {
   expect(screen.queryByText("No prediction runs yet")).toBeNull();
   expect(screen.getByRole("button", { name: "Refresh status" })).toBeTruthy();
 });
+
+it("clips astral review round names on code-point boundaries and isolates stored drafts by userId", async () => {
+  const astralName = "🧬".repeat(250);
+  mocks.list.mockResolvedValue([{ ...run, id: 99, name: astralName }]);
+  sessionStorage.setItem(
+    "prediction-draft:7",
+    JSON.stringify({ userId: 99, name: "Other user secret draft", datasetVersionId: 22, modelVersionId: 81, step: 2, request: { key: "other", fingerprint: "other" } }),
+  );
+  mount({ currentUserId: 1 });
+  const sourceSelect = screen.getByLabelText<HTMLSelectElement>("Source dataset");
+  expect(sourceSelect.value).toBe("");
+  expect(screen.queryByRole("button", { name: "Run predictions" })).toBeNull();
+  fireEvent.change(sourceSelect, { target: { value: "22" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue to model" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Prediction name").value).toBe("");
+  fireEvent.click(await screen.findByRole("button", { name: "View results" }));
+  const reviewInput = await screen.findByLabelText<HTMLInputElement>("Review round name");
+  expect(Array.from(reviewInput.value).length).toBeLessThanOrEqual(255);
+  const lastCodeUnit = reviewInput.value.charCodeAt(reviewInput.value.length - 1);
+  expect(lastCodeUnit < 0xd800 || lastCodeUnit > 0xdbff).toBe(true);
+});

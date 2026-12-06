@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 
 batch_alter_table: Any = getattr(op, "batch_alter_table")
@@ -62,7 +62,8 @@ def _disambiguate_workspace_names(bind) -> None:
 
 
 def upgrade() -> None:
-    _disambiguate_workspace_names(op.get_bind())
+    if not context.is_offline_mode():
+        _disambiguate_workspace_names(op.get_bind())
     with batch_alter_table("workspaces", schema=None) as batch_op:
         batch_op.create_unique_constraint(
             "uq_workspaces_name_kind",

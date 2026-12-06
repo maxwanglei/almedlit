@@ -353,11 +353,15 @@ def execute_torch_training(
     optimizer = torch.optim.AdamW(parameters, lr=config["learning_rate"])
     accumulation = config["gradient_accumulation_steps"]
     precision = config.get("mixed_precision", "none")
-    autocast_enabled = precision != "none" and device.type in {"cpu", "cuda", "mps", "npu"}
+    autocast_enabled = (
+        precision == "bf16" and device.type in {"cpu", "cuda", "mps", "npu"}
+    ) or (
+        precision == "fp16" and device.type in {"cuda", "mps", "npu"}
+    )
     autocast_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
     scaler = (
         torch.amp.GradScaler(device.type)
-        if autocast_enabled and precision == "fp16"
+        if precision == "fp16" and device.type in {"cuda", "npu"}
         else None
     )
     remaining_batches = math.ceil(float(config["epochs"]) * len(loader))

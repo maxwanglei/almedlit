@@ -24,8 +24,6 @@ from .common import (
 )
 from .holdouts import lock_holdout_policy, validate_annotation_assistance
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -234,6 +232,17 @@ def create_feedback_decision(
     annotation_round = _scoped(
         db, models.AnnotationRound, item.annotation_round_id, data.project_id, "Annotation round"
     )
+    annotation_round = (
+        db.query(models.AnnotationRound)
+        .filter(models.AnnotationRound.id == annotation_round.id)
+        .populate_existing()
+        .with_for_update(read=True)
+        .one()
+    )
+    if annotation_round.status != "open":
+        raise ConflictError(
+            "Feedback decisions can only be recorded while the annotation round is open"
+        )
     source_item = _scoped(
         db, models.DatasetItem, item.dataset_item_id, data.project_id, "Source item"
     )
@@ -254,6 +263,10 @@ def create_feedback_decision(
         ):
             raise ValidationError(
                 "Feedback and annotation decisions must belong to the same user and round item"
+            )
+        if annotation_decision.decision_kind == "adjudication":
+            raise ValidationError(
+                "Adjudication decisions cannot be linked to model feedback decisions"
             )
     decision = models.FeedbackDecision(**data.model_dump(), user_id=actor.id)
     db.add(decision)
@@ -513,14 +526,37 @@ def list_feedback_events(
 
 
 def create_review_case(db: Session, data: schemas.ReviewCaseCreate) -> models.ReviewCase:
-    _scoped(
+    event_record = _scoped(
         db,
         models.FeedbackEvent,
         data.feedback_event_id,
         data.project_id,
         "Feedback event",
     )
+    lineage = _resolve_feedback_event_lineage(
+        db,
+        project_id=data.project_id,
+        cycle_id=event_record.cycle_id,
+        annotation_round_id=event_record.annotation_round_id,
+        round_item_id=event_record.round_item_id,
+        feedback_candidate_id=event_record.feedback_candidate_id,
+    )
+    if lineage.dataset_item is not None and _dataset_item_is_in_protected_group(
+        db, lineage.dataset_item
+    ):
+        raise ValidationError(
+            "Protected evaluation items or their groups cannot support review cases"
+        )
     if data.assigned_to_user_id is not None:
+        assignee = (
+            db.query(User)
+            .filter(User.id == data.assigned_to_user_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if assignee is None or not assignee.is_active:
+            raise ValidationError("Review-case assignee must be an active user")
         project = _project(db, data.project_id)
         member = (
             db.query(WorkspaceMember.id)

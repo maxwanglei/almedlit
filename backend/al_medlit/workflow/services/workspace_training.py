@@ -34,8 +34,6 @@ from .training_runs import (
     lock_training_run_for_mutation,
 )
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {

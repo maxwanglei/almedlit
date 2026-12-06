@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   getSessionGeneration,
+  getSessionUserId,
   LEGACY_TOKEN_STORAGE_KEY,
+  matchesSessionUser,
   publishSessionChange,
   removeLegacyToken,
   SESSION_EVENT_STORAGE_KEY,
+  setSessionUserId,
   subscribeSessionChanges,
   publishMembershipChange,
   subscribeMembershipChanges,
@@ -158,5 +161,34 @@ describe("session token store", () => {
     expect(observed).toHaveBeenCalledWith(false);
     unsubscribe();
     installStorage();
+  });
+
+  it("clears drafts on user switch and rejects foreign userId drafts in matchesSessionUser", () => {
+    installStorage();
+    const drafts = new Map<string, string>();
+    Object.defineProperty(window, "sessionStorage", {
+      configurable: true,
+      value: {
+        get length() { return drafts.size; },
+        key: (index: number) => [...drafts.keys()][index] ?? null,
+        getItem: (key: string) => drafts.get(key) ?? null,
+        setItem: (key: string, value: string) => drafts.set(key, value),
+        removeItem: (key: string) => drafts.delete(key),
+      },
+    });
+    setSessionUserId(1);
+    expect(getSessionUserId()).toBe(1);
+    drafts.set("prediction-draft:7", "user1");
+    drafts.set("other-app", "retained");
+
+    expect(matchesSessionUser(undefined, 1)).toBe(true);
+    expect(matchesSessionUser(1, 1)).toBe(true);
+    expect(matchesSessionUser(2, 1)).toBe(false);
+
+    setSessionUserId(2);
+    expect(getSessionUserId()).toBe(2);
+    expect(drafts.has("prediction-draft:7")).toBe(false);
+    expect(drafts.get("other-app")).toBe("retained");
+    setSessionUserId(null);
   });
 });

@@ -6,6 +6,11 @@ set -eu
 : "${AL_MEDLIT_STORAGE_ACCESS_KEY:?}"
 : "${AL_MEDLIT_STORAGE_SECRET_KEY:?}"
 : "${AL_MEDLIT_STORAGE_BUCKET:=al-medlit}"
+if ! printf '%s\n' "$AL_MEDLIT_STORAGE_BUCKET" | grep -Eq '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' \
+    || case "$AL_MEDLIT_STORAGE_BUCKET" in *..*) true ;; *) false ;; esac; then
+    printf 'AL_MEDLIT_STORAGE_BUCKET is not a valid S3 bucket name: %s\n' "$AL_MEDLIT_STORAGE_BUCKET" >&2
+    exit 1
+fi
 validate_secret() {
     secret_name=$1
     secret_value=$2
@@ -28,7 +33,7 @@ fi
 
 export MC_CONFIG_DIR="${MC_CONFIG_DIR:-/root/.mc}"
 mkdir -p "$MC_CONFIG_DIR/certs/CAs"
-cp "${MINIO_CA_CERT_PATH:-/certs/ca.crt}" "$MC_CONFIG_DIR/certs/CAs/ca.crt"
+cp "${MINIO_CA_CERT_PATH:-/certs/CAs/ca.crt}" "$MC_CONFIG_DIR/certs/CAs/ca.crt"
 mc alias set bootstrap https://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
 mc mb --ignore-existing "bootstrap/$AL_MEDLIT_STORAGE_BUCKET" >/dev/null
 mc admin user add bootstrap "$AL_MEDLIT_STORAGE_ACCESS_KEY" "$AL_MEDLIT_STORAGE_SECRET_KEY" >/dev/null

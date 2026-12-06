@@ -31,8 +31,6 @@ from .common import (
 )
 from .holdouts import validate_source_split_assignments
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -394,6 +392,7 @@ def create_round_label_set(
     commit: bool = True,
 ) -> models.LabelSetVersion:
     resolved = resolve_round_labels(db, annotation_round_id, data)
+    resolved_source_kind = resolved["source_kind"]
     db.query(models.DatasetVersion).filter(
         models.DatasetVersion.id == resolved["dataset_version_id"]
     ).with_for_update().one()
@@ -401,7 +400,7 @@ def create_round_label_set(
         models.LabelSetVersion.dataset_version_id == resolved["dataset_version_id"],
         models.LabelSetVersion.task_version_id == resolved["task_version_id"],
         models.LabelSetVersion.name == data.name,
-        models.LabelSetVersion.source_kind == data.source_kind,
+        models.LabelSetVersion.source_kind.in_((data.source_kind, resolved_source_kind)),
         models.LabelSetVersion.composition_policy == data.composition_policy,
         models.LabelSetVersion.source_annotation_round_id == annotation_round_id,
         models.LabelSetVersion.parent_version_id == data.parent_version_id,
@@ -422,7 +421,7 @@ def create_round_label_set(
             task_version_id=resolved["task_version_id"],
             parent_version_id=data.parent_version_id,
             name=data.name,
-            source_kind=data.source_kind,
+            source_kind=resolved_source_kind,
             composition_policy=data.composition_policy,
             labels=resolved["labels"],
         ),
@@ -436,16 +435,20 @@ def create_round_label_set(
 
 
 def list_label_set_versions(
-    db: Session, project_id: int, dataset_version_id: int
-) -> list[models.LabelSetVersion]:
-    _scoped(
+    db: Session,
+    project_id: int,
+    dataset_version_id: int,
+    *,
+    include_protected: bool = True,
+) -> list[models.LabelSetVersion] | list[schemas.LabelSetVersionRead]:
+    dataset_version = _scoped(
         db,
         models.DatasetVersion,
         dataset_version_id,
         project_id,
         "Dataset version",
     )
-    return (
+    rows = (
         db.query(models.LabelSetVersion)
         .filter(models.LabelSetVersion.dataset_version_id == dataset_version_id)
         .order_by(
@@ -454,6 +457,39 @@ def list_label_set_versions(
         )
         .all()
     )
+    if include_protected or not rows:
+        return rows
+
+    from .holdouts import protected_keys_for_dataset_version
+
+    protected_by_task: dict[int | None, set[str]] = {
+        None: protected_keys_for_dataset_version(db, dataset_version)
+    }
+    redacted: list[schemas.LabelSetVersionRead] = []
+    for label_set in rows:
+        if label_set.task_version_id not in protected_by_task:
+            protected_by_task[label_set.task_version_id] = protected_keys_for_dataset_version(
+                db,
+                dataset_version,
+                task_version_id=label_set.task_version_id,
+            )
+        protected_keys = protected_by_task[None] | protected_by_task[label_set.task_version_id]
+        filtered_labels = {
+            key: value
+            for key, value in label_set.labels.items()
+            if key not in protected_keys
+        }
+        serialized = schemas.LabelSetVersionRead.model_validate(label_set)
+        redacted.append(
+            serialized.model_copy(
+                update={
+                    "labels": filtered_labels,
+                    "label_count": len(filtered_labels),
+                    "content_hash": _canonical_hash(filtered_labels),
+                }
+            )
+        )
+    return redacted
 
 
 def create_split_map(

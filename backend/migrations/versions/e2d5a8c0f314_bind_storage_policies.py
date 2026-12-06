@@ -7,7 +7,7 @@ Create Date: 2026-07-27 20:10:00.000000
 
 from typing import Sequence
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 from al_medlit.core.types import JSONType
@@ -36,33 +36,34 @@ def _tables():
 
 
 def upgrade() -> None:
-    projects, policies = _tables()
-    connection = op.get_bind()
-    rows = connection.execute(
-        sa.select(
-            policies.c.id,
-            policies.c.backend,
-            policies.c.encryption,
-            projects.c.workspace_id,
-        ).select_from(
-            policies.join(projects, policies.c.project_id == projects.c.id)
-        )
-    ).mappings()
-    for row in rows:
-        values: dict = {
-            "artifact_prefix": (
-                f"workspaces/{row['workspace_id']}/artifact-blobs"
-            ),
-        }
-        if row["backend"] == "s3":
-            values["backend"] = "minio"
-        if not row["encryption"]:
-            values["encryption"] = {"mode": "none"}
-        connection.execute(
-            policies.update()
-            .where(policies.c.id == row["id"])
-            .values(**values)
-        )
+    if not context.is_offline_mode():
+        projects, policies = _tables()
+        connection = op.get_bind()
+        rows = connection.execute(
+            sa.select(
+                policies.c.id,
+                policies.c.backend,
+                policies.c.encryption,
+                projects.c.workspace_id,
+            ).select_from(
+                policies.join(projects, policies.c.project_id == projects.c.id)
+            )
+        ).mappings()
+        for row in rows:
+            values: dict = {
+                "artifact_prefix": (
+                    f"workspaces/{row['workspace_id']}/artifact-blobs"
+                ),
+            }
+            if row["backend"] == "s3":
+                values["backend"] = "minio"
+            if not row["encryption"]:
+                values["encryption"] = {"mode": "none"}
+            connection.execute(
+                policies.update()
+                .where(policies.c.id == row["id"])
+                .values(**values)
+            )
     with op.batch_alter_table("storage_policies") as batch_op:
         batch_op.create_check_constraint(
             "ck_storage_policies_executable_backend",
@@ -86,15 +87,16 @@ def downgrade() -> None:
             "ck_storage_policies_executable_backend",
             type_="check",
         )
-    rows = connection.execute(
-        sa.select(policies.c.id, policies.c.project_id, policies.c.encryption)
-    ).mappings()
-    for row in rows:
-        values: dict = {"artifact_prefix": f"projects/{row['project_id']}"}
-        if row["encryption"] == {"mode": "none"}:
-            values["encryption"] = {}
-        connection.execute(
-            policies.update()
-            .where(policies.c.id == row["id"])
-            .values(**values)
-        )
+    if not context.is_offline_mode():
+        rows = connection.execute(
+            sa.select(policies.c.id, policies.c.project_id, policies.c.encryption)
+        ).mappings()
+        for row in rows:
+            values: dict = {"artifact_prefix": f"projects/{row['project_id']}"}
+            if row["encryption"] == {"mode": "none"}:
+                values["encryption"] = {}
+            connection.execute(
+                policies.update()
+                .where(policies.c.id == row["id"])
+                .values(**values)
+            )

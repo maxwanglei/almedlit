@@ -1288,6 +1288,7 @@ def test_individual_solo_custom_gold_requires_explicit_reviewed_coverage(client,
     assert inside_review.json()["attributes"]["adjudication"] == {
         "strategy": "custom",
         "source_annotation_ids": [],
+        "reviewed_annotator_ids": [],
         "solo_gold": True,
     }
 

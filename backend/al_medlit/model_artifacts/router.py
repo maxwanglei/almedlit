@@ -178,7 +178,7 @@ def download_artifact_package_file(
     if package_file is None or package_file.package_id != package.id:
         raise NotFoundError("Package file not found")
     byte_range = _parse_range(range_header, package_file.size_bytes)
-    stream = storage.iter_bytes(package_file.blob.storage_key)
+    stream = service.open_package_blob_stream(storage, package_file.blob)
     response_status = status.HTTP_200_OK
     content_length = package_file.size_bytes
     headers = {

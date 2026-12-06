@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from al_medlit.auth.models import User
 from al_medlit.auth.schemas import MembershipRead, MeResponse, UserRead
+from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import (
     ConflictError,
     ForbiddenError,
@@ -159,7 +160,7 @@ def create_personal_workspace(db: Session, user: User) -> Workspace:
     # roll back a surrounding registration transaction.
     ws = Workspace(name=f"{label}'s Workspace", kind="individual", created_by=user.id)
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(ws)
             db.flush()
     except IntegrityError as exc:
@@ -180,7 +181,7 @@ def create_team_workspace(db: Session, user: User, name: str) -> Workspace:
         join_code=_new_join_code(),
     )
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(ws)
             db.flush()
     except IntegrityError as exc:
@@ -238,8 +239,16 @@ def get_member(db: Session, workspace_id: int, user_id: int) -> WorkspaceMember 
 def add_member(db: Session, workspace_id: int, user_id: int, *, role: str) -> WorkspaceMember:
     _validate_role(role)
     workspace = require_workspace(db, workspace_id)
-    if db.get(User, user_id) is None:
+    target_user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .populate_existing()
+        .first()
+    )
+    if target_user is None:
         raise NotFoundError("User not found")
+    if not target_user.is_active:
+        raise ConflictError("Inactive users cannot be added to a workspace")
     if workspace.kind == "individual":
         if workspace.created_by != user_id:
             raise ConflictError("Individual workspaces cannot have additional members")
@@ -249,7 +258,7 @@ def add_member(db: Session, workspace_id: int, user_id: int, *, role: str) -> Wo
         raise ConflictError("User is already a member of this workspace")
     member = WorkspaceMember(workspace_id=workspace_id, user_id=user_id, role=role)
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(member)
             db.flush()
     except IntegrityError as exc:
@@ -772,6 +781,15 @@ def create_join_request(
     *,
     message: str | None,
 ) -> WorkspaceJoinRequest:
+    applicant = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if applicant is None or not applicant.is_active:
+        raise ForbiddenError("An inactive user cannot request to join a workspace")
     # Serialize with approval and membership changes so an approved member
     # cannot race a second pending request into existence.
     workspace = lock_workspace_for_update(db, workspace_id)
@@ -795,7 +813,7 @@ def create_join_request(
         message=message,
     )
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(req)
             db.flush()
     except IntegrityError:
@@ -843,6 +861,20 @@ def decide_join_request(
     candidate = db.get(WorkspaceJoinRequest, request_id)
     if candidate is None:
         raise NotFoundError("Join request not found")
+    # Acquire User locks in ascending id order before locking the workspace so
+    # join-request approval cannot deadlock against account deactivation.
+    locked_users = {
+        user.id: user
+        for user in db.query(User)
+        .filter(User.id.in_(sorted({decided_by, candidate.user_id})))
+        .order_by(User.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    }
+    deciding_user = locked_users.get(decided_by)
+    if deciding_user is None or not deciding_user.is_active:
+        raise ForbiddenError("Workspace mutation actor is not active")
     workspace = lock_workspace_for_update(db, candidate.workspace_id)
     _require_team_workspace(workspace)
     require_actor_role_after_workspace_lock(
@@ -865,6 +897,17 @@ def decide_join_request(
         raise NotFoundError("Join request not found")
     if req.status != "pending":
         raise ConflictError("Join request already decided")
+    if approve:
+        applicant = locked_users.get(req.user_id)
+        if applicant is None:
+            applicant = (
+                db.query(User)
+                .filter(User.id == req.user_id)
+                .populate_existing()
+                .first()
+            )
+        if applicant is None or not applicant.is_active:
+            raise ConflictError("Cannot approve a join request for an inactive user")
     req.status = "approved" if approve else "rejected"
     req.decided_by = decided_by
     req.decided_at = datetime.now(UTC)

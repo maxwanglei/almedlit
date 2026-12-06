@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 import tempfile
@@ -14,6 +15,7 @@ from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
 from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, StoredObject
 from al_medlit.lineage.models import LineageArtifact
@@ -330,7 +332,7 @@ def publish_artifact_package(
                     package_id=existing_package.id,
                 )
             if reservation_id is not None:
-                with db.begin_nested():
+                with begin_savepoint(db):
                     artifact_quota.admit_artifact_publication(
                         db,
                         workspace_id=project.workspace_id,
@@ -353,7 +355,7 @@ def publish_artifact_package(
                         )
             return existing_package
 
-        with db.begin_nested():
+        with begin_savepoint(db):
             artifact_quota.admit_artifact_publication(
                 db,
                 workspace_id=project.workspace_id,
@@ -688,6 +690,26 @@ def artifact_storage_usage(
     )
 
 
+def open_package_blob_stream(
+    storage: ObjectStorage,
+    blob: ArtifactBlob | None,
+    *,
+    chunk_size: int = DEFAULT_COPY_CHUNK_SIZE,
+) -> Iterator[bytes]:
+    """Verify a blob is downloadable and pre-probe its first chunk before streaming."""
+
+    if blob is None or blob.status == "purged":
+        raise ConflictError("Package file payload is no longer available")
+    stream = iter(storage.iter_bytes(blob.storage_key, chunk_size=chunk_size))
+    try:
+        first_chunk = next(stream)
+    except StopIteration:
+        return iter(())
+    except ObjectNotFoundError as exc:
+        raise NotFoundError("Package file payload not found in object storage") from exc
+    return itertools.chain((first_chunk,), stream)
+
+
 def iter_package_file(
     db: Session,
     storage: ObjectStorage,
@@ -717,8 +739,9 @@ def iter_package_file(
         size_bytes=package_file.size_bytes,
         metadata=_sanitize_public_value(package_file.metadata_),
     )
-    return descriptor, storage.iter_bytes(
-        package_file.blob.storage_key,
+    return descriptor, open_package_blob_stream(
+        storage,
+        package_file.blob,
         chunk_size=chunk_size,
     )
 
@@ -1334,13 +1357,18 @@ def sweep_unregistered_artifact_objects(
         prefixes = [
             workspace_blob_prefix(candidate_workspace_id) + "/",
             f"workspaces/{candidate_workspace_id}/inference/",
-            *(
-                f"projects/{project_id}/inference/"
-                for (project_id,) in db.query(Project.id).filter(
-                    Project.workspace_id == candidate_workspace_id,
-                )
-            ),
         ]
+        for (project_id,) in db.query(Project.id).filter(
+            Project.workspace_id == candidate_workspace_id,
+        ):
+            prefixes.extend(
+                [
+                    f"projects/{project_id}/inference/",
+                    f"projects/{project_id}/exports/",
+                    f"projects/{project_id}/lineage/",
+                    f"projects/{project_id}/documents/",
+                ]
+            )
         candidates = []
         for prefix in prefixes:
             for item in storage.list_objects(prefix):
@@ -1776,26 +1804,46 @@ def _register_base_model_asset(
         metadata_=data.metadata,
         created_by_user_id=actor_user_id,
     )
-    db.add(asset)
-    db.flush()
-    db.add_all(
-        [
-            BaseModelAssetState(
-                base_model_asset_id=asset.id,
-                readiness="ready",
-                updated_by_user_id=actor_user_id,
-            ),
-            BaseModelAssetEvent(
-                base_model_asset_id=asset.id,
-                action=action,
-                prior_readiness=None,
-                resulting_readiness="ready",
-                details={},
-                actor_user_id=actor_user_id,
-            ),
-        ]
-    )
-    db.flush()
+    try:
+        with begin_savepoint(db):
+            db.add(asset)
+            db.flush()
+            db.add_all(
+                [
+                    BaseModelAssetState(
+                        base_model_asset_id=asset.id,
+                        readiness="ready",
+                        updated_by_user_id=actor_user_id,
+                    ),
+                    BaseModelAssetEvent(
+                        base_model_asset_id=asset.id,
+                        action=action,
+                        prior_readiness=None,
+                        resulting_readiness="ready",
+                        details={},
+                        actor_user_id=actor_user_id,
+                    ),
+                ]
+            )
+            db.flush()
+    except IntegrityError as exc:
+        existing = (
+            db.query(BaseModelAsset)
+            .filter(
+                BaseModelAsset.project_id == project_id,
+                BaseModelAsset.provider == data.provider,
+                BaseModelAsset.source_model_id == data.source_model_id,
+                BaseModelAsset.exact_revision == data.exact_revision,
+            )
+            .first()
+        )
+        if existing is not None:
+            if existing.package_id != package.id:
+                raise ConflictError(
+                    "This exact base-model revision has different package bytes"
+                ) from exc
+            return existing
+        raise
     db.refresh(asset)
     return asset
 
@@ -2565,7 +2613,7 @@ def _ensure_blob(
         created_by_user_id=actor_user_id,
     )
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(candidate)
             db.flush()
         return candidate

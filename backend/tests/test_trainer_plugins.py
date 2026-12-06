@@ -423,7 +423,10 @@ def test_sft_plans_cover_full_lora_and_qlora(
             "transformer_sequence_classification",
             _transformer_config(),
             TrainingInput(
-                rows=({"text": "Example", "label": "yes"},),
+                rows=(
+                    {"text": "Example", "label": "yes"},
+                    {"text": "Counterexample", "label": "no"},
+                ),
                 dataset_fingerprint="dataset",
                 split_fingerprint="split",
                 task_kind="classification",

@@ -22,8 +22,13 @@ from .common import (
     _validate_task_input,
     _validate_task_output,
 )
-from .holdouts import source_split_constraints, validate_source_split_assignments
+from .holdouts import (
+    protected_keys_for_dataset_version,
+    source_split_constraints,
+    validate_source_split_assignments,
+)
 from .labels import (
+    _assisted_training_keys,
     _compose_label_sets,
     _validate_training_label_set,
     create_imported_label_set_from_field,
@@ -31,8 +36,6 @@ from .labels import (
     create_training_dataset_version,
 )
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -69,6 +72,49 @@ def _resource_name(name: str, suffix: str) -> str:
     return f"{name[: 255 - len(suffix)]}{suffix}"
 
 
+def _unified_group_keys(
+    dataset_version: models.DatasetVersion | None,
+    items: list[models.DatasetItem],
+    provenance_items: dict,
+) -> dict[str, str]:
+    """Union explicit group keys with article/content identities so articles stay together."""
+    from .holdouts import _item_identity
+    from .preparation import _identity_tokens
+
+    parents = {item.stable_key: item.stable_key for item in items}
+
+    def root(key: str) -> str:
+        while parents[key] != key:
+            parents[key] = parents[parents[key]]
+            key = parents[key]
+        return key
+
+    identity_owner: dict[int | str, str] = {}
+    for item in items:
+        tokens: set[int | str] = {f"explicit:{item.group_key or item.stable_key}"}
+        if dataset_version is not None:
+            ids, item_tokens = _item_identity(dataset_version, item, provenance_items)
+            tokens.update(ids)
+            tokens.update(item_tokens)
+        else:
+            tokens.update(_identity_tokens(item.dataset_version_id, item))
+        for token in sorted(tokens, key=str):
+            owner = identity_owner.setdefault(token, item.stable_key)
+            parents[root(item.stable_key)] = root(owner)
+
+    members_by_root: dict[str, list[models.DatasetItem]] = {}
+    for item in items:
+        members_by_root.setdefault(root(item.stable_key), []).append(item)
+
+    canonical_by_root = {
+        component_root: min(member.group_key or member.stable_key for member in members)
+        for component_root, members in members_by_root.items()
+    }
+    return {
+        item.stable_key: canonical_by_root[root(item.stable_key)] for item in items
+    }
+
+
 def _deterministic_group_split(
     items: list[models.DatasetItem],
     *,
@@ -76,9 +122,18 @@ def _deterministic_group_split(
     train_percent: float,
     validation_percent: float,
     split_constraints: dict[str, set[str]] | None = None,
+    group_key_by_item: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, int], int]:
+    resolved_groups = (
+        group_key_by_item
+        if group_key_by_item is not None
+        else _unified_group_keys(None, items, {})
+    )
     groups = sorted(
-        {item.group_key or item.stable_key for item in items},
+        {
+            resolved_groups.get(item.stable_key) or item.group_key or item.stable_key
+            for item in items
+        },
         key=lambda group: (
             hashlib.sha256(f"{seed}\0{group}".encode()).digest(),
             group,
@@ -98,7 +153,8 @@ def _deterministic_group_split(
     )
     allowed_by_group = {group: {"train", "validation", "test"} for group in groups}
     for item in items:
-        allowed_by_group[item.group_key or item.stable_key].intersection_update(
+        item_group = resolved_groups.get(item.stable_key) or item.group_key or item.stable_key
+        allowed_by_group[item_group].intersection_update(
             (split_constraints or {}).get(item.stable_key, {"train", "validation", "test"})
         )
     fixed_test = {group for group, allowed in allowed_by_group.items() if allowed == {"test"}}
@@ -129,7 +185,10 @@ def _deterministic_group_split(
         for index, group in enumerate(remaining)
     })
     assignments = {
-        item.stable_key: split_by_group[item.group_key or item.stable_key] for item in items
+        item.stable_key: split_by_group[
+            resolved_groups.get(item.stable_key) or item.group_key or item.stable_key
+        ]
+        for item in items
     }
     split_counts = {
         split: sum(1 for assigned in assignments.values() if assigned == split)
@@ -232,17 +291,36 @@ def compose_training_dataset_version(
                 + ", ".join(incomplete_groups[:5])
             )
 
-    from .preparation import _assisted_label_set_keys, _prepared_provenance_items
+    from .preparation import _prepared_provenance_items
 
     split_constraints = source_split_constraints(
         db, dataset_version, items, data.task_version_id
     )
-    assisted_keys = _assisted_label_set_keys(db, label_set)[0] if label_set is not None else set()
     provenance_items = _prepared_provenance_items(db, dataset_version)
+    group_key_by_item = _unified_group_keys(dataset_version, items, provenance_items)
+    if label_set is not None:
+        assisted_keys = _assisted_training_keys(
+            db,
+            dataset_version,
+            items,
+            [label_set],
+            [{"label_set_version_id": label_set.id, "policy": label_set.composition_policy}],
+        )
+    else:
+        assisted_keys = _assisted_training_keys(db, dataset_version, items, [], [])
+    assisted_groups = {
+        group_key_by_item[item.stable_key]
+        for item in items
+        if (
+            item.stable_key in assisted_keys
+            or provenance_items.get(item.stable_key, {}).get("model_assisted") is True
+        )
+    }
     for item in labeled_items:
         if (
             item.stable_key in assisted_keys
             or provenance_items.get(item.stable_key, {}).get("model_assisted") is True
+            or group_key_by_item[item.stable_key] in assisted_groups
         ):
             split_constraints.setdefault(
                 item.stable_key, {"train", "validation", "test", "pool"},
@@ -253,6 +331,7 @@ def compose_training_dataset_version(
         train_percent=data.train_percent,
         validation_percent=data.validation_percent,
         split_constraints=split_constraints,
+        group_key_by_item=group_key_by_item,
     )
     # Keep complete source governance while leaving unlabeled groups for future rounds.
     assignments.update({
@@ -356,6 +435,8 @@ def compose_training_dataset_labels(
     db: Session,
     project_id: int,
     training_dataset_version_id: int,
+    *,
+    include_protected: bool = True,
 ) -> schemas.ComposedTrainingLabelsRead:
     training_dataset = _scoped(
         db,
@@ -375,6 +456,25 @@ def compose_training_dataset_labels(
         for label_set_id in training_dataset.label_set_version_ids
     ]
     composition, labels = _compose_label_sets(label_sets, training_dataset.composition)
+    if not include_protected:
+        dataset_version = _scoped(
+            db,
+            models.DatasetVersion,
+            training_dataset.dataset_version_id,
+            project_id,
+            "Dataset version",
+        )
+        protected_keys = protected_keys_for_dataset_version(
+            db,
+            dataset_version,
+            task_version_id=training_dataset.task_version_id,
+        )
+        if protected_keys:
+            labels = {
+                key: value
+                for key, value in labels.items()
+                if key not in protected_keys
+            }
     return schemas.ComposedTrainingLabelsRead(
         training_dataset_version_id=training_dataset.id,
         labels=labels,
@@ -400,8 +500,12 @@ def list_training_dataset_versions(
 
 
 def list_split_maps(
-    db: Session, project_id: int, dataset_version_id: int | None = None
-) -> list[models.SplitMap]:
+    db: Session,
+    project_id: int,
+    dataset_version_id: int | None = None,
+    *,
+    include_protected: bool = True,
+) -> list[models.SplitMap] | list[schemas.SplitMapRead]:
     _project(db, project_id)
     query = db.query(models.SplitMap).filter(models.SplitMap.project_id == project_id)
     if dataset_version_id is not None:
@@ -413,4 +517,41 @@ def list_split_maps(
             "Dataset version",
         )
         query = query.filter(models.SplitMap.dataset_version_id == dataset_version_id)
-    return query.order_by(models.SplitMap.name, models.SplitMap.id).all()
+    rows = query.order_by(models.SplitMap.name, models.SplitMap.id).all()
+    if include_protected or not rows:
+        return rows
+
+    version_ids = sorted({row.dataset_version_id for row in rows})
+    versions = {
+        version.id: version
+        for version in db.query(models.DatasetVersion).filter(
+            models.DatasetVersion.project_id == project_id,
+            models.DatasetVersion.id.in_(version_ids),
+        )
+    }
+    protected_by_version = {
+        version_id: protected_keys_for_dataset_version(db, version)
+        for version_id, version in versions.items()
+    }
+    redacted: list[schemas.SplitMapRead] = []
+    for split_map in rows:
+        full_counts: dict[str, int] = {}
+        for split_name in split_map.assignments.values():
+            full_counts[split_name] = full_counts.get(split_name, 0) + 1
+        protected_splits = set(split_map.protected_splits)
+        protected_keys = protected_by_version.get(split_map.dataset_version_id, set())
+        filtered_assignments = {
+            key: split_name
+            for key, split_name in split_map.assignments.items()
+            if split_name not in protected_splits and key not in protected_keys
+        }
+        serialized = schemas.SplitMapRead.model_validate(split_map)
+        redacted.append(
+            serialized.model_copy(
+                update={
+                    "assignments": filtered_assignments,
+                    "split_counts": full_counts,
+                }
+            )
+        )
+    return redacted

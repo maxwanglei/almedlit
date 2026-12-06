@@ -1546,7 +1546,11 @@ def run_inference_job(manifest_path: str | Path) -> dict:
                 else int(window_config["max_tokens"])
             ),
             overlap_tokens=int(window_config["overlap_tokens"]),
-            target_conditioning=checkpoint["training_mode"] == "conditioned",
+            target_conditioning=(
+                predictor.config.target_conditioning
+                if marker_tokenizer is not None
+                else checkpoint["training_mode"] == "conditioned"
+            ),
             require_reviewed_gold=False,
             reject_oversized_sentences=True,
             reserved_special_tokens=(3 if predictor.config.target_conditioning else 2)
@@ -1644,23 +1648,36 @@ def run_inference_job(manifest_path: str | Path) -> dict:
                         predict_neural_model,
                     )
 
-                    prediction = predict_neural_model(
-                        predictor,
-                        (
-                            EvidenceTextDocument(
-                                document_id=str(document["document_id"]),
-                                target_id=target["id"],
-                                target_text=target["text"],
-                                sentences=tuple(sentence.text for sentence in window.sentences),
-                                sentence_ordinals=tuple(
-                                    sentence.ordinal for sentence in window.sentences
-                                ),
+                    chunk_size = max(1, int(predictor.config.max_sentences_per_document))
+                    window_sentences = list(window.sentences)
+                    chunks = [
+                        EvidenceTextDocument(
+                            document_id=str(document["document_id"]),
+                            target_id=target["id"],
+                            target_text=target["text"],
+                            sentences=tuple(
+                                sentence.text
+                                for sentence in window_sentences[offset : offset + chunk_size]
                             ),
-                        ),
-                        device=predictor.config.device,
-                    )[0]
+                            sentence_ordinals=tuple(
+                                sentence.ordinal
+                                for sentence in window_sentences[offset : offset + chunk_size]
+                            ),
+                        )
+                        for offset in range(0, len(window_sentences), chunk_size)
+                    ]
+                    predictions = (
+                        predict_neural_model(
+                            predictor,
+                            tuple(chunks),
+                            device=predictor.config.device,
+                        )
+                        if chunks
+                        else ()
+                    )
                     logits = {
                         str(ordinal): list(prediction.probabilities[index])
+                        for prediction in predictions
                         for index, ordinal in enumerate(prediction.sentence_ordinals)
                     }
                 elif model_type in PEFT_MODEL_TYPES:
@@ -1677,19 +1694,23 @@ def run_inference_job(manifest_path: str | Path) -> dict:
                             for sentence in window.sentences
                         ],
                     }
-                    examples = prepare_peft_examples(
-                        (row,),
-                        peft_tokenizer,
-                        predictor.config,
-                        include_unreviewed=True,
-                        supervised=False,
-                    )
-                    predicted, _valid_count = predict_peft_examples(
-                        predictor,
-                        peft_tokenizer,
-                        examples,
-                        config=predictor.config,
-                    )
+                    try:
+                        examples = prepare_peft_examples(
+                            (row,),
+                            peft_tokenizer,
+                            predictor.config,
+                            include_unreviewed=True,
+                            supervised=False,
+                        )
+                        predicted, _valid_count = predict_peft_examples(
+                            predictor,
+                            peft_tokenizer,
+                            examples,
+                            config=predictor.config,
+                            allow_invalid_fallback=True,
+                        )
+                    except ValueError as exc:
+                        raise RunnerError(str(exc)) from exc
                     labels_by_ordinal = {
                         ordinal: label
                         for example, labels in zip(examples, predicted, strict=True)

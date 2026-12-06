@@ -78,7 +78,7 @@ def create_export(
         IterableBytesReader(chunks()),
         content_type=plugin.content_type,
     )
-    export = register_export_artifact(
+    return register_export_artifact(
         db,
         project_id=project_id,
         stored=stored,
@@ -90,7 +90,6 @@ def create_export(
         annotation_set_id=annotation_set.id if annotation_set else None,
         metadata={**data.metadata_, "options": data.options},
     )
-    return export
 
 
 def verify_export(storage: ObjectStorage, export: ExportArtifact) -> None:

@@ -3,6 +3,11 @@ set -eu
 
 profile=${1:?runtime profile is required}
 shift
+: "${AL_MEDLIT_DEPLOYMENT_PROFILE:=lab}"
+: "${AL_MEDLIT_CELERY_BROKER_URL:=redis://redis:6379/0}"
+: "${AL_MEDLIT_CELERY_TASK_ALWAYS_EAGER:=false}"
+: "${AL_MEDLIT_AUTH_COOKIE_SECURE:=true}"
+export AL_MEDLIT_DEPLOYMENT_PROFILE AL_MEDLIT_CELERY_BROKER_URL AL_MEDLIT_CELERY_TASK_ALWAYS_EAGER AL_MEDLIT_AUTH_COOKIE_SECURE
 case "$profile" in
     classical-cpu) digest_variable=AL_MEDLIT_CLASSICAL_CPU_IMAGE_DIGEST ;;
     torch-cpu) digest_variable=AL_MEDLIT_TORCH_CPU_IMAGE_DIGEST ;;

@@ -1,7 +1,7 @@
 """add learning cycle feedback sources
 
 Revision ID: e1c4a7b9d203
-Revises: d9a3f5b7c102
+Revises: c8d2e4f6a901
 Create Date: 2026-07-27 18:35:00.000000
 """
 

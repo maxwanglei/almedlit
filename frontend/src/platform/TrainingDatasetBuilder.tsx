@@ -5,7 +5,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { PlatformEmpty, PlatformSection, formatCount } from "./components";
 import { prepareTrainingDataset, previewTrainingDataset, type TrainingPreparationDraft, type TrainingPreview, type TrainingSource } from "./trainingPreparationApi";
 import type { PlatformProjectData, TrainingDatasetVersion } from "./types";
-import { getSessionGeneration } from "@/auth/session";
+import { getSessionGeneration, getSessionUserId, matchesSessionUser } from "@/auth/session";
 
 export interface TrainingDatasetBuilderProps {
   projectId: number; data: PlatformProjectData; initialDatasetId?: number | null;
@@ -32,9 +32,14 @@ function taskInputMapping(data: PlatformProjectData, taskId: number): Record<str
 
 export default function TrainingDatasetBuilder({ projectId, data, initialDatasetId, initialDatasetVersionId, initialTaskVersionId, initialLabelSetVersionId, parent, onImport, onDefineTask, onCreated, onCancel, canUseRoundAnnotations = true }: TrainingDatasetBuilderProps): React.ReactElement {
   const storageKey = `al-medlit:training-preparation:${projectId}:${parent?.id ?? "new"}:${initialDatasetVersionId ?? initialDatasetId ?? "all"}`;
+  const activeUserId = getSessionUserId();
   const restored = useMemo(() => {
-    try { return JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as { draft?: TrainingPreparationDraft; preview?: TrainingPreview; attempt?: { signature: string; key: string }; startChoice?: "annotations" | "external" | "combine"; saved?: TrainingDatasetVersion } | null; } catch { return null; }
-  }, [storageKey]);
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as { userId?: unknown; draft?: TrainingPreparationDraft; preview?: TrainingPreview; attempt?: { signature: string; key: string }; startChoice?: "annotations" | "external" | "combine"; saved?: TrainingDatasetVersion } | null;
+      if (!parsed || typeof parsed !== "object" || !matchesSessionUser(parsed.userId, activeUserId)) return null;
+      return parsed;
+    } catch { return null; }
+  }, [storageKey, activeUserId]);
   const sourceVersions = data.datasetVersions.filter((version) => version.provenance?.ingestion !== "training_preparation_v1");
   const initialVersion = initialDatasetVersionId ?? sourceVersions.filter((version) => !initialDatasetId || version.dataset_id === initialDatasetId).sort((a, b) => b.version_number - a.version_number)[0]?.id ?? 0;
   const initialTask = parent?.task_version_id ?? initialTaskVersionId ?? [...data.taskVersions].sort((a, b) => b.id - a.id)[0]?.id ?? 0;
@@ -93,8 +98,8 @@ export default function TrainingDatasetBuilder({ projectId, data, initialDataset
   useEffect(() => () => { requestId.current += 1; }, []);
   useEffect(() => {
     if (saved || sessionGeneration !== getSessionGeneration()) return;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ draft, preview, attempt: attempt.current, startChoice })); } catch { /* Backend versions remain available if session storage is unavailable. */ }
-  }, [storageKey, draft, preview, saved, startChoice, sessionGeneration]);
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...(activeUserId !== null ? { userId: activeUserId } : {}), draft, preview, attempt: attempt.current, startChoice })); } catch { /* Backend versions remain available if session storage is unavailable. */ }
+  }, [storageKey, activeUserId, draft, preview, saved, startChoice, sessionGeneration]);
 
   function updateSource(index: number, change: Partial<TrainingSource>): void {
     setSources((current) => current.map((source, row) => row === index ? { ...source, ...change } : source));
@@ -145,12 +150,13 @@ export default function TrainingDatasetBuilder({ projectId, data, initialDataset
     if (!preview?.ready || sessionGeneration !== getSessionGeneration()) return;
     const id = ++requestId.current; setBusy(true); setError(null);
     if (attempt.current?.signature !== signature) attempt.current = { signature, key: crypto.randomUUID() };
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ draft, preview, attempt: attempt.current, startChoice })); } catch { /* Keep the current attempt in memory. */ }
+    const userPayload = activeUserId !== null ? { userId: activeUserId } : {};
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...userPayload, draft, preview, attempt: attempt.current, startChoice })); } catch { /* Keep the current attempt in memory. */ }
     try {
       const result = await prepareTrainingDataset(projectId, draft, preview, attempt.current.key);
       if (id !== requestId.current || sessionGeneration !== getSessionGeneration()) return;
       setSaved(result.training_dataset_version);
-      try { sessionStorage.setItem(storageKey, JSON.stringify({ draft, preview, attempt: attempt.current, startChoice, saved: result.training_dataset_version })); } catch { /* Browser storage can be blocked after the dataset is saved. */ }
+      try { sessionStorage.setItem(storageKey, JSON.stringify({ ...userPayload, draft, preview, attempt: attempt.current, startChoice, saved: result.training_dataset_version })); } catch { /* Browser storage can be blocked after the dataset is saved. */ }
       await continueSaved(result.training_dataset_version);
     } catch (caught) { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setError(caught instanceof Error ? caught.message : "Could not save training dataset. Retry with the same reviewed selection."); }
     finally { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setBusy(false); }

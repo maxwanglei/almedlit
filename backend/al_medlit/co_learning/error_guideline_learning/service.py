@@ -20,7 +20,11 @@ from al_medlit.co_learning.error_guideline_learning.schemas import (
     MicroQuestionTemplateCreate,
     TrainingActionCreate,
 )
-from al_medlit.core.exceptions import ConflictError
+from al_medlit.core.database import begin_savepoint
+from al_medlit.core.exceptions import ConflictError, ValidationError
+from al_medlit.corpus.models import Document
+from al_medlit.lineage.models import CorpusSnapshot, CorpusSnapshotDocument
+from al_medlit.workflow.services.holdout_queries import workflow_protected_document_exists
 
 
 def create_error_pattern(db: Session, data: ErrorPatternCreate) -> ErrorPattern:
@@ -39,7 +43,7 @@ def create_error_pattern(db: Session, data: ErrorPatternCreate) -> ErrorPattern:
 
     pattern = ErrorPattern(**data.model_dump())
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(pattern)
             db.flush()
     except IntegrityError:
@@ -71,12 +75,55 @@ def list_error_patterns(
     return query.order_by(ErrorPattern.updated_at.desc()).all()
 
 
+def _assert_document_not_holdout_protected(
+    db: Session,
+    *,
+    project_id: int,
+    document_id: int,
+) -> None:
+    has_test_snapshot = (
+        db.query(CorpusSnapshotDocument.id)
+        .join(CorpusSnapshot, CorpusSnapshot.id == CorpusSnapshotDocument.snapshot_id)
+        .filter(
+            CorpusSnapshot.project_id == project_id,
+            CorpusSnapshotDocument.document_id == document_id,
+            CorpusSnapshotDocument.split == "test",
+        )
+        .first()
+        is not None
+    )
+    if has_test_snapshot:
+        raise ValidationError(
+            "Corrections on holdout test split documents cannot update co-learning patterns"
+        )
+
+    has_protected_identity = (
+        db.query(Document.id)
+        .filter(
+            Document.project_id == project_id,
+            Document.id == document_id,
+            workflow_protected_document_exists(db, Document),
+        )
+        .first()
+        is not None
+    )
+    if has_protected_identity:
+        raise ValidationError(
+            "Corrections on protected holdout documents cannot update co-learning patterns"
+        )
+
+
 def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection) -> ErrorPattern:
     """Create or increment an ErrorPattern from an AnnotationCorrection.
 
     This is the first production hook: every adjudication/correction can feed the
     error-guideline learning loop.
     """
+    _assert_document_not_holdout_protected(
+        db,
+        project_id=correction.project_id,
+        document_id=correction.document_id,
+    )
 
     original = (
         db.get(Annotation, correction.original_annotation_id)
@@ -122,7 +169,7 @@ def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection
             example_ids=[{"correction_id": correction.id, "document_id": correction.document_id}],
         )
         try:
-            with db.begin_nested():
+            with begin_savepoint(db):
                 db.add(pattern)
                 db.flush()
         except IntegrityError:

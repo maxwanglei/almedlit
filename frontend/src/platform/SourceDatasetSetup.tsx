@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import PubmedImportPanel from "@/components/PubmedImportPanel";
 import { request } from "@/api/client";
-import { getSessionGeneration } from "@/auth/session";
+import { getSessionGeneration, getSessionUserId, matchesSessionUser } from "@/auth/session";
 import { createRound, createTaskWithVersion } from "./api";
 import { PlatformPageHeader, PlatformRouteLink, PlatformSection, formatCount } from "./components";
 import { derivePaperEntityTaskVersionPayload, paperAnnotationCompatibility, paperTaskLabels, supportsPaperAnnotation } from "./paperTaskContracts";
@@ -11,6 +11,7 @@ import type { AnnotationRound, Dataset, DatasetVersion, PlatformProjectData, Tas
 
 type Purpose = "annotation" | "inference" | "training_source";
 interface SourceSetupDraft {
+  userId?: number;
   name?: string; documentIds?: number[]; taskName?: string; labels?: string;
   datasetId?: number | null; version?: DatasetVersion | null; taskDefinitionId?: number | null;
   taskVersion?: TaskVersion | null; roundId?: number | null; message?: string | null;
@@ -20,7 +21,11 @@ interface SourceSetupDraft {
 function saveDraft(sessionGeneration: number, projectId: number, draft: SourceSetupDraft, recoveryKey?: string): void {
   if (sessionGeneration !== getSessionGeneration()) return;
   try {
-    const serialized = JSON.stringify(draft);
+    const activeUserId = draft.userId ?? getSessionUserId();
+    const serialized = JSON.stringify({
+      ...(activeUserId !== null ? { userId: activeUserId } : {}),
+      ...draft,
+    });
     sessionStorage.setItem(`al-medlit:source-setup:${projectId}:${draft.datasetId ?? "new"}`, serialized);
     if (recoveryKey) sessionStorage.setItem(recoveryKey, serialized);
   } catch { /* The saved backend resources remain the recovery source. */ }
@@ -40,11 +45,18 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
   onNavigate: (path: string, mode?: "push" | "replace") => void;
 }): React.ReactElement {
   const sessionGeneration = useRef(getSessionGeneration()).current;
+  const activeUserId = currentUserId ?? getSessionUserId();
   const storageKey = `al-medlit:source-setup:${projectId}:${datasetId ?? "new"}`;
   const restored = useMemo(() => {
-    try { return JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as SourceSetupDraft | null; }
-    catch { return null; }
-  }, [storageKey]);
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as (SourceSetupDraft & { userId?: unknown }) | null;
+      if (!parsed || typeof parsed !== "object" || !matchesSessionUser(parsed.userId, activeUserId)) return null;
+      return parsed;
+    } catch { return null; }
+  }, [storageKey, activeUserId]);
+  const persistDraft = (next: SourceSetupDraft, recoveryKey?: string): void => {
+    saveDraft(sessionGeneration, projectId, { ...(activeUserId !== null ? { userId: activeUserId } : {}), ...next }, recoveryKey);
+  };
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const existing = data.datasets.find((item) => item.id === datasetId);
@@ -128,8 +140,8 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
     if (selected) setVersion(selected);
   }, [data.datasetVersions, datasetVersionId]);
   useEffect(() => {
-    saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: createdTask, roundId: savedRoundId.current, message, selectedTaskId: taskId, taskMode, roundTaskVersionId: savedRoundTaskVersionId.current, roundDatasetVersionId: savedRoundDatasetVersionId.current });
-  }, [projectId, storageKey, name, documentIds, taskName, labels, version, createdTask, message, taskId, taskMode, sessionGeneration]);
+    saveDraft(sessionGeneration, projectId, { ...(activeUserId !== null ? { userId: activeUserId } : {}), name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: createdTask, roundId: savedRoundId.current, message, selectedTaskId: taskId, taskMode, roundTaskVersionId: savedRoundTaskVersionId.current, roundDatasetVersionId: savedRoundDatasetVersionId.current });
+  }, [projectId, storageKey, activeUserId, name, documentIds, taskName, labels, version, createdTask, message, taskId, taskMode, sessionGeneration]);
   useEffect(() => {
     if (focusContinuation) {
       continuationRef.current?.focus();
@@ -170,7 +182,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
       const task = matching ?? await request<TaskVersion>("/tasks/versions", { method: "POST", body: JSON.stringify(payload) });
       requireCurrentSession();
       const success = `NER is ready for these papers: ${data.taskDefinitions.find((item) => item.id === task.task_definition_id)?.name ?? "Entity annotation"} · v${task.version_number}. The previous task version is preserved.`;
-      saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: version.dataset_id, version, taskVersion: task, selectedTaskId: task.id, taskMode: "entities", message: success });
+      persistDraft({ name, documentIds, taskName, labels, datasetId: version.dataset_id, version, taskVersion: task, selectedTaskId: task.id, taskMode: "entities", message: success });
       if (!mounted.current) return;
       selectAnnotationTask(task.id);
       requireCurrentSession();
@@ -191,7 +203,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
         }) });
         requireCurrentSession();
         savedDatasetId.current = dataset.id;
-        saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: dataset.id, message, selectedTaskId: taskId, taskMode }, storageKey);
+        persistDraft({ name, documentIds, taskName, labels, datasetId: dataset.id, message, selectedTaskId: taskId, taskMode }, storageKey);
         if (!mounted.current) return;
       }
       const prior = Array.isArray(previous?.provenance.source_document_ids) ? previous.provenance.source_document_ids.filter((id): id is number => typeof id === "number") : [];
@@ -204,7 +216,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
       savedRoundId.current = null;
       savedTaskDefinitionId.current = null;
       // Persist the completed step before navigation or a parent refresh can remount us.
-      saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: created.dataset_id, version: created, message: success, selectedTaskId: taskId, taskMode });
+      persistDraft({ name, documentIds, taskName, labels, datasetId: created.dataset_id, version: created, message: success, selectedTaskId: taskId, taskMode });
       if (!mounted.current) return;
       setVersion(created);
       setCreatedTask(null);
@@ -238,10 +250,10 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
         }, (definition) => {
           requireCurrentSession();
           savedTaskDefinitionId.current = definition.id;
-          saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: definition.id, taskMode, selectedTaskId: 0 });
+          persistDraft({ name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: definition.id, taskMode, selectedTaskId: 0 });
         }, savedTaskDefinitionId.current);
         requireCurrentSession();
-        saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: task, taskMode, selectedTaskId: task.id });
+        persistDraft({ name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: task, taskMode, selectedTaskId: task.id });
         if (!mounted.current) return;
         setCreatedTask(task);
         setTaskId(task.id);
@@ -257,7 +269,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
           savedRoundId.current = null;
           savedRoundTaskVersionId.current = undefined;
           savedRoundDatasetVersionId.current = undefined;
-          saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: task, selectedTaskId: task.id, taskMode });
+          persistDraft({ name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: task, selectedTaskId: task.id, taskMode });
         }
         if (savedRoundId.current !== null) {
           if (mounted.current) onNavigate(`/my-work/rounds/${savedRoundId.current}?view=annotate`);
@@ -278,7 +290,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
         savedRoundId.current = created.id;
         savedRoundTaskVersionId.current = task.id;
         savedRoundDatasetVersionId.current = version.id;
-        saveDraft(sessionGeneration, projectId, { name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: task, roundId: created.id, selectedTaskId: task.id, taskMode, roundTaskVersionId: task.id, roundDatasetVersionId: version.id });
+        persistDraft({ name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: task, roundId: created.id, selectedTaskId: task.id, taskMode, roundTaskVersionId: task.id, roundDatasetVersionId: version.id });
       });
       requireCurrentSession();
       if (mounted.current) onNavigate(`/my-work/rounds/${round.id}?view=annotate`);
@@ -318,7 +330,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
         const createdCount = result.created.length;
         const reusedCount = result.skipped.filter((item) => typeof item.document_id === "number").length;
         const imported = `${createdCount} ${createdCount === 1 ? "paper" : "papers"} imported; ${reusedCount} existing ${reusedCount === 1 ? "paper" : "papers"} reused. ${selected.length ? "Save this dataset to continue." : "No usable papers were selected."}`;
-        saveDraft(sessionGeneration, projectId, { name, documentIds: selected, taskName, labels, datasetId: savedDatasetId.current, version, message: imported, selectedTaskId: taskId, taskMode });
+        persistDraft({ name, documentIds: selected, taskName, labels, datasetId: savedDatasetId.current, version, message: imported, selectedTaskId: taskId, taskMode });
         setDocumentIds(selected);
         setMessage(imported);
         setFocusContinuation(selected.length > 0);

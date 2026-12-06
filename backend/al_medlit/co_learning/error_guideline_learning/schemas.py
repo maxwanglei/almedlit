@@ -1,7 +1,7 @@
 from pydantic import BaseModel, Field
 
 
-class ErrorPatternCreate(BaseModel):
+class ErrorPatternBase(BaseModel):
     project_id: int
     task_type: str
     error_type: str
@@ -15,13 +15,25 @@ class ErrorPatternCreate(BaseModel):
     metadata_: dict = Field(default_factory=dict)
 
 
-class ErrorPatternRead(ErrorPatternCreate):
+class ErrorPatternCreate(ErrorPatternBase):
+    project_id: int = Field(ge=1)
+    task_type: str = Field(min_length=1, max_length=80)
+    error_type: str = Field(min_length=1, max_length=120)
+    label_type: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=10_000)
+    example_count: int = Field(default=1, ge=1)
+    severity: str = Field(default="medium", min_length=1, max_length=50)
+    detected_from: str = Field(default="manual", min_length=1, max_length=120)
+    status: str = Field(default="active", min_length=1, max_length=50)
+
+
+class ErrorPatternRead(ErrorPatternBase):
     id: int
 
     model_config = {"from_attributes": True}
 
 
-class GuidelineAtomCreate(BaseModel):
+class GuidelineAtomBase(BaseModel):
     project_id: int
     guideline_version_id: int | None = None
     error_pattern_id: int | None = None
@@ -36,13 +48,25 @@ class GuidelineAtomCreate(BaseModel):
     approved_by: str | None = None
 
 
-class GuidelineAtomRead(GuidelineAtomCreate):
+class GuidelineAtomCreate(GuidelineAtomBase):
+    project_id: int = Field(ge=1)
+    guideline_version_id: int | None = Field(default=None, ge=1)
+    error_pattern_id: int | None = Field(default=None, ge=1)
+    task_type: str = Field(min_length=1, max_length=80)
+    error_type: str | None = Field(default=None, min_length=1, max_length=120)
+    rule_text: str = Field(min_length=1, max_length=10_000)
+    rationale: str | None = Field(default=None, max_length=10_000)
+    status: str = Field(default="pending", min_length=1, max_length=50)
+    approved_by: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class GuidelineAtomRead(GuidelineAtomBase):
     id: int
 
     model_config = {"from_attributes": True}
 
 
-class TrainingActionCreate(BaseModel):
+class TrainingActionBase(BaseModel):
     project_id: int
     error_pattern_id: int | None = None
     guideline_atom_id: int | None = None
@@ -54,13 +78,24 @@ class TrainingActionCreate(BaseModel):
     notes: str | None = None
 
 
-class TrainingActionRead(TrainingActionCreate):
+class TrainingActionCreate(TrainingActionBase):
+    project_id: int = Field(ge=1)
+    error_pattern_id: int | None = Field(default=None, ge=1)
+    guideline_atom_id: int | None = Field(default=None, ge=1)
+    action_type: str = Field(min_length=1, max_length=120)
+    target_model: str = Field(min_length=1, max_length=255)
+    priority: str = Field(default="medium", min_length=1, max_length=50)
+    status: str = Field(default="planned", min_length=1, max_length=50)
+    notes: str | None = Field(default=None, max_length=10_000)
+
+
+class TrainingActionRead(TrainingActionBase):
     id: int
 
     model_config = {"from_attributes": True}
 
 
-class MicroQuestionTemplateCreate(BaseModel):
+class MicroQuestionTemplateBase(BaseModel):
     project_id: int | None = None
     guideline_atom_id: int | None = None
     error_type: str
@@ -70,7 +105,16 @@ class MicroQuestionTemplateCreate(BaseModel):
     status: str = "active"
 
 
-class MicroQuestionTemplateRead(MicroQuestionTemplateCreate):
+class MicroQuestionTemplateCreate(MicroQuestionTemplateBase):
+    project_id: int | None = Field(default=None, ge=1)
+    guideline_atom_id: int | None = Field(default=None, ge=1)
+    error_type: str = Field(min_length=1, max_length=120)
+    target_annotation_type: str = Field(default="entity", min_length=1, max_length=80)
+    question_text: str = Field(min_length=1, max_length=10_000)
+    status: str = Field(default="active", min_length=1, max_length=50)
+
+
+class MicroQuestionTemplateRead(MicroQuestionTemplateBase):
     id: int
 
     model_config = {"from_attributes": True}

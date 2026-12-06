@@ -11,6 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Project } from "@/types/api";
+import { AccessProvider, createAccessSnapshot } from "@/navigation/AccessContext";
 
 import ModelsWorkspace from "./ModelsWorkspace";
 import { EMPTY_PLATFORM_PROJECT_DATA } from "./types";
@@ -377,4 +378,21 @@ it.each(["identity", "versions"])("does not report missing model data after a fa
   expect(screen.queryByText("No model versions")).toBeNull();
   expect(screen.queryByRole("button", { name: "Train model" })).toBeNull();
   expect(screen.getByRole("button", { name: "Retry loading model" })).toBeTruthy();
+});
+
+it("hides the empty-state Train model action when inference capability lacks training", async () => {
+  mocks.listWorkspaceModels.mockResolvedValue({ items: [], next_cursor: null });
+  const inferenceOnly = createAccessSnapshot({
+    workspaceId: 5,
+    workspaceKind: "team",
+    membershipRole: "trainer",
+    effectiveCapabilities: ["inference"],
+  });
+  render(
+    <AccessProvider value={inferenceOnly}>
+      <ModelsWorkspace workspaceId={5} projects={[project]} view="registry" onNavigate={vi.fn()} />
+    </AccessProvider>,
+  );
+  expect(await screen.findByText("No named models")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Train model" })).toBeNull();
 });

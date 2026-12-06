@@ -60,7 +60,7 @@ export interface ModuleRouteDefinition extends ModuleDestination {
   title: string;
   level: "global";
   requiredRoles: readonly ModuleRole[] | null;
-  requiredCapability: CapabilityKey | null;
+  requiredCapability: CapabilityKey | readonly CapabilityKey[] | null;
   requiredCommand: AccessCommand;
   backendModule: string | null;
   releaseState: RouteReleaseState;
@@ -110,7 +110,7 @@ export const GLOBAL_ROUTE_REGISTRY = [
     path: "/models",
     level: "global",
     requiredRoles: ["trainer", "manager", "admin"],
-    requiredCapability: "training",
+    requiredCapability: ["training", "inference", "lineage"],
     requiredCommand: "models:read",
     backendModule: "models",
     releaseState: "released",

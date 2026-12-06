@@ -7,7 +7,7 @@ import { installEvidenceApiMock } from "./fixtures/mockEvidenceApi";
 import { installPlatformApiMock } from "./fixtures/mockPlatformApi";
 import accessCases from "./fixtures/backendAccessCases.json";
 import contract from "./fixtures/backendContract.json";
-import type { CapabilityPreset, ProjectModule } from "./fixtures/mockAccess";
+import type { Capability, CapabilityPreset, ProjectModule } from "./fixtures/mockAccess";
 
 function isPreset(value: string): value is CapabilityPreset {
   return value === "custom" || Object.hasOwn(contract.policy.presets, value);
@@ -15,6 +15,10 @@ function isPreset(value: string): value is CapabilityPreset {
 
 function isModule(value: string): value is ProjectModule {
   return Object.hasOwn(contract.policy.module_requirements, value);
+}
+
+function isCapability(value: string): value is Capability {
+  return Object.hasOwn(contract.policy.capabilities, value);
 }
 
 function numericField(body: unknown, key: string): number {
@@ -124,8 +128,12 @@ for (const scenario of accessCases) {
     if (!isPreset(preset) || (modules !== null && !modules.every(isModule))) {
       throw new Error(`Invalid preset or modules in backend access case: ${scenario.name}`);
     }
+    const capabilityOverrides =
+      "overrides" in scenario && Array.isArray(scenario.overrides)
+        ? scenario.overrides.filter((cap): cap is Capability => typeof cap === "string" && isCapability(cap))
+        : undefined;
     await installPlatformApiMock(page, {
-      role, capabilityPreset: preset, projectModules: modules,
+      role, capabilityPreset: preset, capabilityOverrides, projectModules: modules,
       actorUserId: "actorUserId" in scenario ? scenario.actorUserId : undefined,
       includeSecondWorkspace: scenario.path.includes("{other_workspace}"),
     });
@@ -176,6 +184,7 @@ test("captured fixture responses validate against real backend models", async ({
   for (const path of [
     "/projects?workspace_id=1", "/projects/my-work?workspace_id=1", "/projects/1",
     "/projects/1/datasets/annotation-progress", "/projects/1/prediction-runs",
+    "/projects/1/documents/41/evidence-adjudication", "/datasets/split-maps?project_id=1",
     "/rounds/71/work-context?workspace_id=1", "/storage/policies?project_id=1",
     "/workspaces/1/capabilities", "/workspaces/1/models", "/workspaces/1/training-contexts",
     "/workspaces/1/training-runs",

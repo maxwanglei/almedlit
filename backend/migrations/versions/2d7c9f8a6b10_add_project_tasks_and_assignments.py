@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 from al_medlit.core.types import JSONType
 
@@ -48,6 +48,8 @@ def _parse_json(value: object) -> dict:
 
 
 def _seed_project_tasks_from_annotation_schema() -> None:
+    if context.is_offline_mode():
+        return
     connection = op.get_bind()
     project_tasks = sa.table(
         "project_tasks",

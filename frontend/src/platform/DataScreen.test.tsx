@@ -54,4 +54,46 @@ describe("Source annotation progress", () => {
     rendered.rerender(<DataScreen data={{ ...data, projectModules: { ...data.projectModules, project_id: 8 } }} legacyDocumentCount={0} onCreate={vi.fn()} />);
     expect(screen.queryByText("2/3 submitted")).toBeNull();
   });
+
+  it("displays backend-summarized split_counts when raw split assignments are omitted", async () => {
+    mocks.request.mockResolvedValue([]);
+    render(
+      <DataScreen
+        activeTab="training"
+        data={{
+          ...data,
+          splitMaps: [{
+            id: 41,
+            project_id: 7,
+            dataset_version_id: 22,
+            name: "Patient split",
+            strategy: "deterministic_group_hash",
+            seed: 42,
+            group_key_field: "patient_id",
+            assignments: {},
+            split_counts: { train: 8, validation: 1, test: 1 },
+            protected_splits: ["test"],
+            content_hash: "split-hash",
+          }],
+          trainingDatasets: [{
+            id: 51,
+            project_id: 7,
+            training_dataset_id: 50,
+            version_number: 1,
+            name: "Relevant set",
+            dataset_version_id: 22,
+            task_version_id: 12,
+            label_set_version_ids: [31],
+            split_map_id: 41,
+            composition: [],
+            preprocessing: {},
+            content_hash: "td-hash",
+          }],
+        }}
+        legacyDocumentCount={0}
+        onCreate={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("train: 8 · validation: 1 · test: 1")).toBeTruthy();
+  });
 });

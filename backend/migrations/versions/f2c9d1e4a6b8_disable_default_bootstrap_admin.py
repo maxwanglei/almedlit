@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 from passlib.context import CryptContext
 from passlib.exc import UnknownHashError
 
@@ -36,6 +36,8 @@ def _matches_default_password(password_hash: str) -> bool:
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        return
     bind = op.get_bind()
     if "users" not in sa.inspect(bind).get_table_names():
         return

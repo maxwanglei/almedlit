@@ -162,7 +162,7 @@ class LanguageModelSftConfig(BaseModel):
     epochs: float = Field(default=1.0, gt=0)
     batch_size: int = Field(default=1, ge=1)
     gradient_accumulation_steps: int = Field(default=8, ge=1)
-    mixed_precision: Literal["fp16", "bf16"] = "bf16"
+    mixed_precision: Literal["none", "fp16", "bf16"] = "bf16"
     lora_rank: int | None = Field(default=16, ge=1, le=1024)
     lora_alpha: int | None = Field(default=32, ge=1, le=4096)
     lora_dropout: float | None = Field(default=0.05, ge=0, lt=1)

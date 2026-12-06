@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Integer, String, Text
+from sqlalchemy import CheckConstraint, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from al_medlit.core.database import Base
@@ -22,9 +22,13 @@ class OrphanedStorageObject(Base, IntPrimaryKeyMixin, TimestampMixin):
             "attempts >= 0",
             name="ck_orphaned_storage_objects_nonnegative_attempts",
         ),
+        UniqueConstraint(
+            "storage_key",
+            name="uq_orphaned_storage_objects_storage_key",
+        ),
     )
 
-    storage_key: Mapped[str] = mapped_column(String(512), unique=True)
+    storage_key: Mapped[str] = mapped_column(String(512))
 
     # Which code path abandoned the key, e.g. "submission.delete".
     origin: Mapped[str] = mapped_column(String(100), index=True)

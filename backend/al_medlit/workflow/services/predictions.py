@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Integer, cast, select
+from sqlalchemy import Integer, String, cast, select
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
@@ -14,7 +14,7 @@ from al_medlit.workspace.models import WorkspaceMember
 
 from .common import _canonical_hash, _commit, _next_sequence, _scoped
 from .feedback_scoring import _validate_scoring_context
-from .holdout_queries import _json_entries
+from .holdout_queries import _array_values, _json_entries
 from .holdouts import protected_dataset_item_ids as _protected_items
 from .rounds import _lock_and_validate_active_round_annotators
 from .selection import _unavailable_selection_item_ids
@@ -146,39 +146,92 @@ def _output(db: Session, run: models.FeedbackRun) -> models.FeedbackSetVersion:
 def _submitted_items(
     db: Session, run: models.FeedbackRun, item_ids: list[int] | None = None,
 ) -> set[int]:
+    if item_ids is not None and not item_ids:
+        return set()
+    source_dataset_id = db.query(models.DatasetVersion.dataset_id).filter(
+        models.DatasetVersion.id == run.dataset_version_id,
+    ).scalar()
+    related_versions = db.query(models.DatasetVersion.id).filter(
+        models.DatasetVersion.dataset_id == source_dataset_id,
+    )
     entries = _json_entries(db, models.RoundSubmission.decision_ids, array=True)
     submitted_ids = select(cast(entries.c.value, Integer)).select_from(entries).correlate(
         models.RoundSubmission
     )
-    query = db.query(models.RoundItem.dataset_item_id).join(
-        models.RoundAnnotationDecision,
-        models.RoundAnnotationDecision.round_item_id == models.RoundItem.id,
-    ).join(
-        models.RoundSubmission,
-        (models.RoundSubmission.annotation_round_id == models.RoundItem.annotation_round_id)
-        & (
-            models.RoundSubmission.annotator_user_id
-            == models.RoundAnnotationDecision.annotator_user_id
-        ),
-    ).join(
-        models.AnnotationRound,
-        models.AnnotationRound.id == models.RoundItem.annotation_round_id,
-    ).filter(
-        models.AnnotationRound.project_id == run.project_id,
-        models.AnnotationRound.task_version_id == run.task_version_id,
-        models.RoundItem.project_id == run.project_id,
-        models.RoundAnnotationDecision.id.in_(submitted_ids),
+    submitted_keys = {
+        stable_key
+        for (stable_key,) in db.query(models.DatasetItem.stable_key)
+        .join(
+            models.RoundItem,
+            models.RoundItem.dataset_item_id == models.DatasetItem.id,
+        )
+        .join(
+            models.RoundAnnotationDecision,
+            models.RoundAnnotationDecision.round_item_id == models.RoundItem.id,
+        )
+        .join(
+            models.RoundSubmission,
+            (models.RoundSubmission.annotation_round_id == models.RoundItem.annotation_round_id)
+            & (
+                models.RoundSubmission.annotator_user_id
+                == models.RoundAnnotationDecision.annotator_user_id
+            ),
+        )
+        .join(
+            models.AnnotationRound,
+            models.AnnotationRound.id == models.RoundItem.annotation_round_id,
+        )
+        .filter(
+            models.AnnotationRound.project_id == run.project_id,
+            models.AnnotationRound.dataset_version_id.in_(related_versions),
+            models.AnnotationRound.task_version_id == run.task_version_id,
+            models.RoundItem.project_id == run.project_id,
+            models.RoundAnnotationDecision.decision_kind != "adjudication",
+            models.RoundAnnotationDecision.id.in_(submitted_ids),
+        )
+        .distinct()
+    }
+    if not submitted_keys:
+        return set()
+    current_query = db.query(models.DatasetItem.id).filter(
+        models.DatasetItem.project_id == run.project_id,
+        models.DatasetItem.dataset_version_id == run.dataset_version_id,
+        models.DatasetItem.stable_key.in_(submitted_keys),
     )
     if item_ids is not None:
-        query = query.filter(models.RoundItem.dataset_item_id.in_(item_ids))
-    return {item_id for (item_id,) in query.distinct()}
+        current_query = current_query.filter(models.DatasetItem.id.in_(item_ids))
+    return {item_id for (item_id,) in current_query}
 
 
-def result_rows(
-    db: Session, run: models.FeedbackRun, *, offset: int = 0, limit: int | None = None,
-    include_protected: bool = True,
-) -> list[dict]:
-    output = _output(db, run)
+def _protected_candidate_item_ids(
+    db: Session, run: models.FeedbackRun, output: models.FeedbackSetVersion
+) -> set[int]:
+    candidate_items = (
+        db.query(models.DatasetItem)
+        .join(
+            models.FeedbackCandidate,
+            models.FeedbackCandidate.dataset_item_id == models.DatasetItem.id,
+        )
+        .filter(
+            models.FeedbackCandidate.project_id == run.project_id,
+            models.FeedbackCandidate.feedback_set_version_id == output.id,
+            models.FeedbackCandidate.candidate_key == "primary",
+            models.DatasetItem.project_id == run.project_id,
+            models.DatasetItem.dataset_version_id == run.dataset_version_id,
+        )
+        .all()
+    )
+    return _protected_items(db, candidate_items, run.task_version_id)
+
+
+def _visible_results_query(
+    db: Session,
+    run: models.FeedbackRun,
+    output: models.FeedbackSetVersion,
+    *,
+    include_protected: bool,
+    protected_ids: set[int],
+):
     query = (
         db.query(models.FeedbackCandidate, models.DatasetItem)
         .join(
@@ -192,17 +245,68 @@ def result_rows(
             models.DatasetItem.project_id == run.project_id,
             models.DatasetItem.dataset_version_id == run.dataset_version_id,
         )
-        .order_by(models.DatasetItem.stable_key, models.DatasetItem.id)
-        .offset(offset)
+    )
+    if not include_protected and protected_ids:
+        excluded = _array_values(db, [str(item_id) for item_id in sorted(protected_ids)])
+        query = query.filter(~cast(models.DatasetItem.id, String).in_(excluded))
+    return query
+
+
+def visible_result_count(
+    db: Session, run: models.FeedbackRun, *, include_protected: bool = True
+) -> int:
+    output = _output(db, run)
+    protected_ids = (
+        set()
+        if include_protected
+        else _protected_candidate_item_ids(db, run, output)
+    )
+    return _visible_results_query(
+        db,
+        run,
+        output,
+        include_protected=include_protected,
+        protected_ids=protected_ids,
+    ).count()
+
+
+def result_page(
+    db: Session,
+    run: models.FeedbackRun,
+    *,
+    offset: int = 0,
+    limit: int | None = None,
+    include_protected: bool = True,
+) -> tuple[list[dict], int]:
+    output = _output(db, run)
+    protected_ids = (
+        set()
+        if include_protected
+        else _protected_candidate_item_ids(db, run, output)
+    )
+    query = _visible_results_query(
+        db,
+        run,
+        output,
+        include_protected=include_protected,
+        protected_ids=protected_ids,
+    )
+    visible_total = query.count()
+    paged_query = query.order_by(models.DatasetItem.stable_key, models.DatasetItem.id).offset(
+        offset
     )
     if limit is not None:
-        query = query.limit(limit)
-    records = query.all()
+        paged_query = paged_query.limit(limit)
+    records = paged_query.all()
     submitted = _submitted_items(db, run, [item.id for _, item in records])
-    protected = _protected_items(db, [item for _, item in records], run.task_version_id)
+    protected = (
+        _protected_items(db, [item for _, item in records], run.task_version_id)
+        if include_protected
+        else set()
+    )
     model = db.get(models.ModelVersion, run.model_version_id)
     input_field = ((model.parameters or {}).get("fields") or {}).get("input_field", "text")
-    return [
+    rows = [
         {
             "dataset_item_id": item.id,
             "stable_key": item.stable_key,
@@ -215,8 +319,22 @@ def result_rows(
             "protected": item.id in protected,
         }
         for candidate, item in records
-        if include_protected or item.id not in protected
     ]
+    return rows, visible_total
+
+
+def result_rows(
+    db: Session, run: models.FeedbackRun, *, offset: int = 0, limit: int | None = None,
+    include_protected: bool = True,
+) -> list[dict]:
+    rows, _ = result_page(
+        db,
+        run,
+        offset=offset,
+        limit=limit,
+        include_protected=include_protected,
+    )
+    return rows
 
 
 def create_review_round(
@@ -228,10 +346,13 @@ def create_review_round(
     db.refresh(run)
     output = _output(db, run)
     project = db.get(Project, project_id)
-    if db.query(WorkspaceMember.id).filter(
-        WorkspaceMember.workspace_id == project.workspace_id,
-        WorkspaceMember.user_id == actor.id,
-    ).with_for_update().first() is None:
+    if (
+        not actor.is_superuser
+        and db.query(WorkspaceMember.id).filter(
+            WorkspaceMember.workspace_id == project.workspace_id,
+            WorkspaceMember.user_id == actor.id,
+        ).with_for_update().first() is None
+    ):
         raise ValidationError("Review annotator must be a project workspace member")
     marker = dict(_metadata(run))
     previous = dict(marker.get("review_requests", {}))

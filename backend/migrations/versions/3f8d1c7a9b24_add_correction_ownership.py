@@ -54,9 +54,7 @@ def _backfill_unambiguous_owners() -> None:
         .scalar_subquery()
     )
 
-    op.get_bind().execute(
-        sa.update(corrections).values(created_by_user_id=inferred_owner)
-    )
+    op.execute(sa.update(corrections).values(created_by_user_id=inferred_owner))
 
 
 def upgrade() -> None:

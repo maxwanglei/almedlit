@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 revision: str = "9d3f6a1c8b24"
 down_revision: str | None = "5e8a2c7d9f13"
@@ -110,23 +110,24 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    duplicate = bind.execute(
-        sa.text(
-            f"""
-            SELECT task_id, document_id, assignee_user_id, {OLD_SCOPE_SQL} AS old_scope
-            FROM task_assignments
-            GROUP BY task_id, document_id, assignee_user_id, {OLD_SCOPE_SQL}
-            HAVING COUNT(*) > 1
-            LIMIT 1
-            """
-        )
-    ).first()
-    if duplicate is not None:
-        raise RuntimeError(
-            "Cannot downgrade assignment scope keys after multiple versioned "
-            "assignment rounds have been created"
-        )
+    if not context.is_offline_mode():
+        bind = op.get_bind()
+        duplicate = bind.execute(
+            sa.text(
+                f"""
+                SELECT task_id, document_id, assignee_user_id, {OLD_SCOPE_SQL} AS old_scope
+                FROM task_assignments
+                GROUP BY task_id, document_id, assignee_user_id, {OLD_SCOPE_SQL}
+                HAVING COUNT(*) > 1
+                LIMIT 1
+                """
+            )
+        ).first()
+        if duplicate is not None:
+            raise RuntimeError(
+                "Cannot downgrade assignment scope keys after multiple versioned "
+                "assignment rounds have been created"
+            )
     op.execute(
         sa.text(
             f"UPDATE task_assignments SET assignment_scope_key = {OLD_SCOPE_SQL}"

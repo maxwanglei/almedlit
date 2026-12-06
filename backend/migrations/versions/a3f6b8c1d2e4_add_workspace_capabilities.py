@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 from al_medlit.core.types import JSONType
 
@@ -121,40 +121,41 @@ def upgrade() -> None:
             ["id"],
         )
 
-    bind = op.get_bind()
-    now = datetime.now(UTC)
-    workspaces = sa.table(
-        "workspaces",
-        sa.column("name", sa.String()),
-        sa.column("kind", sa.String()),
-        sa.column("created_by", sa.Integer()),
-        sa.column("capability_preset", sa.String()),
-        sa.column("capability_overrides", JSONType()),
-        sa.column("created_at", sa.DateTime(timezone=True)),
-        sa.column("updated_at", sa.DateTime(timezone=True)),
-    )
-    bind.execute(
-        workspaces.insert().values(
-            name="Default",
-            kind="team",
-            created_by=None,
-            capability_preset="full",
-            capability_overrides=[],
-            created_at=now,
-            updated_at=now,
+    if not context.is_offline_mode():
+        bind = op.get_bind()
+        now = datetime.now(UTC)
+        workspaces = sa.table(
+            "workspaces",
+            sa.column("name", sa.String()),
+            sa.column("kind", sa.String()),
+            sa.column("created_by", sa.Integer()),
+            sa.column("capability_preset", sa.String()),
+            sa.column("capability_overrides", JSONType()),
+            sa.column("created_at", sa.DateTime(timezone=True)),
+            sa.column("updated_at", sa.DateTime(timezone=True)),
         )
-    )
-    default_ws_id = bind.execute(
-        sa.text(
-            "SELECT id FROM workspaces WHERE name = 'Default' "
-            "AND kind = 'team' ORDER BY id LIMIT 1"
+        bind.execute(
+            workspaces.insert().values(
+                name="Default",
+                kind="team",
+                created_by=None,
+                capability_preset="full",
+                capability_overrides=[],
+                created_at=now,
+                updated_at=now,
+            )
         )
-    ).scalar_one()
+        default_ws_id = bind.execute(
+            sa.text(
+                "SELECT id FROM workspaces WHERE name = 'Default' "
+                "AND kind = 'team' ORDER BY id LIMIT 1"
+            )
+        ).scalar_one()
 
-    bind.execute(
-        sa.text("UPDATE projects SET workspace_id = :w WHERE workspace_id IS NULL"),
-        {"w": default_ws_id},
-    )
+        bind.execute(
+            sa.text("UPDATE projects SET workspace_id = :w WHERE workspace_id IS NULL"),
+            {"w": default_ws_id},
+        )
 
     with batch_alter_table("projects", schema=None) as batch_op:
         batch_op.alter_column(

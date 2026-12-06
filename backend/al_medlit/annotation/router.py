@@ -242,12 +242,44 @@ def create_correction(
     assert_assigned_document_member_if_exists(db, current_user, payload.document_id)
     document = db.get(Document, payload.document_id)
     if member is not None and document is not None and document.project_id == payload.project_id:
-        lock_document_resource_for_mutation(
+        member = lock_document_resource_for_mutation(
             db,
             current_user,
             project_id=payload.project_id,
             document_id=payload.document_id,
+            lock_assignment=False,
         )
+        if not has_assignment_bypass(current_user, member):
+            has_project_assignments = (
+                db.query(TaskAssignment.id)
+                .filter(TaskAssignment.project_id == payload.project_id)
+                .first()
+                is not None
+            )
+            if has_project_assignments:
+                user_assignments = (
+                    db.query(TaskAssignment)
+                    .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
+                    .filter(
+                        TaskAssignment.project_id == payload.project_id,
+                        TaskAssignment.document_id == payload.document_id,
+                        TaskAssignment.assignee_user_id == current_user.id,
+                        TaskAssignment.status != "withdrawn",
+                        ProjectTask.project_id == payload.project_id,
+                        ProjectTask.enabled.is_(True),
+                    )
+                    .order_by(TaskAssignment.id.asc())
+                    .populate_existing()
+                    .with_for_update(of=TaskAssignment)
+                    .all()
+                )
+                if not any(
+                    assignment.status in MUTABLE_ASSIGNMENT_STATUSES
+                    for assignment in user_assignments
+                ):
+                    raise ForbiddenError(
+                        "Document task assignments are finalized and read-only"
+                    )
         assert_annotation_references_access(
             db,
             current_user,
@@ -258,6 +290,19 @@ def create_correction(
                 payload.corrected_annotation_id,
             ),
         )
+        if not has_assignment_bypass(current_user, member):
+            for annotation_id in (
+                payload.original_annotation_id,
+                payload.corrected_annotation_id,
+            ):
+                if annotation_id is None:
+                    continue
+                assert_annotation_member_with_assignment(
+                    db,
+                    current_user,
+                    annotation_id,
+                    require_mutable_assignment=True,
+                )
     # This public endpoint records user feedback. Adjudication/model provenance
     # is reserved for trusted workflow services and must not be caller-forgeable.
     payload.correction_source = "human"

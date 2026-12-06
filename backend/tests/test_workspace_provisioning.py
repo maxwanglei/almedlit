@@ -806,7 +806,11 @@ def test_shared_workspace_transitions_request_database_row_locks(db, monkeypatch
 
     from al_medlit.auth.models import User
     from al_medlit.workspace import service
-    from al_medlit.workspace.models import Workspace, WorkspaceInvite
+    from al_medlit.workspace.models import (
+        Workspace,
+        WorkspaceInvite,
+        WorkspaceJoinRequest,
+    )
 
     lock_calls = []
     original_with_for_update = Query.with_for_update
@@ -855,9 +859,13 @@ def test_shared_workspace_transitions_request_database_row_locks(db, monkeypatch
         approve=True,
         decided_by=owner.id,
     )
-    # Decision authorization is serialized on the workspace before the
-    # individual request row is locked and transitioned.
-    assert len(lock_calls) == 2
+    # Applicant user lock precedes workspace and join-request locks, matching
+    # the User -> Workspace lock order enforced during offboarding and invites.
+    assert [query.column_descriptions[0]["entity"] for query in lock_calls] == [
+        User,
+        Workspace,
+        WorkspaceJoinRequest,
+    ]
 
     lock_calls.clear()
     service.change_role(

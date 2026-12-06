@@ -38,7 +38,7 @@ help:
 	@echo "  clean          Remove build artifacts and caches"
 
 sync:
-	$(UV) sync
+	$(UV) sync --all-packages --extra runtime-classical-cpu
 
 backend:
 	$(MAKE) -C backend dev
@@ -66,9 +66,10 @@ laptop-logs:
 
 lab-up:
 	$(LAB_ENV) $(COMPOSE) --profile lab up --build -d
+	$(LAB_ENV) sh infra/scripts/start-runtime.sh classical-cpu --env-file $(COMPOSE_ENV_FILE) -f $(COMPOSE_FILE)
 
 lab-down:
-	$(COMPOSE) --profile lab down
+	$(COMPOSE) --profile lab --profile classical-cpu --profile torch-cpu --profile transformer-cpu --profile peft-accelerator --profile qlora-cuda down
 
 lab-logs:
 	$(COMPOSE) --profile lab logs -f
@@ -79,7 +80,15 @@ runtime-up:
 	$(LAB_ENV) sh infra/scripts/start-runtime.sh $(RUNTIME) --env-file $(COMPOSE_ENV_FILE) -f $(COMPOSE_FILE)
 
 runtime-down:
-	$(COMPOSE) --profile lab --profile $(RUNTIME) down
+	@case "$(RUNTIME)" in \
+		classical-cpu) service=worker-classical ;; \
+		torch-cpu) service=worker-torch ;; \
+		transformer-cpu) service=worker-transformer ;; \
+		peft-accelerator) service=worker-peft ;; \
+		qlora-cuda) service=worker-qlora ;; \
+		*) printf 'Unknown runtime profile: %s\n' "$(RUNTIME)" >&2; exit 1 ;; \
+	esac; \
+	$(COMPOSE) --profile $(RUNTIME) stop $$service && $(COMPOSE) --profile $(RUNTIME) rm -f $$service
 
 db-current:
 	$(COMPOSE) exec -T backend alembic current

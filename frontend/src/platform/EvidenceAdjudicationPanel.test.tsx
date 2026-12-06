@@ -105,3 +105,73 @@ it("discards a comparison from the previous scope and releases its busy state", 
   expect(screen.queryByText("Sentences 0-2")).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Load comparison" }).disabled).toBe(false);
 });
+
+it("allows team adjudication of one-sided evidence only when a second reviewer has full negative coverage", async () => {
+  const baseComparison = {
+    project_id: 1,
+    document_id: 41,
+    target_version_id: 101,
+    structure_version_id: 201,
+    guideline_version_id: 301,
+    blocks: [{
+      annotation_id: 4,
+      annotator_user_id: 1,
+      annotator_id: "alice",
+      status: "accepted" as const,
+      start_sentence_id: 701,
+      end_sentence_id: 703,
+      start_sentence_ordinal: 0,
+      end_sentence_ordinal: 2,
+      labels: ["support"],
+      note: "Only Alice flagged this",
+    }],
+    reviewed_coverage: [{
+      reviewer_user_id: 1,
+      start_sentence_id: 701,
+      end_sentence_id: 703,
+      start_sentence_ordinal: 0,
+      end_sentence_ordinal: 2,
+    }],
+  };
+  api.getEvidenceAdjudication.mockResolvedValueOnce(baseComparison);
+  const user = userEvent.setup();
+  const { rerender } = render(
+    <EvidenceAdjudicationPanel projectId={1} documents={[]} assignments={[assignment]} allowSoloGold={false} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Load comparison" }));
+  await screen.findByText("Sentences 0-2");
+  await user.click(screen.getByLabelText("Use evidence block 4"));
+  await user.click(screen.getByRole("button", { name: "Create gold block" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("at least two distinct annotators");
+  expect(api.adjudicateEvidence).not.toHaveBeenCalled();
+
+  api.getEvidenceAdjudication.mockResolvedValue({
+    ...baseComparison,
+    reviewed_coverage: [
+      ...baseComparison.reviewed_coverage,
+      {
+        reviewer_user_id: 2,
+        start_sentence_id: 701,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 2,
+      },
+    ],
+  });
+  rerender(<EvidenceAdjudicationPanel projectId={2} documents={[]} assignments={[{ ...assignment, project_id: 2 }]} allowSoloGold={false} />);
+  await user.click(screen.getByRole("button", { name: "Load comparison" }));
+  await screen.findByText("Sentences 0-2");
+  await user.click(screen.getByLabelText("Use evidence block 4"));
+  await user.click(screen.getByRole("button", { name: "Create gold block" }));
+  await waitFor(() =>
+    expect(api.adjudicateEvidence).toHaveBeenCalledWith(
+      2,
+      41,
+      expect.objectContaining({
+        strategy: "a",
+        source_annotation_ids: [4],
+        solo_gold: false,
+      }),
+    ),
+  );
+});

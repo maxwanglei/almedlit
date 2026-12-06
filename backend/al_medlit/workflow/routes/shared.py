@@ -58,6 +58,20 @@ def _workspace_training_read(
     )
 
 
+def _workspace_models_read(
+    db: Session,
+    user: User,
+    workspace_id: int,
+) -> None:
+    access.authorize_workspace_capability(
+        db,
+        user,
+        workspace_id,
+        capability=("training", "inference", "lineage"),
+        min_role="trainer",
+    )
+
+
 def _workspace_annotation_read(
     db: Session,
     user: User,

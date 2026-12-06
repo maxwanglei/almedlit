@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from al_medlit.core.config import settings
+from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
 from al_medlit.model_artifacts.models import (
     ArtifactBlob,
@@ -91,7 +92,7 @@ def _locked_quota(db: Session, workspace_id: int) -> WorkspaceArtifactQuota:
         reservation_ttl_seconds=DEFAULT_RESERVATION_TTL_SECONDS,
     )
     try:
-        with db.begin_nested():
+        with begin_savepoint(db):
             db.add(candidate)
             db.flush()
         return candidate

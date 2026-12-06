@@ -101,7 +101,18 @@ def _terminate_process_group(process: subprocess.Popen, grace_seconds: float) ->
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    process.wait(timeout=5)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.kill()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _watch_process(
@@ -216,6 +227,7 @@ def _supervise_training_run(
     if not _database_result(lambda: _session_operation(claim)):
         return training_run_id
     process = None
+    outcome = None
     try:
         process = subprocess.Popen(
             [
@@ -243,8 +255,16 @@ def _supervise_training_run(
         )
         if outcome.reason != "completed":
             raise RuntimeError(outcome.reason)
-    except Exception as exc:
-        failure = exc
+    except BaseException as exc:
+        if isinstance(exc, GeneratorExit):
+            raise
+        if outcome is not None and outcome.database_operation_pending:
+            time.sleep(0.1)
+        failure: BaseException = (
+            RuntimeError("supervisor_terminated")
+            if isinstance(exc, (SystemExit, KeyboardInterrupt))
+            else exc
+        )
         try:
             _database_result(
                 lambda: _session_operation(
@@ -266,6 +286,7 @@ def run_supervised_training(training_run_id: int) -> int:
     process = subprocess.Popen(
         [sys.executable, "-m", "al_medlit.training.supervision", "supervise", str(training_run_id)],
         stdin=subprocess.PIPE,
+        start_new_session=True,
     )
     try:
         if process.wait() != 0:
@@ -274,7 +295,10 @@ def run_supervised_training(training_run_id: int) -> int:
         if process.stdin is not None:
             process.stdin.close()
         if process.poll() is None:
-            process.wait(timeout=settings.training_termination_grace_seconds + 30)
+            try:
+                process.wait(timeout=settings.training_termination_grace_seconds + 30)
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(process, grace_seconds=1)
     return training_run_id
 
 
@@ -283,6 +307,7 @@ def main() -> None:
     if mode == "supervise":
 
         def stop(signum, _frame):
+            signal.signal(signum, signal.SIG_IGN)
             raise SystemExit(128 + signum)
 
         signal.signal(signal.SIGTERM, stop)

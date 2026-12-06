@@ -1,4 +1,5 @@
 import gzip
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from io import BytesIO
 from uuid import uuid4
@@ -15,7 +16,7 @@ from al_medlit.auth.tenancy import (
     resource_access_clause,
 )
 from al_medlit.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
-from al_medlit.core.storage import ObjectStorage
+from al_medlit.core.storage import ObjectStorage, ObjectStorageError
 from al_medlit.corpus.models import Document, DocumentSentence
 from al_medlit.evidence import service as evidence_service
 from al_medlit.evidence.models import EvidenceTargetVersion
@@ -49,7 +50,12 @@ from al_medlit.model_artifacts.models import (
     BaseModelAsset,
 )
 from al_medlit.project.models import Project, ProjectTask, TaskAssignment
-from al_medlit.training.compute.base import ComputeBackend, JobBundle, JobState
+from al_medlit.training.compute.base import (
+    ComputeBackend,
+    ComputeBackendError,
+    JobBundle,
+    JobState,
+)
 from al_medlit.training.compute_profiles import build_compute_backend
 from al_medlit.training.models import ComputeProfile, ModelCheckpoint
 from al_medlit.training.preflight import quantization_profile_ready
@@ -60,6 +66,12 @@ from al_medlit.training.windowing import (
     WindowBuildError,
     WindowSentenceInput,
 )
+from al_medlit.workflow.services.holdout_queries import (
+    historical_assignments,
+    workflow_protected_document_exists,
+)
+from al_medlit.workflow.services.holdouts import _item_identity
+from al_medlit.workflow.services.preparation import _normalize_doi
 from al_medlit.workspace.models import WorkspaceMember
 
 OPEN_RUN_STATUSES = {"queued", "submitted", "running"}
@@ -201,6 +213,94 @@ def _find_inference_run_by_idempotency_key(
     )
 
 
+def protected_holdout_document_ids(
+    db: Session,
+    project_id: int,
+    document_ids: Iterable[int],
+) -> set[int]:
+    """Return document IDs protected by legacy test snapshots or workflow holdouts."""
+    doc_ids = {int(doc_id) for doc_id in document_ids}
+    if not doc_ids:
+        return set()
+    protected_ids: set[int] = {
+        int(doc_id)
+        for (doc_id,) in (
+            db.query(CorpusSnapshotDocument.document_id)
+            .join(CorpusSnapshot, CorpusSnapshot.id == CorpusSnapshotDocument.snapshot_id)
+            .filter(
+                CorpusSnapshot.project_id == project_id,
+                CorpusSnapshotDocument.document_id.in_(doc_ids),
+                CorpusSnapshotDocument.split == "test",
+            )
+            .all()
+        )
+    }
+    remaining_ids = doc_ids - protected_ids
+    if not remaining_ids:
+        return protected_ids
+
+    tokens_by_doc: dict[int, set[str]] = {
+        doc_id: {f"project:{project_id}:document:{doc_id}"}
+        for doc_id in remaining_ids
+    }
+    all_tokens: set[str] = set().union(*tokens_by_doc.values())
+    for doc in (
+        db.query(Document)
+        .filter(Document.project_id == project_id, Document.id.in_(remaining_ids))
+        .all()
+    ):
+        tokens = tokens_by_doc[doc.id]
+        metadata = doc.metadata_ if isinstance(doc.metadata_, dict) else {}
+        pmid = metadata.get("pmid")
+        if pmid is None and doc.source in {"pmc", "pubmed", "pubmed_abstract"}:
+            pmid = doc.external_id
+        if isinstance(pmid, (str, int)) and not isinstance(pmid, bool):
+            pmid_str = str(pmid).strip()
+            if pmid_str.isdigit():
+                tokens.add(f"pmid:{pmid_str}")
+        doi = _normalize_doi(metadata.get("doi"))
+        if doi is None and doc.source == "doi":
+            doi = _normalize_doi(doc.external_id)
+        if doi is not None:
+            tokens.add(f"doi:{doi}")
+        all_tokens.update(tokens)
+
+    if all_tokens:
+        protected_tokens: set[str] = set()
+        for record in historical_assignments(
+            db,
+            project_id,
+            None,
+            protected_only=True,
+            identity_ids=set(),
+            identity_tokens=all_tokens,
+        ):
+            if not (record.protected or record.assignment == "test"):
+                continue
+            _ids, record_tokens = _item_identity(
+                record.version,
+                record.item,
+                {record.item.stable_key: record.provenance},
+            )
+            protected_tokens.update(record_tokens & all_tokens)
+        if protected_tokens:
+            for doc_id, doc_tokens in tokens_by_doc.items():
+                if doc_tokens & protected_tokens:
+                    protected_ids.add(doc_id)
+
+    return protected_ids
+
+
+def snapshot_has_protected_documents(db: Session, snapshot: CorpusSnapshot) -> bool:
+    return bool(
+        protected_holdout_document_ids(
+            db,
+            snapshot.project_id,
+            (item.document_id for item in snapshot.documents),
+        )
+    )
+
+
 def launch_inference_run(
     db: Session,
     *,
@@ -215,6 +315,15 @@ def launch_inference_run(
     )
     if existing is not None:
         _assert_idempotent_request(existing, data)
+        if actor_user_id is not None:
+            actor = db.get(User, actor_user_id)
+            member = assert_project_member(db, actor, project_id)
+            if not has_assignment_bypass(actor, member) and snapshot_has_protected_documents(
+                db, existing.corpus_snapshot,
+            ):
+                raise ForbiddenError(
+                    "Protected test documents cannot be used for item-level inference"
+                )
         return existing
     snapshot = db.get(CorpusSnapshot, data.corpus_snapshot_id)
     if snapshot is None or snapshot.project_id != project_id:
@@ -222,13 +331,9 @@ def launch_inference_run(
     if actor_user_id is not None:
         actor = db.get(User, actor_user_id)
         member = assert_project_member(db, actor, project_id)
-        protected_document = db.query(CorpusSnapshotDocument.id).filter(
-            CorpusSnapshotDocument.document_id.in_(
-                [item.document_id for item in snapshot.documents],
-            ),
-            CorpusSnapshotDocument.split == "test",
-        ).first()
-        if not has_assignment_bypass(actor, member) and protected_document is not None:
+        if not has_assignment_bypass(actor, member) and snapshot_has_protected_documents(
+            db, snapshot,
+        ):
             raise ForbiddenError("Protected test documents cannot be used for item-level inference")
     checkpoint = db.get(ModelCheckpoint, data.checkpoint_id)
     if checkpoint is None or checkpoint.project_id != project_id:
@@ -382,16 +487,31 @@ def materialize_inference_windows(
     *,
     run_id: int,
     token_counter,
+    max_tokens: int | None = None,
+    reserved_special_tokens: int = 4,
+    target_conditioning: bool | None = None,
+    marker_tokenizer=None,
     commit: bool = True,
     persist: bool = True,
 ) -> list[InferenceWindow]:
     run = get_inference_run(db, run_id)
+    effective_target_conditioning = (
+        run.checkpoint.training_mode == "conditioned"
+        if target_conditioning is None
+        else target_conditioning
+    )
+    effective_max_tokens = (
+        int(run.window_config["max_tokens"])
+        if max_tokens is None
+        else int(max_tokens)
+    )
     config = WindowBuilderConfig(
-        max_tokens=run.window_config["max_tokens"],
+        max_tokens=effective_max_tokens,
         overlap_tokens=run.window_config["overlap_tokens"],
-        target_conditioning=run.checkpoint.training_mode == "conditioned",
+        target_conditioning=effective_target_conditioning,
         require_reviewed_gold=False,
         reject_oversized_sentences=True,
+        reserved_special_tokens=reserved_special_tokens,
     )
     builder = EvidenceBlockWindowBuilder(token_counter, config)
     existing_keys = {window.stable_key for window in run.windows}
@@ -413,11 +533,32 @@ def materialize_inference_windows(
                 text=document.text[sentence.start_offset : sentence.end_offset],
                 start_char=sentence.start_offset,
                 end_char=sentence.end_offset,
+                token_count=(
+                    1
+                    + len(
+                        marker_tokenizer.encode(
+                            document.text[sentence.start_offset : sentence.end_offset],
+                            add_special_tokens=False,
+                        )
+                    )
+                    if marker_tokenizer is not None
+                    else None
+                ),
             )
             for sentence in sentence_models
         ]
         for target_id in run.target_version_ids:
             target_version = db.get(EvidenceTargetVersion, target_id)
+            target_token_count = (
+                (
+                    1
+                    + len(marker_tokenizer.encode(target_version.text, add_special_tokens=False))
+                    if effective_target_conditioning
+                    else 0
+                )
+                if marker_tokenizer is not None
+                else None
+            )
             try:
                 result = builder.build(
                     document_id=document.id,
@@ -429,6 +570,7 @@ def materialize_inference_windows(
                         text=target_version.text,
                     ),
                     sentences=sentence_inputs,
+                    target_token_count=target_token_count,
                 )
             except WindowBuildError as exc:
                 raise ValidationError(str(exc)) from exc
@@ -639,7 +781,11 @@ def submit_inference_run(
         return run
     if run.status != "queued":
         raise ConflictError(f"Inference run cannot be submitted from status '{run.status}'")
-    submission = backend.submit(bundle)
+    try:
+        submission = backend.submit(bundle)
+    except (ComputeBackendError, ObjectStorageError) as exc:
+        db.rollback()
+        raise ConflictError(str(exc)) from exc
     run.external_job_id = submission.external_job_id
     run.status = submission.status
     now = datetime.now(UTC)
@@ -662,7 +808,12 @@ def reconcile_inference_run(
     run = lock_inference_run(db, run_id)
     if run.external_job_id is None or run.status not in OPEN_RUN_STATUSES:
         return run
-    _apply_run_state(run, backend.poll(run.external_job_id))
+    try:
+        state = backend.poll(run.external_job_id)
+    except (ComputeBackendError, ObjectStorageError) as exc:
+        db.rollback()
+        raise ConflictError(str(exc)) from exc
+    _apply_run_state(run, state)
     if run.status == "succeeded" and run.compute_profile.backend == "ssh_slurm":
         run.status = "running"
         run.completed_at = None
@@ -688,7 +839,11 @@ def cancel_inference_run(
         state = JobState(status="cancelled", raw_state="CANCELLED_LOCAL_RUN")
     else:
         selected_backend = backend or build_compute_backend(run.compute_profile)
-        state = selected_backend.cancel(run.external_job_id)
+        try:
+            state = selected_backend.cancel(run.external_job_id)
+        except (ComputeBackendError, ObjectStorageError) as exc:
+            db.rollback()
+            raise ConflictError(str(exc)) from exc
     _apply_run_state(run, state)
     db.commit()
     db.refresh(run)
@@ -849,9 +1004,15 @@ def list_candidates(
     protected_documents = select(CorpusSnapshotDocument.document_id).where(
         CorpusSnapshotDocument.split == "test",
     )
-    query = query.filter(or_(
-        manager, ~EvidenceCandidatePrediction.document_id.in_(protected_documents),
-    ))
+    query = query.filter(
+        or_(
+            manager,
+            and_(
+                ~EvidenceCandidatePrediction.document_id.in_(protected_documents),
+                ~workflow_protected_document_exists(db, Document),
+            ),
+        )
+    )
     if document_id is not None:
         query = query.filter(EvidenceCandidatePrediction.document_id == document_id)
     if target_version_id is not None:
@@ -976,10 +1137,9 @@ def assert_candidate_visible(
 ) -> None:
     if candidate.run.status != "succeeded":
         raise NotFoundError("Evidence prediction is not available")
-    if not has_assignment_bypass(user, member) and db.query(CorpusSnapshotDocument.id).filter(
-        CorpusSnapshotDocument.document_id == candidate.document_id,
-        CorpusSnapshotDocument.split == "test",
-    ).first() is not None:
+    if not has_assignment_bypass(user, member) and protected_holdout_document_ids(
+        db, candidate.project_id, [candidate.document_id],
+    ):
         raise ForbiddenError("Protected test predictions are restricted to managers")
 
 
@@ -994,6 +1154,8 @@ def review_prediction(
     candidate = db.get(EvidenceCandidatePrediction, prediction_id)
     if candidate is None:
         raise NotFoundError("Evidence prediction not found")
+    if protected_holdout_document_ids(db, candidate.project_id, [candidate.document_id]):
+        raise ValidationError("Protected evaluation items require blind annotation")
     evidence_service._lock_evidence_scope(db, candidate.target_version_id)
     assignment = (
         db.query(TaskAssignment)

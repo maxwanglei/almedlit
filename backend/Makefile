@@ -2,29 +2,8 @@
 
 ROOT_DIR := ..
 PYTHON := $(ROOT_DIR)/.venv/bin/python
+HOST_PYTHON = $(PYTHON) -m scripts.run_host
 UV := uv
-
--include $(ROOT_DIR)/.env
-POSTGRES_USER ?= al_medlit
-POSTGRES_PASSWORD ?= al_medlit
-POSTGRES_HOST ?= localhost
-POSTGRES_PORT ?= 5432
-POSTGRES_DB ?= al_medlit
-AL_MEDLIT_JWT_SECRET ?=
-AL_MEDLIT_STORAGE_SECURE ?= true
-AL_MEDLIT_STORAGE_ENDPOINT ?= localhost:9000
-AL_MEDLIT_STORAGE_BUCKET ?= al-medlit
-AL_MEDLIT_STORAGE_ACCESS_KEY ?= al-medlit-app
-AL_MEDLIT_STORAGE_SECRET_KEY ?=
-AL_MEDLIT_AUTH_COOKIE_SECURE ?= false
-AL_MEDLIT_DEPLOYMENT_PROFILE ?= laptop
-AL_MEDLIT_STORAGE_CA_CERT_PATH ?= $(abspath $(ROOT_DIR)/infra/certs/minio/CAs/ca.crt)
-export AL_MEDLIT_DATABASE_URL ?= postgresql+psycopg2://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
-export AL_MEDLIT_JWT_SECRET
-export AL_MEDLIT_STORAGE_SECURE
-export AL_MEDLIT_STORAGE_CA_CERT_PATH
-export AL_MEDLIT_STORAGE_ENDPOINT AL_MEDLIT_STORAGE_BUCKET AL_MEDLIT_STORAGE_ACCESS_KEY
-export AL_MEDLIT_STORAGE_SECRET_KEY AL_MEDLIT_AUTH_COOKIE_SECURE AL_MEDLIT_DEPLOYMENT_PROFILE
 
 .PHONY: help sync install install-dev dev migrate test lint format seed clean
 
@@ -43,19 +22,19 @@ help:
 	@echo "  clean         Remove build artifacts and caches"
 
 sync:
-	cd $(ROOT_DIR) && $(UV) sync
+	cd $(ROOT_DIR) && $(UV) sync --all-packages --extra runtime-classical-cpu
 
 install:
-	cd $(ROOT_DIR) && $(UV) sync --no-dev
+	cd $(ROOT_DIR) && $(UV) sync --no-dev --package al-medlit-backend --extra runtime-classical-cpu
 
 install-dev:
-	cd $(ROOT_DIR) && $(UV) sync
+	cd $(ROOT_DIR) && $(UV) sync --all-packages --extra runtime-classical-cpu
 
 dev: migrate
-	$(PYTHON) -m uvicorn al_medlit.main:app --reload
+	$(HOST_PYTHON) uvicorn al_medlit.main:app --reload
 
 migrate:
-	$(PYTHON) -m alembic upgrade head
+	$(HOST_PYTHON) alembic upgrade head
 
 test:
 	$(PYTHON) -m pytest tests/ -v
@@ -68,7 +47,7 @@ format:
 	$(PYTHON) -m ruff check --fix al_medlit/ tests/ scripts/
 
 seed: migrate
-	$(PYTHON) -m scripts.seed_demo
+	$(HOST_PYTHON) scripts.seed_demo
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} +

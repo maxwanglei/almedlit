@@ -44,7 +44,7 @@ def test_browser_access_case_matches_real_route(client, db, workflow_scope, work
     )
     service.transition_annotation_round(db, scope.project.id, annotation_round.id, "open")
     scope.workspace.capability_preset = case["preset"]
-    scope.workspace.capability_overrides = []
+    scope.workspace.capability_overrides = case.get("overrides", [])
     scope.project.settings = {} if case["modules"] is None else {"modules": case["modules"]}
     actor = scope.manager if case["role"] == "personal" else getattr(scope, case["role"])
     membership = db.query(WorkspaceMember).filter_by(

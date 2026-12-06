@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 from passlib.context import CryptContext
 
 batch_alter_table: Any = op.batch_alter_table
@@ -168,44 +168,71 @@ def upgrade() -> None:
             ["annotator_user_id"],
         )
 
-    names: set[str] = set()
-    for table_name, column_name in [
-        ("task_assignments", "annotator_id"),
-        ("task_assignments", "assigned_by"),
-        ("annotations", "annotator_id"),
-        ("annotation_submissions", "annotator_id"),
-    ]:
-        names.update(_distinct_names(bind, table_name, column_name))
-    user_ids = _ensure_user_ids(bind, names)
+    if not context.is_offline_mode():
+        if "task_assignments" in sa.inspect(bind).get_table_names():
+            blank_row = bind.execute(
+                sa.text(
+                    "SELECT id FROM task_assignments "
+                    "WHERE annotator_id IS NULL OR TRIM(annotator_id) = '' LIMIT 1"
+                )
+            ).first()
+            if blank_row is not None:
+                raise RuntimeError(
+                    "Resolve task_assignments rows with blank annotator_id before normalizing user identities"
+                )
+            collision = bind.execute(
+                sa.text(
+                    "SELECT task_id, document_id, TRIM(annotator_id) AS cleaned_annotator "
+                    "FROM task_assignments "
+                    "GROUP BY task_id, document_id, TRIM(annotator_id) "
+                    "HAVING COUNT(*) > 1 LIMIT 1"
+                )
+            ).first()
+            if collision is not None:
+                raise RuntimeError(
+                    "Resolve colliding trimmed task_assignments annotator_id rows before applying "
+                    f"this migration: task_id={collision[0]} document_id={collision[1]} "
+                    f"annotator_id={collision[2]!r}"
+                )
 
-    _backfill_column_from_username(
-        bind,
-        table_name="task_assignments",
-        source_column="annotator_id",
-        target_column="assignee_user_id",
-        user_ids=user_ids,
-    )
-    _backfill_column_from_username(
-        bind,
-        table_name="task_assignments",
-        source_column="assigned_by",
-        target_column="assigned_by_user_id",
-        user_ids=user_ids,
-    )
-    _backfill_column_from_username(
-        bind,
-        table_name="annotations",
-        source_column="annotator_id",
-        target_column="annotator_user_id",
-        user_ids=user_ids,
-    )
-    _backfill_column_from_username(
-        bind,
-        table_name="annotation_submissions",
-        source_column="annotator_id",
-        target_column="annotator_user_id",
-        user_ids=user_ids,
-    )
+        names: set[str] = set()
+        for table_name, column_name in [
+            ("task_assignments", "annotator_id"),
+            ("task_assignments", "assigned_by"),
+            ("annotations", "annotator_id"),
+            ("annotation_submissions", "annotator_id"),
+        ]:
+            names.update(_distinct_names(bind, table_name, column_name))
+        user_ids = _ensure_user_ids(bind, names)
+
+        _backfill_column_from_username(
+            bind,
+            table_name="task_assignments",
+            source_column="annotator_id",
+            target_column="assignee_user_id",
+            user_ids=user_ids,
+        )
+        _backfill_column_from_username(
+            bind,
+            table_name="task_assignments",
+            source_column="assigned_by",
+            target_column="assigned_by_user_id",
+            user_ids=user_ids,
+        )
+        _backfill_column_from_username(
+            bind,
+            table_name="annotations",
+            source_column="annotator_id",
+            target_column="annotator_user_id",
+            user_ids=user_ids,
+        )
+        _backfill_column_from_username(
+            bind,
+            table_name="annotation_submissions",
+            source_column="annotator_id",
+            target_column="annotator_user_id",
+            user_ids=user_ids,
+        )
 
     with batch_alter_table("task_assignments", schema=None) as batch_op:
         batch_op.drop_constraint(
@@ -224,6 +251,22 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if not context.is_offline_mode():
+        bind = op.get_bind()
+        duplicate = bind.execute(
+            sa.text(
+                "SELECT task_id, document_id, annotator_id "
+                "FROM task_assignments "
+                "GROUP BY task_id, document_id, annotator_id "
+                "HAVING COUNT(*) > 1 LIMIT 1"
+            )
+        ).first()
+        if duplicate is not None:
+            raise RuntimeError(
+                "Cannot restore task_assignments annotator uniqueness when duplicate rows "
+                f"exist: task_id={duplicate[0]} document_id={duplicate[1]} "
+                f"annotator_id={duplicate[2]!r}"
+            )
     with batch_alter_table("task_assignments", schema=None) as batch_op:
         batch_op.drop_constraint(
             "uq_task_assignments_task_document_assignee",

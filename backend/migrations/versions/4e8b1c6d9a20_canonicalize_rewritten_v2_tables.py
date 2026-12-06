@@ -8,7 +8,7 @@ Create Date: 2026-07-30 00:00:00.000000
 from collections.abc import Iterable
 from typing import Sequence
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
@@ -93,6 +93,8 @@ def _canonicalize_postgresql_names(
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        return
     connection = op.get_bind()
     tables = set(sa.inspect(connection).get_table_names())
     invalid_states: list[str] = []

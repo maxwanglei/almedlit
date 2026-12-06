@@ -3,7 +3,7 @@ import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
-import { getSessionGeneration } from "@/auth/session";
+import { getSessionGeneration, getSessionUserId, matchesSessionUser } from "@/auth/session";
 
 import { PlatformEmpty, PlatformPageHeader, PlatformSection, PlatformStatus, formatCount, formatPercent } from "./components";
 import {
@@ -16,10 +16,18 @@ import type { PlatformProjectData } from "./types";
 const message = (error: unknown): string => error instanceof Error ? error.message : "The request failed. Try again.";
 const predictionLabel = (value: unknown): string => typeof value === "string" ? value : JSON.stringify(value);
 const draftStorageKey = (projectId: number) => `prediction-draft:${projectId}`;
-interface SavedDraft { name: string; datasetVersionId: number; modelVersionId: number; step: number; request: {fingerprint: string; key: string} }
-function readDraft(projectId: number): SavedDraft {
+interface SavedDraft { userId?: number; name: string; datasetVersionId: number; modelVersionId: number; step: number; request: {fingerprint: string; key: string} }
+function clipReviewName(runName: string): string {
+  return Array.from(`${runName} review`).slice(0, 255).join("");
+}
+function readDraft(projectId: number, activeUserId: number | null): SavedDraft {
   let stored: Partial<SavedDraft> = {};
-  try { const parsed = JSON.parse(sessionStorage.getItem(draftStorageKey(projectId)) || "{}"); if (parsed && typeof parsed === "object") stored = parsed; } catch { /* A fresh draft remains usable when storage is unavailable. */ }
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(draftStorageKey(projectId)) || "{}");
+    if (parsed && typeof parsed === "object" && matchesSessionUser((parsed as { userId?: unknown }).userId, activeUserId)) {
+      stored = parsed as Partial<SavedDraft>;
+    }
+  } catch { /* A fresh draft remains usable when storage is unavailable. */ }
   const linkedDatasetId = Number(new URLSearchParams(window.location.search).get("datasetVersionId"));
   const changedDataset = Boolean(linkedDatasetId && linkedDatasetId !== Number(stored.datasetVersionId));
   return {
@@ -42,12 +50,13 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   onImport?: () => void;
   onOpenModels?: () => void;
 }): React.ReactElement {
+  const activeUserId = currentUserId ?? getSessionUserId();
   const [runs, setRuns] = useState<PredictionRun[]>([]);
   const [runId, setRunId] = useState(() => Number(new URLSearchParams(window.location.search).get("predictionRunId")) || 0);
-  const [name, setName] = useState(() => readDraft(projectId).name);
-  const [datasetVersionId, setDatasetVersionId] = useState(() => readDraft(projectId).datasetVersionId);
-  const [modelVersionId, setModelVersionId] = useState(() => readDraft(projectId).modelVersionId);
-  const [step, setStep] = useState(() => readDraft(projectId).step);
+  const [name, setName] = useState(() => readDraft(projectId, activeUserId).name);
+  const [datasetVersionId, setDatasetVersionId] = useState(() => readDraft(projectId, activeUserId).datasetVersionId);
+  const [modelVersionId, setModelVersionId] = useState(() => readDraft(projectId, activeUserId).modelVersionId);
+  const [step, setStep] = useState(() => readDraft(projectId, activeUserId).step);
   const [busyAction, setBusyAction] = useState<"create" | "retry" | "review" | null>(null);
   const busy = busyAction !== null;
   const [loading, setLoading] = useState(true);
@@ -69,7 +78,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   const isCurrent = useCallback(() => mounted.current &&
     sessionGeneration === getSessionGeneration() && projectRef.current === projectId,
   [projectId, sessionGeneration]);
-  const createKey = useRef(readDraft(projectId).request);
+  const createKey = useRef(readDraft(projectId, activeUserId).request);
   const reviewKey = useRef({ fingerprint: "", key: "" });
   const compatibleModels = useMemo(() => data.modelVersions.filter((model) =>
     model.recipe_key === "tfidf_logistic_regression" && model.framework === "scikit-learn" && model.checkpoint_package_id &&
@@ -81,12 +90,12 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
 
   function saveDraft(next: Partial<SavedDraft> = {}): void {
     if (!isCurrent()) return;
-    try { sessionStorage.setItem(draftStorageKey(projectId), JSON.stringify({ name, datasetVersionId, modelVersionId, step, request: createKey.current, ...next })); } catch { /* Network requests remain available without browser storage. */ }
+    try { sessionStorage.setItem(draftStorageKey(projectId), JSON.stringify({ ...(activeUserId !== null ? { userId: activeUserId } : {}), name, datasetVersionId, modelVersionId, step, request: createKey.current, ...next })); } catch { /* Network requests remain available without browser storage. */ }
   }
   function moveStep(next: number): void { setStep(next); saveDraft({ step: next }); setError(null); }
   function saveReview(next: Record<string, unknown> = {}): void {
     if (!isCurrent()) return;
-    try { sessionStorage.setItem(`prediction-review:${projectId}:${runId}`, JSON.stringify({ name: reviewName, selected: [...selected], includeSubmitted, request: reviewKey.current, ...next })); } catch { /* Keep review usable without storage. */ }
+    try { sessionStorage.setItem(`prediction-review:${projectId}:${runId}`, JSON.stringify({ ...(activeUserId !== null ? { userId: activeUserId } : {}), name: reviewName, selected: [...selected], includeSubmitted, request: reviewKey.current, ...next })); } catch { /* Keep review usable without storage. */ }
   }
 
   const refreshRuns = useCallback(async (): Promise<void> => {
@@ -104,7 +113,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
     setPage(null);
     setSelected(new Set());
     setRunId(Number(new URLSearchParams(window.location.search).get("predictionRunId")) || 0);
-    const draft = readDraft(projectId);
+    const draft = readDraft(projectId, activeUserId);
     setDatasetVersionId(draft.datasetVersionId);
     setModelVersionId(draft.modelVersionId);
     setName(draft.name);
@@ -119,7 +128,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
     setRunsError(null);
     void refreshRuns().catch((caught) => { if (!cancelled) { setError(message(caught)); setRunsError(message(caught)); } }).finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [refreshRuns, projectId]);
+  }, [refreshRuns, projectId, activeUserId]);
 
   useEffect(() => {
     const restore = (): void => {
@@ -133,13 +142,18 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   useEffect(() => {
     if (!run?.id) return;
     let saved: Record<string, unknown> = {};
-    try { const parsed = JSON.parse(sessionStorage.getItem(`prediction-review:${projectId}:${run.id}`) || "{}"); if (parsed && typeof parsed === "object") saved = parsed; } catch { /* Start a fresh review when storage is unavailable. */ }
-    setReviewName(typeof saved.name === "string" ? saved.name : `${run.name} review`.slice(0, 255));
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(`prediction-review:${projectId}:${run.id}`) || "{}");
+      if (parsed && typeof parsed === "object" && matchesSessionUser((parsed as { userId?: unknown }).userId, activeUserId)) {
+        saved = parsed as Record<string, unknown>;
+      }
+    } catch { /* Start a fresh review when storage is unavailable. */ }
+    setReviewName(typeof saved.name === "string" ? saved.name : clipReviewName(run.name));
     setSelected(new Set(Array.isArray(saved.selected) ? saved.selected.filter((item): item is number => typeof item === "number" && Number.isInteger(item) && item > 0) : []));
     setIncludeSubmitted(saved.includeSubmitted === true);
     const request = saved.request as {fingerprint?: unknown; key?: unknown} | undefined;
     reviewKey.current = request && typeof request.fingerprint === "string" && typeof request.key === "string" ? { fingerprint: request.fingerprint, key: request.key } : { fingerprint: "", key: "" };
-  }, [projectId, run?.id, run?.name]);
+  }, [projectId, run?.id, run?.name, activeUserId]);
 
   useEffect(() => {
     if (!activeKey || pollPaused) return;
@@ -170,7 +184,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
     setOffset(0);
     setSelected(new Set());
     setIncludeSubmitted(false);
-    setReviewName(`${next.name} review`.slice(0, 255));
+    setReviewName(clipReviewName(next.name));
     const url = new URL(window.location.href);
     url.searchParams.set("predictionRunId", String(next.id));
     if (url.href !== window.location.href) onNavigate(`${url.pathname}${url.search}${url.hash}`);

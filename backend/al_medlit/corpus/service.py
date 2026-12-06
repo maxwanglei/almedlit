@@ -352,6 +352,8 @@ def activate_document_structure(
     db: Session,
     document_id: int,
     structure_version_id: int,
+    *,
+    commit: bool = True,
 ) -> DocumentStructureVersion:
     document = (
         db.query(Document)
@@ -365,8 +367,11 @@ def activate_document_structure(
     structure_version = _get_structure_version(db, document, structure_version_id)
     _assert_structure_activation_allowed(db, document, structure_version)
     document.active_structure_version = structure_version
-    db.commit()
-    db.refresh(structure_version)
+    if commit:
+        db.commit()
+        db.refresh(structure_version)
+    else:
+        db.flush()
     return structure_version
 
 
@@ -375,6 +380,7 @@ def rebuild_document_structure(
     document_id: int,
     *,
     activate: bool = True,
+    commit: bool = True,
 ) -> DocumentStructureVersion:
     document = (
         db.query(Document)
@@ -407,8 +413,11 @@ def rebuild_document_structure(
     )
     if activate:
         document.active_structure_version = structure_version
-    db.commit()
-    db.refresh(structure_version)
+    if commit:
+        db.commit()
+        db.refresh(structure_version)
+    else:
+        db.flush()
     return structure_version
 
 

@@ -3,7 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 
 
-class DocumentCreate(BaseModel):
+class DocumentBase(BaseModel):
     project_id: int
     external_id: str | None = None
     title: str | None = None
@@ -12,7 +12,14 @@ class DocumentCreate(BaseModel):
     metadata_: dict = Field(default_factory=dict)
 
 
-class DocumentRead(DocumentCreate):
+class DocumentCreate(DocumentBase):
+    project_id: int = Field(ge=1)
+    external_id: str | None = Field(default=None, max_length=255)
+    title: str | None = Field(default=None, max_length=2_000)
+    source: str | None = Field(default=None, max_length=100)
+
+
+class DocumentRead(DocumentBase):
     id: int
     active_structure_version_id: int | None = None
     sentences: list[list[int]] = Field(default_factory=list)

@@ -156,14 +156,17 @@ def create_project_task(
     lock_project_member_for_mutation(
         db, current_user, project_id, min_role="manager", lock_workspace=True
     )
-    task = service.create_project_task(db, project_id, payload)
+    task = service.create_project_task(db, project_id, payload, commit=False)
     service.ensure_personal_project_self_assignments(
         db,
         project_id,
         current_user,
         task_ids=[task.id],
         assigned_by_user=current_user,
+        commit=False,
     )
+    db.commit()
+    db.refresh(task)
     return task
 
 
@@ -179,14 +182,17 @@ def update_project_task(
     lock_project_member_for_mutation(
         db, current_user, project_id, min_role="manager", lock_workspace=True
     )
-    task = service.update_project_task(db, project_id, task_id, payload)
+    task = service.update_project_task(db, project_id, task_id, payload, commit=False)
     service.ensure_personal_project_self_assignments(
         db,
         project_id,
         current_user,
         task_ids=[task.id],
         assigned_by_user=current_user,
+        commit=False,
     )
+    db.commit()
+    db.refresh(task)
     return task
 
 

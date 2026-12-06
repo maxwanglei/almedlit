@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 
 import type { Project } from "@/types/api";
+import { canPerform, useOptionalAccess } from "@/navigation/AccessContext";
 import { baseModelLineage, baseModelName, creatorName, metricSummary } from "./modelPresentation";
 
 import {
@@ -113,6 +114,8 @@ function ModelRegistry({
   initialProjectId,
   onNavigate,
 }: ModelsWorkspaceProps): React.ReactElement {
+  const access = useOptionalAccess();
+  const canLaunchTraining = access === null || canPerform(access, "training:launch");
   const [filters, setFilters] = useState<WorkspaceTrainingFilters>({
     projectId: initialProjectId ?? undefined,
     limit: 50,
@@ -193,8 +196,12 @@ function ModelRegistry({
       <PlatformPageHeader
         title="Models"
         description="Workspace-wide named model identities with immutable versions and evaluation lineage."
-        actionLabel={page.items.length ? "Train model" : undefined}
-        onAction={() => onNavigate(`/training/new${initialProjectId ? `?projectId=${initialProjectId}` : ""}`)}
+        actionLabel={canLaunchTraining && page.items.length ? "Train model" : undefined}
+        onAction={
+          canLaunchTraining
+            ? () => onNavigate(`/training/new${initialProjectId ? `?projectId=${initialProjectId}` : ""}`)
+            : undefined
+        }
       />
       <PlatformSection title="Registry filters">
         <ValidatedForm
@@ -411,8 +418,8 @@ function ModelRegistry({
           <PlatformEmpty
             title="No named models"
             detail="Launch a training run with a stable model name to create its first immutable version."
-            actionLabel="Train model"
-            onAction={() => onNavigate("/training/new")}
+            actionLabel={canLaunchTraining ? "Train model" : undefined}
+            onAction={canLaunchTraining ? () => onNavigate("/training/new") : undefined}
           />
         )}
         {page.next_cursor !== null ? (
@@ -442,6 +449,8 @@ function ModelDetail({
   versionId,
   onNavigate,
 }: ModelsWorkspaceProps): React.ReactElement {
+  const access = useOptionalAccess();
+  const canLaunchTraining = access === null || canPerform(access, "training:launch");
   const [model, setModel] = useState<WorkspaceModel | null>(null);
   const [data, setData] = useState(EMPTY_PLATFORM_PROJECT_DATA);
   const [loading, setLoading] = useState(true);
@@ -537,9 +546,11 @@ function ModelDetail({
       <PlatformPageHeader
         title={model.name}
         description={`${model.project_name} · named model identity`}
-        actionLabel={versions.length ? "Train model" : undefined}
-        onAction={() =>
-          onNavigate(`/training/new?projectId=${model.project_id}`)
+        actionLabel={canLaunchTraining && versions.length ? "Train model" : undefined}
+        onAction={
+          canLaunchTraining
+            ? () => onNavigate(`/training/new?projectId=${model.project_id}`)
+            : undefined
         }
         secondary={
           <Button label="Back to models" onClick={() => onNavigate("/models")} />
@@ -661,9 +672,11 @@ function ModelDetail({
           <PlatformEmpty
             title="No model versions"
             detail="A successful training run will create the first immutable version."
-            actionLabel="Train model"
-            onAction={() =>
-              onNavigate(`/training/new?projectId=${model.project_id}`)
+            actionLabel={canLaunchTraining ? "Train model" : undefined}
+            onAction={
+              canLaunchTraining
+                ? () => onNavigate(`/training/new?projectId=${model.project_id}`)
+                : undefined
             }
           />
         )}

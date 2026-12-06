@@ -14,6 +14,24 @@
     ]
   },
   "operations": {
+    "/api/datasets/split-maps": {
+      "get": {
+        "response": {
+          "items": {
+            "$ref": "#/components/schemas/SplitMapRead"
+          },
+          "title": "Response List Split Maps Api Datasets Split Maps Get",
+          "type": "array"
+        },
+        "status": 200
+      },
+      "post": {
+        "response": {
+          "$ref": "#/components/schemas/SplitMapRead"
+        },
+        "status": 201
+      }
+    },
     "/api/projects": {
       "get": {
         "response": {
@@ -68,6 +86,20 @@
           "type": "array"
         },
         "status": 200
+      }
+    },
+    "/api/projects/{project_id}/documents/{document_id}/evidence-adjudication": {
+      "get": {
+        "response": {
+          "$ref": "#/components/schemas/EvidenceAdjudicationRead"
+        },
+        "status": 200
+      },
+      "post": {
+        "response": {
+          "$ref": "#/components/schemas/AnnotationRead"
+        },
+        "status": 201
       }
     },
     "/api/projects/{project_id}/prediction-runs": {
@@ -372,6 +404,223 @@
     }
   },
   "schemas": {
+    "AnnotationRead": {
+      "properties": {
+        "annotation_type": {
+          "enum": [
+            "entity",
+            "relation",
+            "doc_label",
+            "sentence_label",
+            "passage_label",
+            "evidence_block"
+          ],
+          "title": "Annotation Type",
+          "type": "string"
+        },
+        "annotator_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Annotator Id"
+        },
+        "annotator_user_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Annotator User Id"
+        },
+        "attributes": {
+          "additionalProperties": true,
+          "title": "Attributes",
+          "type": "object"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Confidence"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "document_id": {
+          "title": "Document Id",
+          "type": "integer"
+        },
+        "end_offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "End Offset"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
+        },
+        "evidence_block": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/EvidenceBlockRead"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guideline_version_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Guideline Version Id"
+        },
+        "head_annotation_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Head Annotation Id"
+        },
+        "id": {
+          "title": "Id",
+          "type": "integer"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "model_checkpoint_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Model Checkpoint Id"
+        },
+        "project_id": {
+          "title": "Project Id",
+          "type": "integer"
+        },
+        "source": {
+          "default": "human",
+          "enum": [
+            "human",
+            "model",
+            "llm"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "start_offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Start Offset"
+        },
+        "status": {
+          "default": "draft",
+          "enum": [
+            "draft",
+            "accepted",
+            "rejected",
+            "gold"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "structure_version_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Structure Version Id"
+        },
+        "tail_annotation_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Tail Annotation Id"
+        },
+        "text_span": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Text Span"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "document_id",
+        "annotation_type",
+        "label",
+        "id",
+        "created_at",
+        "updated_at"
+      ],
+      "title": "AnnotationRead",
+      "type": "object"
+    },
     "CapabilitiesRead": {
       "properties": {
         "blocked": {
@@ -407,6 +656,280 @@
         "blocked"
       ],
       "title": "CapabilitiesRead",
+      "type": "object"
+    },
+    "EvidenceAdjudicationRead": {
+      "properties": {
+        "blocks": {
+          "items": {
+            "$ref": "#/components/schemas/EvidenceComparisonBlock"
+          },
+          "title": "Blocks",
+          "type": "array"
+        },
+        "document_id": {
+          "title": "Document Id",
+          "type": "integer"
+        },
+        "guideline_version_id": {
+          "title": "Guideline Version Id",
+          "type": "integer"
+        },
+        "project_id": {
+          "title": "Project Id",
+          "type": "integer"
+        },
+        "reviewed_coverage": {
+          "items": {
+            "$ref": "#/components/schemas/EvidenceReviewerCoverageRead"
+          },
+          "title": "Reviewed Coverage",
+          "type": "array"
+        },
+        "structure_version_id": {
+          "title": "Structure Version Id",
+          "type": "integer"
+        },
+        "target_version_id": {
+          "title": "Target Version Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "document_id",
+        "target_version_id",
+        "structure_version_id",
+        "guideline_version_id",
+        "blocks"
+      ],
+      "title": "EvidenceAdjudicationRead",
+      "type": "object"
+    },
+    "EvidenceBlockRead": {
+      "properties": {
+        "annotation_id": {
+          "title": "Annotation Id",
+          "type": "integer"
+        },
+        "boundary_policy": {
+          "const": "sentence",
+          "default": "sentence",
+          "title": "Boundary Policy",
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "end_offset": {
+          "title": "End Offset",
+          "type": "integer"
+        },
+        "end_sentence_id": {
+          "title": "End Sentence Id",
+          "type": "integer"
+        },
+        "end_sentence_ordinal": {
+          "title": "End Sentence Ordinal",
+          "type": "integer"
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Labels",
+          "type": "array"
+        },
+        "last_command_group_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Last Command Group Key"
+        },
+        "locked": {
+          "title": "Locked",
+          "type": "boolean"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Note"
+        },
+        "revision": {
+          "title": "Revision",
+          "type": "integer"
+        },
+        "start_offset": {
+          "title": "Start Offset",
+          "type": "integer"
+        },
+        "start_sentence_id": {
+          "title": "Start Sentence Id",
+          "type": "integer"
+        },
+        "start_sentence_ordinal": {
+          "title": "Start Sentence Ordinal",
+          "type": "integer"
+        },
+        "structure_version_id": {
+          "title": "Structure Version Id",
+          "type": "integer"
+        },
+        "target_version_id": {
+          "title": "Target Version Id",
+          "type": "integer"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "structure_version_id",
+        "target_version_id",
+        "start_sentence_id",
+        "end_sentence_id",
+        "annotation_id",
+        "start_sentence_ordinal",
+        "end_sentence_ordinal",
+        "start_offset",
+        "end_offset",
+        "revision",
+        "locked",
+        "last_command_group_key",
+        "created_at",
+        "updated_at"
+      ],
+      "title": "EvidenceBlockRead",
+      "type": "object"
+    },
+    "EvidenceComparisonBlock": {
+      "properties": {
+        "annotation_id": {
+          "title": "Annotation Id",
+          "type": "integer"
+        },
+        "annotator_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Annotator Id"
+        },
+        "annotator_user_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Annotator User Id"
+        },
+        "end_sentence_id": {
+          "title": "End Sentence Id",
+          "type": "integer"
+        },
+        "end_sentence_ordinal": {
+          "title": "End Sentence Ordinal",
+          "type": "integer"
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Labels",
+          "type": "array"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Note"
+        },
+        "start_sentence_id": {
+          "title": "Start Sentence Id",
+          "type": "integer"
+        },
+        "start_sentence_ordinal": {
+          "title": "Start Sentence Ordinal",
+          "type": "integer"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "annotation_id",
+        "annotator_user_id",
+        "annotator_id",
+        "status",
+        "start_sentence_id",
+        "end_sentence_id",
+        "start_sentence_ordinal",
+        "end_sentence_ordinal",
+        "labels",
+        "note"
+      ],
+      "title": "EvidenceComparisonBlock",
+      "type": "object"
+    },
+    "EvidenceReviewerCoverageRead": {
+      "properties": {
+        "end_sentence_id": {
+          "title": "End Sentence Id",
+          "type": "integer"
+        },
+        "end_sentence_ordinal": {
+          "title": "End Sentence Ordinal",
+          "type": "integer"
+        },
+        "reviewer_user_id": {
+          "title": "Reviewer User Id",
+          "type": "integer"
+        },
+        "start_sentence_id": {
+          "title": "Start Sentence Id",
+          "type": "integer"
+        },
+        "start_sentence_ordinal": {
+          "title": "Start Sentence Ordinal",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reviewer_user_id",
+        "start_sentence_id",
+        "end_sentence_id",
+        "start_sentence_ordinal",
+        "end_sentence_ordinal"
+      ],
+      "title": "EvidenceReviewerCoverageRead",
       "type": "object"
     },
     "LabelDef": {
@@ -1083,6 +1606,130 @@
         "submitted"
       ],
       "title": "SourceAnnotationProgress",
+      "type": "object"
+    },
+    "SplitMapRead": {
+      "additionalProperties": false,
+      "properties": {
+        "assignments": {
+          "additionalProperties": {
+            "enum": [
+              "pool",
+              "train",
+              "validation",
+              "test"
+            ],
+            "type": "string"
+          },
+          "title": "Assignments",
+          "type": "object"
+        },
+        "content_hash": {
+          "title": "Content Hash",
+          "type": "string"
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Created At"
+        },
+        "created_by_user_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Created By User Id"
+        },
+        "dataset_version_id": {
+          "title": "Dataset Version Id",
+          "type": "integer"
+        },
+        "group_key_field": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Group Key Field"
+        },
+        "id": {
+          "title": "Id",
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "project_id": {
+          "title": "Project Id",
+          "type": "integer"
+        },
+        "protected_splits": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Protected Splits",
+          "type": "array"
+        },
+        "seed": {
+          "default": 42,
+          "title": "Seed",
+          "type": "integer"
+        },
+        "split_counts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Split Counts",
+          "type": "object"
+        },
+        "strategy": {
+          "maxLength": 60,
+          "minLength": 1,
+          "title": "Strategy",
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Updated At"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "dataset_version_id",
+        "name",
+        "strategy",
+        "assignments",
+        "content_hash",
+        "created_by_user_id"
+      ],
+      "title": "SplitMapRead",
       "type": "object"
     },
     "StoragePolicyRead": {

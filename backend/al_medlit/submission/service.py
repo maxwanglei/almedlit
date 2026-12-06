@@ -225,6 +225,21 @@ def create_submission(
     )
     payload = json.dumps(snapshot, indent=2, ensure_ascii=False).encode("utf-8")
 
+    submission_metadata = dict(data.metadata_)
+    if "annotation_types" not in submission_metadata:
+        if assignment is not None:
+            submission_metadata["annotation_types"] = [assignment.task.annotation_type]
+        else:
+            annotation_types = sorted(
+                {
+                    ann["annotation_type"]
+                    for ann in snapshot["annotations"]
+                    if isinstance(ann, dict) and ann.get("annotation_type")
+                }
+            )
+            if annotation_types:
+                submission_metadata["annotation_types"] = annotation_types
+
     token = uuid4().hex
     submission = AnnotationSubmission(
         project_id=project_id,
@@ -239,7 +254,7 @@ def create_submission(
         size_bytes=len(payload),
         checksum_sha256=hashlib.sha256(payload).hexdigest(),
         annotation_count=len(snapshot["annotations"]),
-        metadata_=data.metadata_,
+        metadata_=submission_metadata,
     )
     db.add(submission)
 

@@ -145,6 +145,50 @@ def _validate_relation_uniqueness(
         Annotation.head_annotation_id == head_id,
         Annotation.tail_annotation_id == tail_id,
     )
+    structure_version_id = values.get("structure_version_id")
+    query = query.filter(
+        Annotation.structure_version_id.is_(None)
+        if structure_version_id is None
+        else Annotation.structure_version_id == structure_version_id
+    )
+    guideline_version_id = values.get("guideline_version_id")
+    query = query.filter(
+        Annotation.guideline_version_id.is_(None)
+        if guideline_version_id is None
+        else Annotation.guideline_version_id == guideline_version_id
+    )
+    status_val = values.get("status", "draft")
+    source_val = values.get("source", "human")
+    if status_val == "gold":
+        query = query.filter(Annotation.status == "gold")
+    elif source_val == "human":
+        query = query.filter(
+            Annotation.source == "human",
+            Annotation.status != "gold",
+        )
+        annotator_user_id = values.get("annotator_user_id")
+        annotator_id = values.get("annotator_id")
+        if annotator_user_id is not None:
+            query = query.filter(Annotation.annotator_user_id == annotator_user_id)
+        elif annotator_id is not None:
+            query = query.filter(
+                Annotation.annotator_user_id.is_(None),
+                Annotation.annotator_id == annotator_id,
+            )
+        else:
+            query = query.filter(
+                Annotation.annotator_user_id.is_(None),
+                Annotation.annotator_id.is_(None),
+            )
+    else:
+        checkpoint_id = values.get("model_checkpoint_id")
+        query = query.filter(
+            Annotation.source == source_val,
+            Annotation.status != "gold",
+            Annotation.model_checkpoint_id.is_(None)
+            if checkpoint_id is None
+            else Annotation.model_checkpoint_id == checkpoint_id,
+        )
     if self_id is not None:
         query = query.filter(Annotation.id != self_id)
     if query.first() is not None:
@@ -528,7 +572,11 @@ def update_annotation(
         )
     merged_values = {
         "project_id": annotation.project_id,
+        "source": annotation.source,
+        "status": annotation.status,
         "annotator_user_id": annotation.annotator_user_id,
+        "annotator_id": annotation.annotator_id,
+        "model_checkpoint_id": annotation.model_checkpoint_id,
         "document_id": annotation.document_id,
         "annotation_type": annotation.annotation_type,
         "label": annotation.label,

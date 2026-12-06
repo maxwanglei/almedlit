@@ -41,6 +41,21 @@ interface RoundWorkbenchProps {
 
 type FeedbackDisposition = "accepted" | "modified" | "rejected" | "ignored";
 
+type PendingDiscard =
+  | { kind: "close" }
+  | { kind: "item"; nextIndex: number }
+  | { kind: "action"; action: "finalize" | "close" | "publish" };
+
+function formatDecisionOutput(task: TaskVersion, output: unknown): string {
+  const formatted = editorValue(task, output);
+  if (formatted) return formatted;
+  try {
+    return JSON.stringify(output);
+  } catch {
+    return String(output);
+  }
+}
+
 function latestDecisions(
   decisions: AnnotationDecision[],
   annotatorUserId: number | null,
@@ -257,18 +272,23 @@ export default function RoundWorkbench({
   const [itemIndex, setItemIndex] = useState(0);
   const [editorText, setEditorText] = useState("");
   const [rationale, setRationale] = useState("");
+  const [syncedEditorKey, setSyncedEditorKey] = useState<string | null>(null);
   const [decisionKind, setDecisionKind] =
-    useState<AnnotationDecision["decision_kind"]>("annotation");
+    useState<AnnotationDecision["decision_kind"]>(
+      canManage && round.status === "closed" ? "adjudication" : "annotation",
+    );
   const [feedbackByItem, setFeedbackByItem] =
     useState<Record<number, FeedbackReveal>>({});
   const [feedbackDisposition, setFeedbackDisposition] =
     useState<FeedbackDisposition | "">("");
   const [labelSourceKind, setLabelSourceKind] =
     useState<"human" | "adjudicated">("human");
+  const [labelSourceTouched, setLabelSourceTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldError, setFieldError] = useState<{ field: "annotation" | "feedback"; message: string } | null>(null);
   const [pendingAction, setPendingAction] = useState<"finalize" | "close" | "publish" | null>(null);
+  const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [publishedSnapshots, setPublishedSnapshots] = useState<string[]>([]);
   const publicationKey = JSON.stringify([
@@ -310,13 +330,83 @@ export default function RoundWorkbench({
   const canWriteDecision =
     round.status === "open" ||
     (canAdjudicateClosedRound && decisionKind === "adjudication");
+  const ownAdjudications = useMemo(() => {
+    if (!work) return [];
+    return work.roundItems
+      .map((item) => ownLatest.get(item.id))
+      .filter(
+        (decision): decision is AnnotationDecision =>
+          decision !== undefined && decision.decision_kind === "adjudication",
+      );
+  }, [ownLatest, work]);
+  const submittedDecisionIds = useMemo(
+    () =>
+      new Set(
+        (work?.submissions ?? []).flatMap((submission) => submission.decision_ids),
+      ),
+    [work?.submissions],
+  );
+  const hasSubmittedAdjudication = useMemo(
+    () =>
+      (work?.decisions ?? []).some(
+        (decision) =>
+          decision.decision_kind === "adjudication" &&
+          submittedDecisionIds.has(decision.id),
+      ),
+    [submittedDecisionIds, work?.decisions],
+  );
+  const peerDecisions = useMemo(() => {
+    if (!work || !currentRoundItem) return [];
+    const forItem = work.decisions.filter(
+      (decision) =>
+        decision.round_item_id === currentRoundItem.id &&
+        (decision.annotator_user_id !== currentUserId ||
+          decision.decision_kind !== "adjudication"),
+    );
+    const supersededIds = new Set(
+      forItem
+        .map((decision) => decision.supersedes_decision_id)
+        .filter((id): id is number => id !== null),
+    );
+    const byAnnotator = new Map<number, AnnotationDecision>();
+    for (const decision of forItem) {
+      const isSubmitted = submittedDecisionIds.has(decision.id);
+      const existing = byAnnotator.get(decision.annotator_user_id);
+      if (!existing) {
+        byAnnotator.set(decision.annotator_user_id, decision);
+        continue;
+      }
+      const existingSubmitted = submittedDecisionIds.has(existing.id);
+      if (isSubmitted && !existingSubmitted) {
+        byAnnotator.set(decision.annotator_user_id, decision);
+      } else if (
+        isSubmitted === existingSubmitted &&
+        !supersededIds.has(decision.id) &&
+        (supersededIds.has(existing.id) || decision.id > existing.id)
+      ) {
+        byAnnotator.set(decision.annotator_user_id, decision);
+      }
+    }
+    return [...byAnnotator.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, decision]) => decision);
+  }, [currentRoundItem, currentUserId, submittedDecisionIds, work]);
   const canFinalizeDecisions =
     round.status === "open" ||
-    (canAdjudicateClosedRound &&
-      ownLatest.size > 0 &&
-      [...ownLatest.values()].every(
-        (decision) => decision.decision_kind === "adjudication",
-      ));
+    (canAdjudicateClosedRound && ownAdjudications.length > 0);
+  const currentEditorKey = currentRoundItem
+    ? `${currentRoundItem.id}:${currentDecision?.id ?? "none"}`
+    : null;
+  const savedEditorText = editorValue(task, currentDecision?.output);
+  const savedRationale = currentDecision?.rationale ?? "";
+  const isDirty = Boolean(
+    canWriteDecision &&
+      currentRoundItem &&
+      syncedEditorKey === currentEditorKey &&
+      (editorText !== savedEditorText ||
+        rationale !== savedRationale ||
+        feedbackDisposition !== ""),
+  );
 
   const reloadWork = useCallback(async (): Promise<void> => {
     if (roundIdentityRef.current !== roundIdentity) return;
@@ -346,7 +436,32 @@ export default function RoundWorkbench({
     }
   }, [round, roundIdentity]);
 
-  useEffect(() => { setMessage(null); setPendingAction(null); }, [roundIdentity]);
+  useEffect(() => {
+    setMessage(null);
+    setPendingAction(null);
+    setPendingDiscard(null);
+    setLabelSourceTouched(false);
+  }, [roundIdentity]);
+
+  useEffect(() => {
+    setDecisionKind(canManage && round.status === "closed" ? "adjudication" : "annotation");
+  }, [canManage, round.status, roundIdentity]);
+
+  useEffect(() => {
+    if (!labelSourceTouched) {
+      setLabelSourceKind(hasSubmittedAdjudication ? "adjudicated" : "human");
+    }
+  }, [hasSubmittedAdjudication, labelSourceTouched]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isDirty]);
 
   useEffect(() => {
     if (fieldError) document.getElementById(fieldError.field === "annotation" ? "round-annotation-input" : "round-feedback-input")?.focus();
@@ -364,12 +479,13 @@ export default function RoundWorkbench({
   }, [reloadWork]);
 
   useEffect(() => {
+    setSyncedEditorKey(currentEditorKey);
     setEditorText(editorValue(task, currentDecision?.output));
     setRationale(currentDecision?.rationale ?? "");
     setFeedbackDisposition("");
     setFieldError(null);
     setError(null);
-  }, [currentDecision, currentRoundItem?.id, task]);
+  }, [currentDecision, currentEditorKey, currentRoundItem?.id, task]);
 
   const revealFeedback = useCallback(async (): Promise<void> => {
     if (!currentRoundItem || !round.feedback_available || round.status !== "open") return;
@@ -455,28 +571,46 @@ export default function RoundWorkbench({
           decision: feedbackDisposition,
         } } : {}),
       });
+      if (roundIdentityRef.current !== roundIdentity) return;
       setWork((current) =>
         current
           ? { ...current, decisions: [...current.decisions, decision] }
           : current,
       );
-      setFeedbackDisposition("");
       setMessage("Decision saved.");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to save decision.");
+      if (roundIdentityRef.current === roundIdentity) {
+        setError(caught instanceof Error ? caught.message : "Unable to save decision.");
+      }
     } finally {
-      setBusy(false);
+      if (roundIdentityRef.current === roundIdentity) setBusy(false);
     }
   }
 
   async function submit(): Promise<void> {
     if (!canFinalizeDecisions || !work || currentUserId === null) return;
     const decisions = latestDecisions(work.decisions, currentUserId);
-    const decisionIds = work.roundItems
-      .map((item) => decisions.get(item.id)?.id)
-      .filter((id): id is number => id !== undefined);
-    if (decisionIds.length !== work.roundItems.length) {
-      setError("Complete one current decision for every item before submitting.");
+    const decisionIds = canAdjudicateClosedRound
+      ? work.roundItems
+          .map((item) => decisions.get(item.id))
+          .filter(
+            (decision): decision is AnnotationDecision =>
+              decision !== undefined && decision.decision_kind === "adjudication",
+          )
+          .map((decision) => decision.id)
+      : work.roundItems
+          .map((item) => decisions.get(item.id)?.id)
+          .filter((id): id is number => id !== undefined);
+    if (
+      canAdjudicateClosedRound
+        ? decisionIds.length === 0
+        : decisionIds.length !== work.roundItems.length
+    ) {
+      setError(
+        canAdjudicateClosedRound
+          ? "Save at least one adjudication decision before submitting."
+          : "Complete one current decision for every item before submitting.",
+      );
       return;
     }
     setBusy(true);
@@ -543,6 +677,49 @@ export default function RoundWorkbench({
     round.assistance_policy !== "blind" &&
     (round.assistance_policy !== "reveal_after_first_pass" || Boolean(currentDecision));
 
+  function requestCloseWorkbench(): void {
+    if (isDirty) {
+      setPendingDiscard({ kind: "close" });
+      return;
+    }
+    onClose();
+  }
+
+  function requestItemStep(nextIndex: number): void {
+    if (nextIndex === itemIndex) return;
+    if (isDirty) {
+      setPendingDiscard({ kind: "item", nextIndex });
+      return;
+    }
+    setItemIndex(nextIndex);
+  }
+
+  function requestRoundAction(action: "finalize" | "close" | "publish"): void {
+    setError(null);
+    if (isDirty) {
+      setPendingDiscard({ kind: "action", action });
+      return;
+    }
+    setPendingAction(action);
+  }
+
+  function confirmDiscard(): void {
+    if (!pendingDiscard) return;
+    const next = pendingDiscard;
+    setPendingDiscard(null);
+    setEditorText(savedEditorText);
+    setRationale(savedRationale);
+    setFeedbackDisposition("");
+    setFieldError(null);
+    if (next.kind === "close") {
+      onClose();
+    } else if (next.kind === "item") {
+      setItemIndex(next.nextIndex);
+    } else {
+      setPendingAction(next.action);
+    }
+  }
+
   return (
     <section className="platform-workbench" aria-labelledby="round-workbench-title">
       <header>
@@ -552,7 +729,7 @@ export default function RoundWorkbench({
         </div>
         <div className="platform-workbench-header-actions">
           <PlatformStatus value={round.status} />
-          <IconButton label="Close workbench" tooltip="Close workbench" variant="ghost" icon={<X size={18} aria-hidden="true" />} onClick={onClose} />
+          <IconButton label="Close workbench" tooltip="Close workbench" variant="ghost" icon={<X size={18} aria-hidden="true" />} onClick={requestCloseWorkbench} />
         </div>
       </header>
 
@@ -589,6 +766,28 @@ export default function RoundWorkbench({
             <section aria-labelledby="round-source-title">
               <h3 id="round-source-title">Source record</h3>
               <ItemPayload payload={currentDatasetItem.payload} />
+              {canManage && (round.status === "closed" || decisionKind === "adjudication") ? (
+                <div className="platform-workbench-peers" role="region" aria-label="Submitted annotator decisions">
+                  <h4>Submitted annotator decisions</h4>
+                  {peerDecisions.length > 0 ? (
+                    <ul>
+                      {peerDecisions.map((peer) => (
+                        <li key={peer.id}>
+                          <strong>Annotator #{peer.annotator_user_id}</strong>
+                          {" · "}
+                          <span>{formatStatus(peer.decision_kind)}</span>
+                          {submittedDecisionIds.has(peer.id) ? " (submitted)" : ""}
+                          {": "}
+                          <span>{formatDecisionOutput(task, peer.output)}</span>
+                          {peer.rationale ? <p className="platform-footnote">{peer.rationale}</p> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="platform-inline-empty">No annotator decisions recorded for this item.</p>
+                  )}
+                </div>
+              ) : null}
             </section>
             <section aria-labelledby="round-decision-title">
               <h3 id="round-decision-title">
@@ -617,7 +816,7 @@ export default function RoundWorkbench({
                 value={editorText}
                 disabled={busy || !canWriteDecision}
                 error={fieldError?.field === "annotation" ? fieldError.message : null}
-                onChange={(value) => { setEditorText(value); setFieldError(null); }}
+                onChange={(value) => { setSyncedEditorKey(currentEditorKey); setEditorText(value); setFieldError(null); }}
               />
               <label className="platform-workbench-field">
                 <span>Rationale</span>
@@ -625,7 +824,7 @@ export default function RoundWorkbench({
                   rows={3}
                   value={rationale}
                   disabled={busy || !canWriteDecision}
-                  onChange={(event) => setRationale(event.target.value)}
+                  onChange={(event) => { setSyncedEditorKey(currentEditorKey); setRationale(event.target.value); }}
                 />
               </label>
 
@@ -641,7 +840,9 @@ export default function RoundWorkbench({
                   <button
                     type="button"
                     className="platform-text-action"
+                    disabled={busy || !canWriteDecision}
                     onClick={() => {
+                      setSyncedEditorKey(currentEditorKey);
                       setEditorText(editorValue(task, currentFeedback.candidate.output));
                       setFeedbackDisposition("accepted");
                     }}
@@ -654,14 +855,16 @@ export default function RoundWorkbench({
                     <NativeSelect
                       aria-label="Feedback decision"
                       id="round-feedback-input"
+                      disabled={busy || !canWriteDecision}
                       aria-invalid={fieldError?.field === "feedback"}
                       aria-describedby={fieldError?.field === "feedback" ? "round-feedback-error" : undefined}
                       value={feedbackDisposition}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        setSyncedEditorKey(currentEditorKey);
                         setFeedbackDisposition(
                           event.target.value as FeedbackDisposition | "",
-                        )
-                      }
+                        );
+                      }}
                     >
                       <option value="">Select</option>
                       <option value="accepted">Accepted</option>
@@ -700,24 +903,24 @@ export default function RoundWorkbench({
                 tooltip="Previous item"
                 icon={<ChevronLeft size={18} aria-hidden="true" />}
                 isDisabled={itemIndex === 0}
-                onClick={() => setItemIndex((current) => Math.max(0, current - 1))}
+                onClick={() => requestItemStep(Math.max(0, itemIndex - 1))}
               />
               <IconButton
                 label="Next item"
                 tooltip="Next item"
                 icon={<ChevronRight size={18} aria-hidden="true" />}
                 isDisabled={itemIndex >= work.roundItems.length - 1}
-                onClick={() => setItemIndex((current) => Math.min(work.roundItems.length - 1, current + 1))}
+                onClick={() => requestItemStep(Math.min(work.roundItems.length - 1, itemIndex + 1))}
               />
             </div>
             <button
               type="button"
-              onClick={() => { setError(null); setPendingAction("finalize"); }}
+              onClick={() => requestRoundAction("finalize")}
               disabled={
                 busy ||
                 !canFinalizeDecisions ||
                 currentUserId === null ||
-                ownLatest.size !== work.roundItems.length
+                (round.status === "open" && ownLatest.size !== work.roundItems.length)
               }
             >
               <Send size={17} aria-hidden="true" />
@@ -728,7 +931,7 @@ export default function RoundWorkbench({
           {canManage ? (
             <div className="platform-workbench-manager">
               {round.status === "open" ? (
-                <button type="button" onClick={() => { setError(null); setPendingAction("close"); }} disabled={busy}>
+                <button type="button" onClick={() => requestRoundAction("close")} disabled={busy}>
                   Close round
                 </button>
               ) : null}
@@ -738,11 +941,12 @@ export default function RoundWorkbench({
                     <span>Label set source</span>
                     <NativeSelect
                       value={labelSourceKind}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        setLabelSourceTouched(true);
                         setLabelSourceKind(
                           event.target.value as "human" | "adjudicated",
-                        )
-                      }
+                        );
+                      }}
                     >
                       <option value="human">Human consensus</option>
                       <option value="adjudicated">Adjudicated</option>
@@ -750,7 +954,7 @@ export default function RoundWorkbench({
                   </label>
                   <button
                     type="button"
-                    onClick={() => { setError(null); setPendingAction("publish"); }}
+                    onClick={() => requestRoundAction("publish")}
                     disabled={busy || !work.submissions.length || publishedSnapshots.includes(publicationKey)}
                   >
                     Publish label set
@@ -764,7 +968,16 @@ export default function RoundWorkbench({
         <p className="platform-inline-empty">This round has no materialized items.</p>
       ) : null}
       <ConfirmDialog
-        open={pendingAction !== null}
+        open={pendingDiscard !== null}
+        title="Discard unsaved edits?"
+        description="You have unsaved changes for this item. Save the decision first or discard your edits to continue."
+        confirmLabel="Discard changes"
+        destructive
+        onCancel={() => setPendingDiscard(null)}
+        onConfirm={confirmDiscard}
+      />
+      <ConfirmDialog
+        open={pendingDiscard === null && pendingAction !== null}
         title={pendingAction === "close" ? "Close round?" : pendingAction === "publish" ? "Publish label set?" : "Finalize submission?"}
         description={pendingAction === "close" ? "Closing this round stops further annotation. This action cannot be undone." : pendingAction === "publish" ? "This publishes a permanent label set from the submitted decisions." : "This creates a permanent submission snapshot of your current decisions."}
         confirmLabel={pendingAction === "close" ? "Close round" : pendingAction === "publish" ? "Publish label set" : "Finalize submission"}

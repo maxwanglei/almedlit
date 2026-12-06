@@ -237,7 +237,10 @@ def run_loop(*, epochs, accumulation=1, precision="none"):
 
     torch = SimpleNamespace(
         manual_seed=lambda seed: None,
-        cuda=SimpleNamespace(is_available=lambda: False),
+        cuda=SimpleNamespace(
+            is_available=lambda: precision == "fp16",
+            manual_seed_all=lambda seed: None,
+        ),
         backends=SimpleNamespace(),
         device=lambda kind: SimpleNamespace(type=kind),
         Generator=lambda: SimpleNamespace(manual_seed=lambda seed: None),

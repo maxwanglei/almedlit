@@ -204,3 +204,30 @@ it("displays pinned version numbers rather than database IDs", () => {
   expect(screen.queryByText("v22")).toBeNull();
   expect(screen.queryByText("v12")).toBeNull();
 });
+
+it("invokes onCreateRound without click events and keeps draft or cancelled rounds closed", () => {
+  const onCreateRound = vi.fn();
+  const base = projectData();
+  const baseRound = base.rounds[0];
+  render(
+    <AnnotateScreen
+      view="rounds"
+      data={{
+        ...base,
+        rounds: [
+          { ...baseRound, id: 72, sequence: 2, name: "Draft round", status: "draft" },
+          { ...baseRound, id: 73, sequence: 3, name: "Cancelled round", status: "cancelled" },
+        ],
+      }}
+      onCreateRound={onCreateRound}
+      onCreateTask={vi.fn()}
+      onOpenRound={vi.fn()}
+      currentUserId={7}
+      canManage
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "New round" }));
+  expect(onCreateRound).toHaveBeenCalledExactlyOnceWith();
+  const reviewButtons = screen.getAllByRole<HTMLButtonElement>("button", { name: "Review" });
+  expect(reviewButtons.every((button) => button.disabled)).toBe(true);
+});

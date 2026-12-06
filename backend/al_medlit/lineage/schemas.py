@@ -4,10 +4,10 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class CorpusSnapshotDocumentCreate(BaseModel):
-    document_id: int
-    structure_version_id: int
+    document_id: int = Field(ge=1)
+    structure_version_id: int = Field(ge=1)
     split: Literal["train", "validation", "test", "pool"] = "train"
-    group_key: str
+    group_key: str = Field(min_length=1, max_length=255)
     source_hash: str = Field(min_length=64, max_length=64)
     metadata_: dict = Field(default_factory=dict)
 
@@ -88,7 +88,7 @@ class AnnotationSetReviewRegionCreate(BaseModel):
 
 class AnnotationSetCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    corpus_snapshot_id: int
+    corpus_snapshot_id: int = Field(ge=1)
     target_version_ids: list[int] = Field(min_length=1)
     guideline_version_ids: list[int] = Field(default_factory=list)
     items: list[AnnotationSetItemCreate] = Field(default_factory=list)

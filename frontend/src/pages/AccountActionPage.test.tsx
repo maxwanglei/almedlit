@@ -116,4 +116,23 @@ describe("AccountActionPage", () => {
     expect(onCompleted).not.toHaveBeenCalled();
     expect(passwordField("New password")).toBeTruthy();
   });
+
+  it("warns and requires explicit confirmation when completing an action for a different signed-in account", async () => {
+    const onCompleted = vi.fn();
+    render(<AccountActionPage token="switch-token" signedInUsername="bob" onCompleted={onCompleted} />);
+    await screen.findByRole("heading", { name: "Activate your account" });
+
+    expect(screen.getByText("Different account signed in")).toBeTruthy();
+    const submitButton = screen.getByRole<HTMLButtonElement>("button", { name: "Activate account" });
+    expect(submitButton.disabled).toBe(true);
+
+    fireEvent.change(passwordField("New password"), { target: { value: "replacement-password" } });
+    fireEvent.change(passwordField("Confirm new password"), { target: { value: "replacement-password" } });
+    fireEvent.click(screen.getByLabelText("Switch session from bob to ada"));
+    expect(submitButton.disabled).toBe(false);
+
+    fireEvent.click(submitButton);
+    await waitFor(() => expect(mocks.completeAccountAction).toHaveBeenCalledWith("switch-token", "replacement-password"));
+    expect(onCompleted).toHaveBeenCalledTimes(1);
+  });
 });

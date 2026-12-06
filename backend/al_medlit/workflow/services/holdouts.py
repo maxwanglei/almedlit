@@ -349,3 +349,77 @@ def validate_source_split_assignments(
                 "Split assignments must preserve protected test and prepared training "
                 f"boundaries for dataset item {stable_key!r}"
             )
+
+
+def protected_keys_for_dataset_version(
+    db: Session,
+    dataset_version: models.DatasetVersion,
+    *,
+    task_version_id: int | None = None,
+) -> set[str]:
+    """Return all stable keys in this dataset version belonging to protected holdouts."""
+    items = (
+        db.query(models.DatasetItem)
+        .filter(
+            models.DatasetItem.project_id == dataset_version.project_id,
+            models.DatasetItem.dataset_version_id == dataset_version.id,
+        )
+        .all()
+    )
+    protected_keys: set[str] = set()
+    for split_map in db.query(models.SplitMap).filter(
+        models.SplitMap.project_id == dataset_version.project_id,
+        models.SplitMap.dataset_version_id == dataset_version.id,
+    ):
+        protected_splits = set(split_map.protected_splits)
+        protected_keys.update(
+            key
+            for key, split_name in split_map.assignments.items()
+            if split_name in protected_splits
+        )
+    if not items:
+        return protected_keys
+    if task_version_id is not None:
+        protected_ids = protected_dataset_item_ids(db, items, task_version_id)
+        protected_keys.update(item.stable_key for item in items if item.id in protected_ids)
+        return protected_keys
+
+    versions: dict[int, models.DatasetVersion] = {dataset_version.id: dataset_version}
+    candidates, _, ancestry = _related_dataset_items(db, items, versions)
+    identity_ids: set[int] = set()
+    identity_tokens: set[str] = set()
+    identities: dict[int, tuple[set[int], set[str]]] = {}
+    for candidate in candidates.values():
+        ids, tokens = _item_identity(
+            versions[candidate.dataset_version_id],
+            candidate,
+            ancestry[candidate.dataset_version_id],
+        )
+        identities[candidate.id] = (ids, tokens)
+        identity_ids.update(ids)
+        identity_tokens.update(tokens)
+    hist_ids, hist_tokens = _protected_source_context(
+        db,
+        dataset_version.project_id,
+        None,
+        identity_ids=identity_ids,
+        identity_tokens=identity_tokens,
+    )
+    protected_item_ids = {
+        candidate.id
+        for candidate in candidates.values()
+        if identities[candidate.id][0] & hist_ids or identities[candidate.id][1] & hist_tokens
+    }
+    protected_groups = {
+        (candidate.dataset_version_id, candidate.group_key)
+        for candidate in candidates.values()
+        if (candidate.id in protected_item_ids or candidate.stable_key in protected_keys)
+        and candidate.group_key is not None
+    }
+    for item in items:
+        if (
+            item.id in protected_item_ids
+            or (item.dataset_version_id, item.group_key) in protected_groups
+        ):
+            protected_keys.add(item.stable_key)
+    return protected_keys

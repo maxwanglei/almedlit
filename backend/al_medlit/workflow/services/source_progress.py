@@ -39,21 +39,25 @@ def annotation_progress(
             submission.decision_ids
         )
 
-    items_by_version: dict[int, set[int]] = defaultdict(set)
+    submitted_keys_by_dataset: dict[int, set[str]] = defaultdict(set)
     if submitted_decisions:
         decisions = (
             db.query(
                 models.RoundAnnotationDecision.id,
                 models.RoundAnnotationDecision.annotator_user_id,
                 models.RoundItem.annotation_round_id,
-                models.DatasetItem.id,
-                models.DatasetItem.dataset_version_id,
+                models.DatasetVersion.dataset_id,
+                models.DatasetItem.stable_key,
             )
             .join(
                 models.RoundItem,
                 models.RoundAnnotationDecision.round_item_id == models.RoundItem.id,
             )
             .join(models.DatasetItem, models.RoundItem.dataset_item_id == models.DatasetItem.id)
+            .join(
+                models.DatasetVersion,
+                models.DatasetItem.dataset_version_id == models.DatasetVersion.id,
+            )
             .filter(
                 models.RoundAnnotationDecision.project_id == project_id,
                 models.RoundItem.project_id == project_id,
@@ -64,15 +68,37 @@ def annotation_progress(
             )
             .all()
         )
-        for decision_id, actor_id, round_id, item_id, version_id in decisions:
+        for decision_id, actor_id, round_id, dataset_id, stable_key in decisions:
             if decision_id in submitted_decisions.get((round_id, actor_id), ()):
-                items_by_version[version_id].add(item_id)
+                submitted_keys_by_dataset[dataset_id].add(stable_key)
+
+    items_by_version: dict[int, int] = defaultdict(int)
+    for dataset_id, submitted_keys in submitted_keys_by_dataset.items():
+        dataset_version_ids = [
+            version.id for version in versions if version.dataset_id == dataset_id
+        ]
+        if not dataset_version_ids:
+            continue
+        matched_rows = (
+            db.query(models.DatasetItem.dataset_version_id, models.DatasetItem.stable_key)
+            .filter(
+                models.DatasetItem.project_id == project_id,
+                models.DatasetItem.dataset_version_id.in_(dataset_version_ids),
+                models.DatasetItem.stable_key.in_(sorted(submitted_keys)),
+            )
+            .all()
+        )
+        seen_per_version: dict[int, set[str]] = defaultdict(set)
+        for version_id, stable_key in matched_rows:
+            seen_per_version[version_id].add(stable_key)
+        for version_id, keys in seen_per_version.items():
+            items_by_version[version_id] = len(keys)
     return [
         {
             "dataset_id": version.dataset_id,
             "dataset_version_id": version.id,
             "total": version.item_count,
-            "submitted": len(items_by_version[version.id]),
+            "submitted": items_by_version[version.id],
         }
         for version in versions
     ]

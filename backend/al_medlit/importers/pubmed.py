@@ -318,6 +318,7 @@ NCBI_BATCH_SIZE = 200
 NCBI_REQUEST_INTERVAL = 1 / 3
 NCBI_MAX_ATTEMPTS = 3
 NCBI_MAX_RETRY_DELAY = 30.0
+MAX_NCBI_RESPONSE_BYTES = 50 * 1024 * 1024
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 
 
@@ -382,8 +383,40 @@ def _get(client: httpx.Client, url: str, params: dict[str, str]) -> httpx.Respon
     for attempt in range(NCBI_MAX_ATTEMPTS):
         with _request_gate.request():
             try:
-                response = client.get(url, params=params, timeout=settings.ncbi_request_timeout)
-                response.raise_for_status()
+                with client.stream(
+                    "GET", url, params=params, timeout=settings.ncbi_request_timeout
+                ) as response:
+                    response.raise_for_status()
+                    content_length = response.headers.get("Content-Length")
+                    if content_length is not None:
+                        try:
+                            if int(content_length) > MAX_NCBI_RESPONSE_BYTES:
+                                raise ImporterFetchError(
+                                    "NCBI response exceeded maximum size limit"
+                                )
+                        except ValueError:
+                            pass
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    for chunk in response.iter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_NCBI_RESPONSE_BYTES:
+                            raise ImporterFetchError(
+                                "NCBI response exceeded maximum size limit"
+                            )
+                        chunks.append(chunk)
+                    forwarded_headers = [
+                        (k, v)
+                        for k, v in response.headers.multi_items()
+                        if k.lower()
+                        not in {"content-encoding", "transfer-encoding", "content-length"}
+                    ]
+                    return httpx.Response(
+                        status_code=response.status_code,
+                        headers=forwarded_headers,
+                        content=b"".join(chunks),
+                        request=response.request,
+                    )
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 if status in _RETRYABLE_STATUSES:
@@ -412,7 +445,6 @@ def _get(client: httpx.Client, url: str, params: dict[str, str]) -> httpx.Respon
                 raise ImporterFetchError(message) from exc
             except httpx.HTTPError as exc:
                 raise ImporterFetchError("Could not connect to NCBI. Please try again.") from exc
-        return response
     raise AssertionError("NCBI retry loop exhausted without a result")
 
 

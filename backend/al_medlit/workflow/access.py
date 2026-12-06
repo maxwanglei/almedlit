@@ -199,13 +199,20 @@ def authorize_workspace_capability(
     user: User,
     workspace_id: int,
     *,
-    capability: str,
+    capability: str | tuple[str, ...],
     min_role: str | None = None,
 ) -> None:
     """Apply the same workspace membership and capability policy to aggregates."""
 
     assert_workspace_member(db, user, workspace_id, min_role=min_role)
-    if capability not in effective_capabilities_for_workspace(db, workspace_id):
+    required = (capability,) if isinstance(capability, str) else capability
+    capabilities = effective_capabilities_for_workspace(db, workspace_id)
+    if not any(cap in capabilities for cap in required):
+        if isinstance(capability, str):
+            raise ForbiddenError(
+                f"Capability '{capability}' is not enabled for this workspace"
+            )
         raise ForbiddenError(
-            f"Capability '{capability}' is not enabled for this workspace"
+            "None of the required capabilities are enabled for this workspace: "
+            + ", ".join(required)
         )

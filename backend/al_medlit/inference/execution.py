@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,13 +18,14 @@ from al_medlit.core.archive import (
 )
 from al_medlit.core.config import settings
 from al_medlit.core.exceptions import ConflictError, ValidationError
-from al_medlit.core.storage import ObjectStorage
+from al_medlit.core.storage import ObjectStorage, ObjectStorageError
 from al_medlit.corpus.models import Document, DocumentSentence
 from al_medlit.evidence.models import EvidenceTargetVersion
 from al_medlit.inference import service
 from al_medlit.inference.decoder import (
     DECODER_VERSION,
     DecoderConfig,
+    DecoderError,
     ScoreKind,
     SentenceDecodingInput,
     aggregate_window_logits,
@@ -37,7 +39,12 @@ from al_medlit.inference.scores import (
     sentence_score_probabilities,
     synthetic_logits,
 )
-from al_medlit.lineage.service import add_lineage_edge, register_stored_artifact
+from al_medlit.lineage.models import LineageArtifact
+from al_medlit.lineage.service import (
+    _record_orphan_if_unreferenced,
+    add_lineage_edge,
+    register_stored_artifact,
+)
 from al_medlit.project.models import Project
 from al_medlit.training.compute.base import ComputeBackend, ComputeBackendError, JobBundle
 from al_medlit.training.compute.slurm import (
@@ -169,6 +176,39 @@ def _claim_inference_run(db: Session, run_id: int) -> tuple[InferenceRun, bool]:
     return run, True
 
 
+class _CorruptRemoteOutputError(ConflictError):
+    """Permanent malformed or mismatched remote output artifact error."""
+
+
+def _record_orphans(
+    db: Session,
+    storage_keys: list[str],
+    *,
+    origin: str,
+    error: BaseException,
+) -> None:
+    for key in storage_keys:
+        try:
+            _record_orphan_if_unreferenced(db, key, origin=origin, error=error)
+        except Exception:
+            db.rollback()
+
+
+def _mark_remote_failed(db: Session, run_id: int, exc: BaseException) -> None:
+    try:
+        db.rollback()
+        run = service.lock_inference_run(db, run_id)
+        if run.status in {"failed", "cancelled"}:
+            db.rollback()
+            return
+        run.status = "failed"
+        run.completed_at = datetime.now(UTC)
+        run.failure_reason = (str(exc) or type(exc).__name__)[:500]
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 def _mark_failed(db: Session, run_id: int, exc: Exception) -> None:
     db.rollback()
     run = service.lock_inference_run(db, run_id)
@@ -196,6 +236,7 @@ def execute_local_inference(
     run, claimed = _claim_inference_run(db, run_id)
     if not claimed:
         return run
+    uploaded_keys: list[str] = []
     try:
         scratch_root = (
             Path(work_root) if work_root is not None else Path(settings.local_attempt_root)
@@ -205,9 +246,21 @@ def execute_local_inference(
             prefix=f"al-medlit-inference-{run_id}-", dir=scratch_root,
         ) as temporary:
             return _execute_claimed_local_inference(
-                db, storage, run=run, work_root=temporary,
+                db, storage, run=run, work_root=temporary, uploaded_keys=uploaded_keys,
             )
+    except DecoderError as exc:
+        db.rollback()
+        _record_orphans(db, uploaded_keys, origin="local_inference_rollback", error=exc)
+        _mark_failed(db, run_id, exc)
+        raise ValidationError(str(exc)) from exc
+    except ObjectStorageError as exc:
+        db.rollback()
+        _record_orphans(db, uploaded_keys, origin="local_inference_rollback", error=exc)
+        _mark_failed(db, run_id, exc)
+        raise ConflictError(str(exc)) from exc
     except Exception as exc:
+        db.rollback()
+        _record_orphans(db, uploaded_keys, origin="local_inference_rollback", error=exc)
         _mark_failed(db, run_id, exc)
         raise
 
@@ -218,6 +271,7 @@ def _execute_claimed_local_inference(
     *,
     run: InferenceRun,
     work_root: str | Path | None,
+    uploaded_keys: list[str] | None = None,
 ) -> InferenceRun:
     synthetic_mode = bool(run.checkpoint.manifest.get("synthetic_mode"))
     model_type = str(run.checkpoint.manifest.get("model_type", "evidence_block_sentence_tagger"))
@@ -259,6 +313,7 @@ def _execute_claimed_local_inference(
 
     predictor = None
     peft_tokenizer = None
+    marker_tokenizer = None
     torch = None
     if synthetic_mode:
         token_counter = _token_count
@@ -361,6 +416,7 @@ def _execute_claimed_local_inference(
         _logical_device, runtime_device = _resolve_torch_device(torch, predictor.config.device)
         predictor.model.to(torch.device(runtime_device))
         predictor.model.eval()
+        marker_tokenizer = predictor.tokenizer
 
         def token_counter(text: str) -> int:
             return max(
@@ -372,6 +428,20 @@ def _execute_claimed_local_inference(
         db,
         run_id=run.id,
         token_counter=token_counter,
+        max_tokens=(
+            min(int(run.window_config["max_tokens"]), predictor.config.max_length)
+            if marker_tokenizer is not None
+            else None
+        ),
+        reserved_special_tokens=(
+            (3 if predictor.config.target_conditioning else 2)
+            if marker_tokenizer is not None
+            else 4
+        ),
+        target_conditioning=(
+            predictor.config.target_conditioning if marker_tokenizer is not None else None
+        ),
+        marker_tokenizer=marker_tokenizer,
         commit=False,
         persist=False,
     )
@@ -395,6 +465,35 @@ def _execute_claimed_local_inference(
         )
         window_logits = []
         target_version = db.get(EvidenceTargetVersion, target_version_id)
+        doc_conventional_probabilities: dict[int, tuple[float, float, float]] = {}
+        if conventional and not synthetic_mode:
+            from al_medlit.training.model_types.evidence_conventional.model import (
+                predict_window,
+            )
+
+            values = predict_window(
+                predictor,
+                target_text=target_version.text,
+                sentences=[
+                    sentence.structure_version.document.text[
+                        sentence.start_offset : sentence.end_offset
+                    ]
+                    for sentence in sentences
+                ],
+                sentence_ordinals=[sentence.ordinal for sentence in sentences],
+            )
+            if predictor.produces_sentence_scores:
+                probabilities = sentence_score_probabilities(
+                    values,
+                    threshold=predictor.config.sentence_score_threshold,
+                    sentence_ordinals=[sentence.ordinal for sentence in sentences],
+                )
+            else:
+                probabilities = [label_probabilities(str(value)) for value in values]
+            doc_conventional_probabilities = {
+                sentence.ordinal: probabilities[index]
+                for index, sentence in enumerate(sentences)
+            }
         for window in scope_windows:
             selected_sentences = [
                 sentence
@@ -409,30 +508,10 @@ def _execute_claimed_local_inference(
                     }
                 )
             elif conventional:
-                from al_medlit.training.model_types.evidence_conventional.model import (
-                    predict_window,
-                )
-
-                values = predict_window(
-                    predictor,
-                    target_text=target_version.text,
-                    sentences=[
-                        sentence.structure_version.document.text[
-                            sentence.start_offset : sentence.end_offset
-                        ]
-                        for sentence in selected_sentences
-                    ],
-                )
-                if predictor.produces_sentence_scores:
-                    probabilities = sentence_score_probabilities(
-                        values, threshold=predictor.config.sentence_score_threshold,
-                    )
-                else:
-                    probabilities = [label_probabilities(str(value)) for value in values]
                 window_logits.append(
                     {
-                        sentence.ordinal: probabilities[index]
-                        for index, sentence in enumerate(selected_sentences)
+                        sentence.ordinal: doc_conventional_probabilities[sentence.ordinal]
+                        for sentence in selected_sentences
                     }
                 )
             elif neural:
@@ -441,32 +520,39 @@ def _execute_claimed_local_inference(
                     predict_neural_model,
                 )
 
-                prediction = predict_neural_model(
-                    predictor,
-                    (
-                        EvidenceTextDocument(
-                            document_id=str(document_id),
-                            target_id=target_version_id,
-                            target_text=target_version.text,
-                            sentences=tuple(
-                                sentence.structure_version.document.text[
-                                    sentence.start_offset : sentence.end_offset
-                                ]
-                                for sentence in selected_sentences
-                            ),
-                            sentence_ordinals=tuple(
-                                sentence.ordinal for sentence in selected_sentences
-                            ),
+                chunk_size = max(1, int(predictor.config.max_sentences_per_document))
+                chunks = [
+                    EvidenceTextDocument(
+                        document_id=str(document_id),
+                        target_id=target_version_id,
+                        target_text=target_version.text,
+                        sentences=tuple(
+                            sentence.structure_version.document.text[
+                                sentence.start_offset : sentence.end_offset
+                            ]
+                            for sentence in selected_sentences[offset : offset + chunk_size]
                         ),
-                    ),
-                    device=predictor.config.device,
-                )[0]
-                window_logits.append(
-                    {
-                        ordinal: prediction.probabilities[index]
-                        for index, ordinal in enumerate(prediction.sentence_ordinals)
-                    }
+                        sentence_ordinals=tuple(
+                            sentence.ordinal
+                            for sentence in selected_sentences[offset : offset + chunk_size]
+                        ),
+                    )
+                    for offset in range(0, len(selected_sentences), chunk_size)
+                ]
+                predictions = (
+                    predict_neural_model(
+                        predictor,
+                        tuple(chunks),
+                        device=predictor.config.device,
+                    )
+                    if chunks
+                    else ()
                 )
+                probs_by_ordinal: dict[int, tuple[float, float, float]] = {}
+                for prediction in predictions:
+                    for index, ordinal in enumerate(prediction.sentence_ordinals):
+                        probs_by_ordinal[ordinal] = prediction.probabilities[index]
+                window_logits.append(probs_by_ordinal)
             elif model_type in PEFT_MODEL_TYPES:
                 from al_medlit.training.model_types.evidence_peft.training import (
                     predict_peft_examples,
@@ -486,19 +572,23 @@ def _execute_claimed_local_inference(
                         for sentence in selected_sentences
                     ],
                 }
-                examples = prepare_peft_examples(
-                    (row,),
-                    peft_tokenizer,
-                    predictor.config,
-                    include_unreviewed=True,
-                    supervised=False,
-                )
-                predicted, _valid_count = predict_peft_examples(
-                    predictor,
-                    peft_tokenizer,
-                    examples,
-                    config=predictor.config,
-                )
+                try:
+                    examples = prepare_peft_examples(
+                        (row,),
+                        peft_tokenizer,
+                        predictor.config,
+                        include_unreviewed=True,
+                        supervised=False,
+                    )
+                    predicted, _valid_count = predict_peft_examples(
+                        predictor,
+                        peft_tokenizer,
+                        examples,
+                        config=predictor.config,
+                        allow_invalid_fallback=True,
+                    )
+                except ValueError as exc:
+                    raise ValidationError(str(exc)) from exc
                 labels_by_ordinal = {
                     ordinal: label
                     for example, labels in zip(examples, predicted, strict=True)
@@ -630,6 +720,10 @@ def _execute_claimed_local_inference(
             actor_user_id=run.created_by_user_id,
             commit=False,
         )
+        if uploaded_keys is not None:
+            diagnostics_artifact = db.get(LineageArtifact, diagnostics_artifact_id)
+            if diagnostics_artifact is not None:
+                uploaded_keys.append(diagnostics_artifact.storage_key)
 
     for (document_id, structure_version_id, target_version_id), (
         result,
@@ -945,8 +1039,6 @@ def _retrieve_remote_result(
     run_id: int,
     output_root: Path,
 ) -> dict:
-    import json
-
     output_root.mkdir(parents=True, exist_ok=True)
     job_key = f"inference-{run_id}"
     try:
@@ -963,14 +1055,21 @@ def _retrieve_remote_result(
     except ComputeBackendError as exc:
         raise ConflictError(str(exc)) from exc
     manifest_path = output_root / "artifact-manifest.json"
-    artifact_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if (
-        artifact_manifest.get("schema_version") != RESULT_SCHEMA_VERSION
-        or artifact_manifest.get("kind") != "inference"
-        or artifact_manifest.get("job_key") != f"inference:{run_id}"
-        or artifact_manifest.get("status") != "succeeded"
-    ):
-        raise ConflictError("Remote inference result does not match this run")
+    try:
+        artifact_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        valid_manifest = (
+            isinstance(artifact_manifest, dict)
+            and artifact_manifest.get("schema_version") == RESULT_SCHEMA_VERSION
+            and artifact_manifest.get("kind") == "inference"
+            and artifact_manifest.get("job_key") == f"inference:{run_id}"
+            and artifact_manifest.get("status") == "succeeded"
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _CorruptRemoteOutputError(
+            "Remote inference manifest could not be read or parsed"
+        ) from exc
+    if not valid_manifest:
+        raise _CorruptRemoteOutputError("Remote inference result does not match this run")
     scheduler_logs = [
         path.read_text(encoding="utf-8", errors="replace")
         for path in (output_root / "scheduler.stdout", output_root / "scheduler.stderr")
@@ -990,27 +1089,63 @@ def finalize_remote_inference(
     backend: SSHSlurmComputeBackend,
     work_root: str | Path | None = None,
 ) -> InferenceRun:
+    root = (
+        Path(work_root)
+        if work_root is not None
+        else Path(settings.local_attempt_root)
+    )
+    uploaded_keys: list[str] = []
     try:
-        run = service.lock_inference_run(db, run_id)
-        if run.status != "succeeded" and not (
-            run.status == "running" and run.metrics.get("remote_result_ready")
-        ):
-            raise ConflictError("Remote inference outputs are not ready to finalize")
-        if (
-            run.diagnostics_artifact_id is not None
-            and run.metrics.get("inference_log_artifact_id") is not None
-        ):
-            db.rollback()
-            return run
-        return _finalize_locked_remote_inference(
-            db,
-            storage,
-            run=run,
-            backend=backend,
-            work_root=work_root,
-        )
-    except Exception:
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(
+            prefix=f"al-medlit-inference-finalization-{run_id}-", dir=root,
+        ) as temporary:
+            run = service.lock_inference_run(db, run_id)
+            if run.status != "succeeded" and not (
+                run.status == "running" and run.metrics.get("remote_result_ready")
+            ):
+                raise ConflictError("Remote inference outputs are not ready to finalize")
+            if (
+                run.diagnostics_artifact_id is not None
+                and run.metrics.get("inference_log_artifact_id") is not None
+            ):
+                db.rollback()
+                return run
+            return _finalize_locked_remote_inference(
+                db,
+                storage,
+                run=run,
+                backend=backend,
+                work_root=temporary,
+                uploaded_keys=uploaded_keys,
+            )
+    except _CorruptRemoteOutputError as exc:
         db.rollback()
+        _record_orphans(
+            db,
+            uploaded_keys,
+            origin="inference_finalization_corrupt",
+            error=exc,
+        )
+        _mark_remote_failed(db, run_id, exc)
+        raise
+    except ObjectStorageError as exc:
+        db.rollback()
+        _record_orphans(
+            db,
+            uploaded_keys,
+            origin="inference_finalization_rollback",
+            error=exc,
+        )
+        raise ConflictError(str(exc)) from exc
+    except Exception as exc:
+        db.rollback()
+        _record_orphans(
+            db,
+            uploaded_keys,
+            origin="inference_finalization_rollback",
+            error=exc,
+        )
         raise
 
 
@@ -1021,9 +1156,8 @@ def _finalize_locked_remote_inference(
     run: InferenceRun,
     backend: SSHSlurmComputeBackend,
     work_root: str | Path | None,
+    uploaded_keys: list[str] | None = None,
 ) -> InferenceRun:
-    import json
-
     root = (
         Path(work_root)
         if work_root is not None
@@ -1031,15 +1165,21 @@ def _finalize_locked_remote_inference(
     )
     output_root = root / f"inference-run-{run.id}" / "outputs"
     _retrieve_remote_result(backend, run_id=run.id, output_root=output_root)
-    inference_result = json.loads(
-        (output_root / "inference-result.json").read_text(encoding="utf-8")
-    )
+    try:
+        inference_result = json.loads(
+            (output_root / "inference-result.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _CorruptRemoteOutputError(
+            "Remote inference results are missing or invalid JSON"
+        ) from exc
     if (
-        inference_result.get("schema_version") != "inference-window-logits-v1"
+        not isinstance(inference_result, dict)
+        or inference_result.get("schema_version") != "inference-window-logits-v1"
         or inference_result.get("checkpoint_checksum_sha256")
         != run.checkpoint.artifact.content_hash
     ):
-        raise ConflictError("Remote logits do not match the selected checkpoint")
+        raise _CorruptRemoteOutputError("Remote logits do not match the selected checkpoint")
     score_kind = _window_score_kind(run.checkpoint.manifest)
 
     sentence_score_threshold = _verified_sentence_score_threshold(
@@ -1048,26 +1188,40 @@ def _finalize_locked_remote_inference(
     if sentence_score_threshold is not None and inference_result.get(
         "sentence_score_threshold"
     ) != sentence_score_threshold:
-        raise ConflictError("Remote sentence scorer threshold does not match the checkpoint")
+        raise _CorruptRemoteOutputError(
+            "Remote sentence scorer threshold does not match the checkpoint"
+        )
 
     rows_by_scope = defaultdict(list)
-    for row in inference_result["windows"]:
-        scope = (
-            int(row["document_id"]),
-            int(row["structure_version_id"]),
-            int(row["target_version_id"]),
-        )
-        rows_by_scope[scope].append(row)
+    try:
+        for row in inference_result["windows"]:
+            scope = (
+                int(row["document_id"]),
+                int(row["structure_version_id"]),
+                int(row["target_version_id"]),
+            )
+            rows_by_scope[scope].append(row)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _CorruptRemoteOutputError("Remote inference windows payload is malformed") from exc
+
     decoded_by_scope = {}
     for (document_id, structure_version_id, target_version_id), rows in rows_by_scope.items():
         window_models = []
         window_logits = []
         for row in rows:
+            try:
+                stable_key = row["stable_key"]
+                start_sentence_ordinal = int(row["start_sentence_ordinal"])
+                end_sentence_ordinal = int(row["end_sentence_ordinal"])
+                token_count = int(row["token_count"])
+                parsed_logits = {int(ordinal): values for ordinal, values in row["logits"].items()}
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                raise _CorruptRemoteOutputError("Remote window logit row is malformed") from exc
             model = (
                 db.query(InferenceWindow)
                 .filter(
                     InferenceWindow.run_id == run.id,
-                    InferenceWindow.stable_key == row["stable_key"],
+                    InferenceWindow.stable_key == stable_key,
                 )
                 .first()
             )
@@ -1077,48 +1231,61 @@ def _finalize_locked_remote_inference(
                     document_id=document_id,
                     structure_version_id=structure_version_id,
                     target_version_id=target_version_id,
-                    stable_key=row["stable_key"],
-                    start_sentence_ordinal=row["start_sentence_ordinal"],
-                    end_sentence_ordinal=row["end_sentence_ordinal"],
-                    token_count=row["token_count"],
+                    stable_key=stable_key,
+                    start_sentence_ordinal=start_sentence_ordinal,
+                    end_sentence_ordinal=end_sentence_ordinal,
+                    token_count=token_count,
                     status="pending",
                 )
                 db.add(model)
                 db.flush()
             window_models.append(model)
-            window_logits.append(
-                {int(ordinal): values for ordinal, values in row["logits"].items()}
+            window_logits.append(parsed_logits)
+        try:
+            aggregated = aggregate_window_logits(
+                window_logits,
+                score_kind=score_kind,
+                method="mean",
             )
-        aggregated = aggregate_window_logits(window_logits, score_kind=score_kind, method="mean")
+        except (DecoderError, ValueError, TypeError) as exc:
+            raise _CorruptRemoteOutputError(f"Invalid remote window logits: {exc}") from exc
         sentences = (
             db.query(DocumentSentence)
             .filter(DocumentSentence.structure_version_id == structure_version_id)
             .order_by(DocumentSentence.ordinal)
             .all()
         )
-        result = decode_evidence_blocks(
-            [
-                SentenceDecodingInput(
-                    id=sentence.id,
-                    ordinal=sentence.ordinal,
-                    start_char=sentence.start_offset,
-                    end_char=sentence.end_offset,
-                    section_path=tuple(sentence.section.path or []),
-                )
-                for sentence in sentences
-            ],
-            aggregated,
-            DecoderConfig(
-                block_threshold=float(run.decoder_config["block_threshold"]),
-                allow_cross_section=bool(run.decoder_config["allow_cross_section"]),
-                merge_adjacent=bool(run.decoder_config["merge_adjacent"]),
-                sentence_score_threshold=sentence_score_threshold,
-            ),
-        )
+        try:
+            result = decode_evidence_blocks(
+                [
+                    SentenceDecodingInput(
+                        id=sentence.id,
+                        ordinal=sentence.ordinal,
+                        start_char=sentence.start_offset,
+                        end_char=sentence.end_offset,
+                        section_path=tuple(sentence.section.path or []),
+                    )
+                    for sentence in sentences
+                ],
+                aggregated,
+                DecoderConfig(
+                    block_threshold=float(run.decoder_config["block_threshold"]),
+                    allow_cross_section=bool(run.decoder_config["allow_cross_section"]),
+                    merge_adjacent=bool(run.decoder_config["merge_adjacent"]),
+                    sentence_score_threshold=sentence_score_threshold,
+                ),
+            )
+        except (DecoderError, ValueError, TypeError) as exc:
+            raise _CorruptRemoteOutputError(f"Invalid remote decoded blocks: {exc}") from exc
         decoded_by_scope[(document_id, structure_version_id, target_version_id)] = (
             result,
             [model.id for model in window_models],
         )
+
+    log_path = output_root / "infer.log"
+    if not log_path.is_file():
+        raise _CorruptRemoteOutputError("Remote inference output is missing infer.log")
+
     diagnostics_artifact_id = run.diagnostics_artifact_id
     if diagnostics_artifact_id is None:
         diagnostics_artifact_id = service.store_inference_diagnostics(
@@ -1129,6 +1296,10 @@ def _finalize_locked_remote_inference(
             actor_user_id=run.created_by_user_id,
             commit=False,
         )
+        if uploaded_keys is not None:
+            diagnostics_artifact = db.get(LineageArtifact, diagnostics_artifact_id)
+            if diagnostics_artifact is not None:
+                uploaded_keys.append(diagnostics_artifact.storage_key)
     for scope, (result, window_ids) in decoded_by_scope.items():
         service.persist_decoder_result(
             db,
@@ -1143,9 +1314,11 @@ def _finalize_locked_remote_inference(
         )
     stored_log = storage.put_file(
         f"projects/{run.project_id}/inference/runs/{run.id}/infer.log",
-        output_root / "infer.log",
+        log_path,
         content_type="text/plain",
     )
+    if uploaded_keys is not None:
+        uploaded_keys.append(stored_log.key)
     log_artifact = register_stored_artifact(
         db,
         project_id=run.project_id,
@@ -1206,19 +1379,48 @@ def execute_inference_run(
     if not isinstance(selected_backend, SSHSlurmComputeBackend):
         raise ValidationError("SSH/Slurm inference requires the SSHSlurm compute backend")
     if run.status == "queued":
-        bundle = build_inference_bundle(
-            db,
-            storage,
-            run_id=run.id,
-            backend=selected_backend,
-            work_root=work_root,
+        root = (
+            Path(work_root)
+            if work_root is not None
+            else Path(settings.local_attempt_root)
         )
-        run = service.submit_inference_run(
-            db,
-            run_id=run.id,
-            bundle=bundle,
-            backend=selected_backend,
-        )
+        bundle_key = f"projects/{run.project_id}/inference/runs/{run.id}/job-bundle.zip"
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(
+                prefix=f"al-medlit-inference-submission-{run.id}-", dir=root,
+            ) as temporary:
+                bundle = build_inference_bundle(
+                    db,
+                    storage,
+                    run_id=run.id,
+                    backend=selected_backend,
+                    work_root=temporary,
+                )
+                run = service.submit_inference_run(
+                    db,
+                    run_id=run.id,
+                    bundle=bundle,
+                    backend=selected_backend,
+                )
+        except ObjectStorageError as exc:
+            db.rollback()
+            _record_orphan_if_unreferenced(
+                db,
+                bundle_key,
+                origin="inference_bundle_rollback",
+                error=exc,
+            )
+            raise ConflictError(str(exc)) from exc
+        except Exception as exc:
+            db.rollback()
+            _record_orphan_if_unreferenced(
+                db,
+                bundle_key,
+                origin="inference_bundle_rollback",
+                error=exc,
+            )
+            raise
     elif run.status in service.OPEN_RUN_STATUSES:
         run = service.reconcile_inference_run(
             db,

@@ -459,7 +459,17 @@ def create_review_case(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _write(db, current_user, payload.project_id, module="learning")
+    _write(
+        db,
+        current_user,
+        payload.project_id,
+        module="learning",
+        related_user_ids=(
+            [payload.assigned_to_user_id]
+            if payload.assigned_to_user_id is not None
+            else ()
+        ),
+    )
     return service.create_review_case(db, payload)
 
 

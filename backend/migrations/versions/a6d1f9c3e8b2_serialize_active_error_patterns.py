@@ -11,7 +11,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 revision: str = "a6d1f9c3e8b2"
 down_revision: str | None = "82c4d6e8f1a3"
@@ -23,6 +23,8 @@ LABELED_INDEX = "uq_error_patterns_active_labeled"
 
 
 def _merge_active_duplicates() -> None:
+    if context.is_offline_mode():
+        return
     connection = op.get_bind()
     metadata = sa.MetaData()
     patterns = sa.Table("error_patterns", metadata, autoload_with=connection)

@@ -6,7 +6,12 @@ from al_medlit.guideline.schemas import GuidelineVersionCreate
 from al_medlit.project.models import Project
 
 
-def create_guideline_version(db: Session, data: GuidelineVersionCreate) -> GuidelineVersion:
+def create_guideline_version(
+    db: Session,
+    data: GuidelineVersionCreate,
+    *,
+    commit: bool = True,
+) -> GuidelineVersion:
     payload = data.model_dump()
     project = (
         db.query(Project)
@@ -30,8 +35,11 @@ def create_guideline_version(db: Session, data: GuidelineVersionCreate) -> Guide
 
     version = GuidelineVersion(**payload)
     db.add(version)
-    db.commit()
-    db.refresh(version)
+    if commit:
+        db.commit()
+        db.refresh(version)
+    else:
+        db.flush()
     return version
 
 

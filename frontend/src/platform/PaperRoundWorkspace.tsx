@@ -3,6 +3,7 @@ import LoadingState from "@/components/LoadingState";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ANNOTATION_LABEL_COLORS } from "@/lib/annotationPalette";
+import { createTextOffsetMap } from "@/lib/textOffsets";
 import type * as legacyApi from "@/api/client";
 import { useSearchState } from "@/hooks/useSearchState";
 import AnnotatorWorkspace from "@/pages/AnnotatorWorkspace";
@@ -133,8 +134,21 @@ export function projectPaperRoundWork(rounds: LoadedPaperRound[], userId: number
       const type = paperRoundAnnotationType(round.context)!;
       if (type === "doc_label" && typeof latest.output !== "string") throw new Error("This classification decision does not contain a single label.");
       const outputs = type === "doc_label" ? [{ label: latest.output as string, start: null, end: null }] : entitiesOf(latest.output);
+      const offsets = type === "entity" ? createTextOffsetMap(document.text) : null;
       outputs.forEach((output, index) => {
-        if (typeof output.label !== "string" || (type === "entity" && (!Number.isInteger(output.start) || !Number.isInteger(output.end) || output.start === null || output.end === null || output.start < 0 || output.end <= output.start || output.end > document.text.length))) throw new Error("This saved entity decision contains invalid offsets for the pinned paper text.");
+        if (
+          typeof output.label !== "string" ||
+          (type === "entity" &&
+            (!Number.isInteger(output.start) ||
+              !Number.isInteger(output.end) ||
+              output.start === null ||
+              output.end === null ||
+              output.start < 0 ||
+              output.end <= output.start ||
+              output.end > document.text.length ||
+              offsets?.toCodePoint(output.start) === null ||
+              offsets?.toCodePoint(output.end) === null))
+        ) throw new Error("This saved entity decision contains invalid offsets for the pinned paper text.");
         annotations.push({
         id: annotationId(item.id, index), project_id: round.context.project.id, document_id: document.id, annotation_type: type,
         label: output.label, start_offset: output.start, end_offset: output.end,
@@ -193,7 +207,17 @@ export function createPaperRoundAnnotationApi(options: {
     return decision;
   };
   const validateEntity = (entity: EntityOutput, document: Document, round: LoadedPaperRound) => {
-    if (!Number.isInteger(entity.start) || !Number.isInteger(entity.end) || entity.start < 0 || entity.end <= entity.start || entity.end > document.text.length || !entity.label.trim()) throw new Error("Select a valid span in this paper and choose an entity label.");
+    const offsets = createTextOffsetMap(document.text);
+    if (
+      !Number.isInteger(entity.start) ||
+      !Number.isInteger(entity.end) ||
+      entity.start < 0 ||
+      entity.end <= entity.start ||
+      entity.end > document.text.length ||
+      offsets.toCodePoint(entity.start) === null ||
+      offsets.toCodePoint(entity.end) === null ||
+      !entity.label.trim()
+    ) throw new Error("Select a valid span in this paper and choose an entity label.");
     const labels = taskLabels(round.context);
     if (labels.length && !labels.includes(entity.label)) throw new Error("Choose an entity label configured for this task.");
   };

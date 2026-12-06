@@ -13,7 +13,7 @@ from al_medlit.annotation.types import (
 from al_medlit.evidence.schemas import EvidenceBlockPayloadV1, EvidenceBlockRead
 
 
-class AnnotationCreate(BaseModel):
+class AnnotationBase(BaseModel):
     project_id: int
     document_id: int
     annotation_type: AnnotationType
@@ -34,6 +34,14 @@ class AnnotationCreate(BaseModel):
     evidence: dict = Field(default_factory=dict)
     attributes: dict = Field(default_factory=dict)
     evidence_block: EvidenceBlockPayloadV1 | None = None
+
+
+class AnnotationCreate(AnnotationBase):
+    project_id: int = Field(ge=1)
+    document_id: int = Field(ge=1)
+    label: str = Field(min_length=1, max_length=120)
+    annotator_id: str | None = Field(default=None, min_length=1, max_length=120)
+    model_checkpoint_id: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class AnnotationUpdate(BaseModel):
@@ -60,7 +68,7 @@ class AnnotationUpdate(BaseModel):
         return self
 
 
-class AnnotationRead(AnnotationCreate):
+class AnnotationRead(AnnotationBase):
     id: int
     created_at: datetime
     updated_at: datetime
@@ -88,7 +96,7 @@ class EvidenceCommandSummary(BaseModel):
     created_at: datetime
 
 
-class AnnotationCorrectionCreate(BaseModel):
+class AnnotationCorrectionBase(BaseModel):
     project_id: int
     document_id: int
     original_annotation_id: int | None = None
@@ -100,7 +108,16 @@ class AnnotationCorrectionCreate(BaseModel):
     metadata_: dict = Field(default_factory=dict)
 
 
-class AnnotationCorrectionRead(AnnotationCorrectionCreate):
+class AnnotationCorrectionCreate(AnnotationCorrectionBase):
+    project_id: int = Field(ge=1)
+    document_id: int = Field(ge=1)
+    original_annotation_id: int | None = Field(default=None, ge=1)
+    corrected_annotation_id: int | None = Field(default=None, ge=1)
+    correction_note: str | None = Field(default=None, max_length=10_000)
+    error_type: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class AnnotationCorrectionRead(AnnotationCorrectionBase):
     id: int
     created_by_user_id: int | None = None
 

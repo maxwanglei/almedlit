@@ -271,18 +271,32 @@ class SklearnTfidfTrainer:
                 raise ValidationError("Regression targets must be finite numbers")
             return {"type": "regression", "value": "number"}
         if any(
-            isinstance(target, (list, tuple, dict, set))
+            target is None
+            or isinstance(target, (bool, list, tuple, dict, set))
+            or (isinstance(target, float) and not math.isfinite(target))
+            or (isinstance(target, str) and not target.strip())
+            or not isinstance(target, (str, int, float))
             for target in all_targets
         ):
             raise ValidationError(
-                "Single-label classification targets must be scalar values"
+                "Single-label classification targets must be non-empty scalar values"
             )
-        if len(set(train_targets)) < 2:
+        if len({type(target) for target in all_targets}) > 1:
+            raise ValidationError(
+                "Single-label classification targets must have a consistent scalar type"
+            )
+        if len({str(target) for target in train_targets}) < 2:
             raise ValidationError("Classification training requires at least two classes")
         if declared_vocabulary and any(
             str(value) not in declared_vocabulary for value in all_targets
         ):
             raise ValidationError("Classification labels fall outside the declared vocabulary")
+        if not declared_vocabulary:
+            unseen_validation = {str(value) for value in validation_targets} - {
+                str(value) for value in train_targets
+            }
+            if unseen_validation:
+                raise ValidationError("Validation targets contain unseen classes")
         return {"type": "classification", "encoding": "class_label"}
 
     @staticmethod

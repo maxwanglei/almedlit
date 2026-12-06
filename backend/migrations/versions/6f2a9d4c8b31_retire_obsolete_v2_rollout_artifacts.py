@@ -7,7 +7,7 @@ Create Date: 2026-07-30 00:30:00.000000
 
 from typing import Sequence
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision: str = "6f2a9d4c8b31"
@@ -20,6 +20,8 @@ ROLLOUT_COLUMN = "platform_v2_enabled"
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        return
     connection = op.get_bind()
     inspector = sa.inspect(connection)
     tables = set(inspector.get_table_names())

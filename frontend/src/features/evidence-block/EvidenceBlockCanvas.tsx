@@ -1,3 +1,4 @@
+import ConfirmDialog from "@/components/ConfirmDialog";
 import { NativeInput, NativeSelect } from "@/components/NativeField";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -270,6 +271,13 @@ function preferredTargetVersionId(
   return options[0]?.versionId ?? null;
 }
 
+function sameLabelSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const leftSorted = [...left].sort();
+  const rightSorted = [...right].sort();
+  return leftSorted.every((item, index) => item === rightSorted[index]);
+}
+
 function annotationRange(annotation: Annotation): { startOrdinal: number; endOrdinal: number } | null {
   const block = annotation.evidence_block;
   return block?.start_sentence_ordinal === undefined || block.end_sentence_ordinal === undefined
@@ -362,6 +370,7 @@ export default function EvidenceBlockCanvas({
   const [predictionMessage, setPredictionMessage] = useState<string | null>(null);
   const [commands, setCommands] = useState<EvidenceCommandSummary[]>([]);
   const [commandLoading, setCommandLoading] = useState(false);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<(() => void) | null>(null);
   const loadGeneration = useRef(0);
   const predictionLoadGeneration = useRef(0);
   const commandLoadGeneration = useRef(0);
@@ -705,7 +714,49 @@ export default function EvidenceBlockCanvas({
       selectedBlock.status !== "gold" &&
       !selectedBlock.evidence_block?.locked,
   );
+  const boundsDirty = Boolean(
+    selectedBlock &&
+      selectedBlockEditable &&
+      selection &&
+      (selection.startOrdinal !== selectedBlock.evidence_block?.start_sentence_ordinal ||
+        selection.endOrdinal !== selectedBlock.evidence_block?.end_sentence_ordinal),
+  );
+  const metadataDirty = Boolean(
+    selectedBlock &&
+      selectedBlockEditable &&
+      (note !== (selectedBlock.evidence_block?.note ?? "") ||
+        !sameLabelSet(labels, selectedBlock.evidence_block?.labels ?? [])),
+  );
+  const blockEditDirty = boundsDirty || metadataDirty;
   const editorReadOnly = !assignmentEditable || Boolean(selectedBlock && !selectedBlockEditable);
+
+  useEffect(() => {
+    if (!blockEditDirty) {
+      setPendingDiscardAction(null);
+    }
+  }, [blockEditDirty]);
+
+  useEffect(() => {
+    setPendingDiscardAction(null);
+  }, [document.id]);
+
+  useEffect(() => {
+    if (!blockEditDirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [blockEditDirty]);
+
+  function guardDirtyBlockSwitch(nextAction: () => void): void {
+    if (!blockEditDirty) {
+      nextAction();
+      return;
+    }
+    setPendingDiscardAction(() => nextAction);
+  }
   const selectedSentences = useMemo(
     () =>
       selection
@@ -817,7 +868,11 @@ export default function EvidenceBlockCanvas({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (busy || commandLoading || window.document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
+      if (
+        busy ||
+        commandLoading ||
+        window.document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]')
+      ) return;
       if (eventShortcut(event) === settings.keyboard_shortcuts.cancel) {
         clearSelection();
         selectAnnotation(null);
@@ -1114,27 +1169,42 @@ export default function EvidenceBlockCanvas({
   }
 
   function choosePrediction(prediction: EvidenceCandidatePrediction): void {
-    setSelectionIntent("block");
-    setSelectedPredictionId(prediction.id);
-    selectAnnotation(null);
-    setSelection(
-      prediction.start_sentence_id,
-      prediction.end_sentence_id,
-      prediction.start_sentence_ordinal,
-      prediction.end_sentence_ordinal,
-    );
+    guardDirtyBlockSwitch(() => {
+      setSelectionIntent("block");
+      setSelectedPredictionId(prediction.id);
+      selectAnnotation(null);
+      setSelection(
+        prediction.start_sentence_id,
+        prediction.end_sentence_id,
+        prediction.start_sentence_ordinal,
+        prediction.end_sentence_ordinal,
+      );
+    });
   }
 
   function changeSelectionIntent(intent: "block" | "review"): void {
-    setSelectionIntent(intent);
+    if (intent === selectionIntent) return;
+    const apply = (): void => {
+      setSelectionIntent(intent);
+      if (intent === "review") {
+        selectAnnotation(null);
+        setLabels([]);
+        setNote("");
+      }
+    };
     if (intent === "review") {
-      selectAnnotation(null);
-      setLabels([]);
-      setNote("");
+      guardDirtyBlockSwitch(apply);
+      return;
     }
+    apply();
   }
 
   function handleWorkbenchShortcut(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (
+      window.document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]')
+    ) {
+      return;
+    }
     const shortcut = eventShortcut(event);
     const shortcuts = settings.keyboard_shortcuts;
     if (shortcut === shortcuts.cancel) {
@@ -1219,16 +1289,18 @@ export default function EvidenceBlockCanvas({
             value={selectedTargetVersionId ?? ""}
             onChange={(event) => {
               const nextTargetVersionId = Number(event.target.value);
-              setSelectedTargetVersionId(nextTargetVersionId);
-              if (selectedAssignmentId !== undefined) {
-                onActiveAssignmentChange?.(
-                  preferredAssignment(documentAssignments.filter(
-                    (assignment) => assignment.target_version_id === nextTargetVersionId,
-                  )) ?? preferredAssignment(documentAssignments.filter(
-                    (assignment) => assignment.target_version_id == null,
-                  )),
-                );
-              }
+              guardDirtyBlockSwitch(() => {
+                setSelectedTargetVersionId(nextTargetVersionId);
+                if (selectedAssignmentId !== undefined) {
+                  onActiveAssignmentChange?.(
+                    preferredAssignment(documentAssignments.filter(
+                      (assignment) => assignment.target_version_id === nextTargetVersionId,
+                    )) ?? preferredAssignment(documentAssignments.filter(
+                      (assignment) => assignment.target_version_id == null,
+                    )),
+                  );
+                }
+              });
             }}
             disabled={busy || options.length === 0}
           >
@@ -1388,7 +1460,7 @@ export default function EvidenceBlockCanvas({
           Contract end
         </button>
         <button type="button" onClick={() => void updateBlockBounds()} disabled={!assignmentEditable || busy || !selection || selectionIntent !== "block" || !selectedBlockEditable}>
-          Apply bounds
+          {metadataDirty && !boundsDirty ? "Save changes" : "Apply bounds"}
         </button>
         <button
           type="button"
@@ -1433,10 +1505,12 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => {
-            clearSelection();
-            selectAnnotation(null);
-            setLabels([]);
-            setNote("");
+            guardDirtyBlockSwitch(() => {
+              clearSelection();
+              selectAnnotation(null);
+              setLabels([]);
+              setNote("");
+            });
           }}
           disabled={!selection && !selectedBlock}
         >
@@ -1637,16 +1711,23 @@ export default function EvidenceBlockCanvas({
                 <button
                   type="button"
                   onClick={() => {
-                    setSelectionIntent("block");
-                    selectAnnotation(annotation.id);
-                    setSelection(
-                      block.start_sentence_id,
-                      block.end_sentence_id,
-                      block.start_sentence_ordinal ?? 0,
-                      block.end_sentence_ordinal ?? 0,
-                    );
-                    setLabels(block.labels);
-                    setNote(block.note ?? "");
+                    const selectBlock = (): void => {
+                      setSelectionIntent("block");
+                      selectAnnotation(annotation.id);
+                      setSelection(
+                        block.start_sentence_id,
+                        block.end_sentence_id,
+                        block.start_sentence_ordinal ?? 0,
+                        block.end_sentence_ordinal ?? 0,
+                      );
+                      setLabels(block.labels);
+                      setNote(block.note ?? "");
+                    };
+                    if (annotation.id === selectedAnnotationId) {
+                      selectBlock();
+                      return;
+                    }
+                    guardDirtyBlockSwitch(selectBlock);
                   }}
                 >
                   <strong>
@@ -1677,6 +1758,19 @@ export default function EvidenceBlockCanvas({
           </div>
         </aside>
       </div>
+      <ConfirmDialog
+        open={pendingDiscardAction !== null}
+        title="Discard unsaved block changes?"
+        description="Switching away from this evidence block will discard your unsaved label, note, or boundary edits."
+        confirmLabel="Discard changes"
+        destructive
+        onCancel={() => setPendingDiscardAction(null)}
+        onConfirm={() => {
+          const action = pendingDiscardAction;
+          setPendingDiscardAction(null);
+          action?.();
+        }}
+      />
     </div>
   );
 }

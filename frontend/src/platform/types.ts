@@ -99,6 +99,7 @@ export interface SplitMap extends VersionedResource {
   seed: number;
   group_key_field: string | null;
   assignments: Record<string, "pool" | "train" | "validation" | "test">;
+  split_counts?: Record<string, number>;
   protected_splits: string[];
   content_hash: string;
 }

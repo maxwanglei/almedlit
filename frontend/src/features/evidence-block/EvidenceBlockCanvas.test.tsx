@@ -979,4 +979,42 @@ describe("EvidenceBlockCanvas", () => {
     expect(screen.getByText("Useful")).toBeTruthy();
     expect(screen.queryByText("Bob only")).toBeNull();
   });
+
+  it("guards unsaved block edits with a confirmation dialog and pauses shortcuts while open", async () => {
+    const user = userEvent.setup();
+    const first = annotation(901);
+    const second: Annotation = {
+      ...annotation(902),
+      start_offset: 31,
+      end_offset: 44,
+      text_span: "Gamma result.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 703,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 2,
+        end_sentence_ordinal: 2,
+        note: "Second block",
+      },
+    };
+
+    renderCanvas(ASSIGNMENT, [first, second]);
+
+    await user.click(await screen.findByRole("button", { name: /Sentences 1–2/ }));
+    const noteInput = screen.getByLabelText<HTMLTextAreaElement>("Note");
+    await user.clear(noteInput);
+    await user.type(noteInput, "Unsaved note edit");
+
+    await user.click(screen.getByRole("button", { name: /Sentences 3–3/ }));
+    const alertDialog = await screen.findByRole("alertdialog");
+    expect(alertDialog.textContent).toContain("Discard unsaved block changes?");
+
+    fireEvent.keyDown(window, { key: "Backspace" });
+    expect(api.deleteAnnotation).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Note").value).toBe("Second block");
+  });
 });

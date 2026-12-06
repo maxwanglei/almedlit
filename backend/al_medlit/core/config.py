@@ -3,9 +3,9 @@ import tempfile
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy.engine.url import make_url
+from sqlalchemy.engine.url import URL, make_url
 
 DEFAULT_JWT_SECRET = "change-me-in-production-change-me"
 DEFAULT_BOOTSTRAP_ADMIN_PASSWORD = "change-me-now"
@@ -102,6 +102,32 @@ class Settings(BaseSettings):
     ncbi_eutils_base: str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
     ncbi_idconv_base: str = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
     ncbi_request_timeout: float = 30.0
+
+    @model_validator(mode="after")
+    def _apply_postgres_env_database_url(self) -> "Settings":
+        explicit_url = os.environ.get("AL_MEDLIT_DATABASE_URL", "").strip()
+        if explicit_url:
+            return self
+        if "database_url" in self.model_fields_set and self.database_url.strip():
+            return self
+        postgres_keys = (
+            "POSTGRES_USER",
+            "POSTGRES_PASSWORD",
+            "POSTGRES_HOST",
+            "POSTGRES_PORT",
+            "POSTGRES_DB",
+        )
+        if any(key in os.environ for key in postgres_keys):
+            port_raw = os.environ.get("POSTGRES_PORT", "5432").strip() or "5432"
+            self.database_url = URL.create(
+                "postgresql+psycopg2",
+                username=os.environ.get("POSTGRES_USER", "al_medlit") or "al_medlit",
+                password=os.environ.get("POSTGRES_PASSWORD", ""),
+                host=os.environ.get("POSTGRES_HOST", "localhost") or "localhost",
+                port=int(port_raw),
+                database=os.environ.get("POSTGRES_DB", "al_medlit") or "al_medlit",
+            ).render_as_string(hide_password=False)
+        return self
 
     def validate_runtime_secrets(self) -> None:
         if not self.jwt_secret.strip() or self.jwt_secret == DEFAULT_JWT_SECRET:

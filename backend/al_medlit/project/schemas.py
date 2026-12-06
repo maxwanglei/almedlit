@@ -172,12 +172,13 @@ class ProjectTaskBase(BaseModel):
 
 
 class ProjectTaskCreate(ProjectTaskBase):
-    pass
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=10_000)
 
 
 class ProjectTaskUpdate(BaseModel):
-    display_name: str | None = None
-    description: str | None = None
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=10_000)
     enabled: bool | None = None
     sort_order: int | None = None
     labels: list[LabelDef] | None = None
@@ -190,6 +191,13 @@ class ProjectTaskUpdate(BaseModel):
             return value
         return validate_relation_constraint_settings(value)
 
+    @model_validator(mode="after")
+    def reject_null_for_non_nullable_fields(self) -> "ProjectTaskUpdate":
+        for field in ("display_name", "enabled", "sort_order", "labels", "settings"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
+
 
 class ProjectTaskRead(ProjectTaskBase):
     id: int
@@ -199,7 +207,7 @@ class ProjectTaskRead(ProjectTaskBase):
     model_config = {"from_attributes": True}
 
 
-class TaskAssignmentCreate(BaseModel):
+class TaskAssignmentBase(BaseModel):
     task_id: int
     document_id: int
     assignee_user_id: int | None = None
@@ -214,13 +222,26 @@ class TaskAssignmentCreate(BaseModel):
     metadata_: dict = Field(default_factory=dict)
 
 
+class TaskAssignmentCreate(TaskAssignmentBase):
+    task_id: int = Field(ge=1)
+    document_id: int = Field(ge=1)
+    assignee_user_id: int | None = Field(default=None, ge=1)
+    annotator_id: str | None = Field(default=None, min_length=1, max_length=120)
+    target_version_id: int | None = Field(default=None, ge=1)
+    structure_version_id: int | None = Field(default=None, ge=1)
+    guideline_version_id: int | None = Field(default=None, ge=1)
+    assigned_by_user_id: int | None = Field(default=None, ge=1)
+    assigned_by: str | None = Field(default=None, min_length=1, max_length=120)
+    notes: str | None = Field(default=None, max_length=10_000)
+
+
 class TaskAssignmentUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    assignee_user_id: int | None = None
-    annotator_id: str | None = None
+    assignee_user_id: int | None = Field(default=None, ge=1)
+    annotator_id: str | None = Field(default=None, min_length=1, max_length=120)
     status: TaskAssignmentStatus | None = None
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=10_000)
     metadata_: dict | None = None
 
     @model_validator(mode="after")
@@ -231,7 +252,7 @@ class TaskAssignmentUpdate(BaseModel):
         return self
 
 
-class TaskAssignmentRead(TaskAssignmentCreate):
+class TaskAssignmentRead(TaskAssignmentBase):
     id: int
     project_id: int
     assignee_user_id: int
@@ -276,7 +297,7 @@ class ProjectProgressRead(StatusCount):
     by_target: list[TargetProgress] = Field(default_factory=list)
 
 
-class ProjectCreate(BaseModel):
+class ProjectBase(BaseModel):
     name: str
     description: str | None = None
     annotation_schema: LabelSet = Field(default_factory=LabelSet)
@@ -286,14 +307,27 @@ class ProjectCreate(BaseModel):
     workspace_id: int | None = None
 
 
+class ProjectCreate(ProjectBase):
+    name: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=10_000)
+    workspace_id: int | None = Field(default=None, ge=1)
+
+
 class ProjectUpdate(BaseModel):
-    name: str | None = None
-    description: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=10_000)
     annotation_validation_mode: AnnotationValidationMode | None = None
     settings: dict | None = None
 
+    @model_validator(mode="after")
+    def reject_null_for_non_nullable_fields(self) -> "ProjectUpdate":
+        for field in ("name", "annotation_validation_mode", "settings"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
 
-class ProjectRead(ProjectCreate):
+
+class ProjectRead(ProjectBase):
     id: int
     tasks: list[ProjectTaskRead] = Field(default_factory=list)
     workflow_task_count: int = 0

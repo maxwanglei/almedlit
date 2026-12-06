@@ -4,7 +4,11 @@ from sqlalchemy.orm import Session
 from al_medlit.annotation.models import AnnotationCorrection
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
-from al_medlit.auth.tenancy import assert_document_resource_access, assert_project_member
+from al_medlit.auth.tenancy import (
+    assert_document_resource_access,
+    assert_project_member,
+    lock_project_member_for_mutation,
+)
 from al_medlit.co_learning.error_guideline_learning import service
 from al_medlit.co_learning.error_guideline_learning.models import (
     ErrorPattern,
@@ -44,6 +48,15 @@ def _enforce_project_access_and_capability(
     enforce_capability(db, project_id=project_id, key="co_learning")
 
 
+def _lock_project_access_and_capability(
+    db: Session,
+    current_user: User,
+    project_id: int,
+) -> None:
+    lock_project_member_for_mutation(db, current_user, project_id, min_role="manager")
+    enforce_capability(db, project_id=project_id, key="co_learning")
+
+
 def _require_error_pattern(db: Session, pattern_id: int) -> ErrorPattern:
     pattern = db.get(ErrorPattern, pattern_id)
     if pattern is None:
@@ -74,7 +87,7 @@ def create_error_pattern(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _enforce_project_access_and_capability(db, current_user, payload.project_id)
+    _lock_project_access_and_capability(db, current_user, payload.project_id)
     return service.create_error_pattern(db, payload)
 
 
@@ -98,7 +111,10 @@ def create_pattern_from_correction(
     correction = db.get(AnnotationCorrection, correction_id)
     if not correction:
         raise HTTPException(status_code=404, detail="Correction not found")
-    _enforce_project_access_and_capability(db, current_user, correction.project_id)
+    _lock_project_access_and_capability(db, current_user, correction.project_id)
+    correction = db.get(AnnotationCorrection, correction_id)
+    if not correction:
+        raise HTTPException(status_code=404, detail="Correction not found")
     assert_document_resource_access(
         db,
         current_user,
@@ -117,7 +133,7 @@ def draft_guideline_atom(
     db: Session = Depends(get_db),
 ):
     pattern = _require_error_pattern(db, pattern_id)
-    _enforce_project_access_and_capability(db, current_user, pattern.project_id)
+    _lock_project_access_and_capability(db, current_user, pattern.project_id)
     try:
         return service.draft_guideline_atom(
             db,
@@ -148,7 +164,7 @@ def approve_guideline_atom(
     db: Session = Depends(get_db),
 ):
     atom = _require_guideline_atom(db, atom_id)
-    _enforce_project_access_and_capability(db, current_user, atom.project_id)
+    _lock_project_access_and_capability(db, current_user, atom.project_id)
     try:
         return service.approve_guideline_atom(db, atom_id, current_user.username)
     except ValueError as exc:
@@ -161,7 +177,7 @@ def create_training_action(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _enforce_project_access_and_capability(db, current_user, payload.project_id)
+    _lock_project_access_and_capability(db, current_user, payload.project_id)
     if payload.error_pattern_id is not None:
         pattern = _require_error_pattern(db, payload.error_pattern_id)
         _assert_same_project(
@@ -206,10 +222,17 @@ def create_micro_question_template(
                 field_name="guideline_atom_id",
             )
     if payload.project_id is None:
-        if not current_user.is_superuser:
+        locked_user = (
+            db.query(User)
+            .filter(User.id == current_user.id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if locked_user is None or not locked_user.is_active or not locked_user.is_superuser:
             raise ForbiddenError("Only superusers can create global micro-question templates")
     else:
-        _enforce_project_access_and_capability(db, current_user, payload.project_id)
+        _lock_project_access_and_capability(db, current_user, payload.project_id)
     return service.create_micro_question_template(db, payload)
 
 

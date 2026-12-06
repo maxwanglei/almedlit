@@ -89,7 +89,7 @@ def get_annotation_workbench(
     assignments = [
         assignment
         for assignment in assignments
-        if assignment.task_id in visible_task_ids
+        if assignment.task_id in visible_task_ids and assignment.status != "withdrawn"
     ]
     pinned_guideline_ids = {
         assignment.guideline_version_id

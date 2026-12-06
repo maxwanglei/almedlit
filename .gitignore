@@ -62,10 +62,10 @@ Thumbs.db
 #Temporary documents
 docs/
 
-# Local-only until final
-README.md
-.vscode/
-.idea/
+# Local-only scratch notes and IDE settings
+CLAUDE.md
+AGENTS.md
+GEMINI.md
 
 frontend/node_modules/
 frontend/dist/
@@ -79,7 +79,6 @@ design_handoff_manager_console/
 PROJECT.md
 .devcontainer/
 .azure/
-*.md
 
 # Keep local investigation artifacts out of source control.
 .audit/*

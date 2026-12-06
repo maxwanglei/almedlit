@@ -105,7 +105,14 @@ export default function DataScreen({
             const references = Array.isArray(version.preparation_manifest?.sources) ? version.preparation_manifest.sources as Array<Record<string, unknown>> : [{ dataset_version_id: version.dataset_version_id }];
             const sourceVersion = data.datasetVersions.find((item) => item.id === version.dataset_version_id);
             const split = data.splitMaps.find((item) => item.id === version.split_map_id);
-            const splitCounts = preview?.split_counts ?? Object.values(split?.assignments ?? {}).reduce<Record<string, number>>((counts, value) => ({ ...counts, [value]: (counts[value] ?? 0) + 1 }), {});
+            const splitCounts =
+              preview?.split_counts ??
+              (split?.split_counts && Object.keys(split.split_counts).length > 0
+                ? split.split_counts
+                : Object.values(split?.assignments ?? {}).reduce<Record<string, number>>(
+                    (counts, value) => ({ ...counts, [value]: (counts[value] ?? 0) + 1 }),
+                    {},
+                  ));
             return <tr key={version.id}>
             <td><strong>{version.name}</strong></td><td>v{version.version_number ?? 1}</td>
             <td>{data.taskDefinitions.find((task) => task.id === data.taskVersions.find((item) => item.id === version.task_version_id)?.task_definition_id)?.name ?? `Task ${version.task_version_id}`}</td>

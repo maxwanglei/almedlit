@@ -133,8 +133,17 @@ class SSHSlurmConfig:
     module_prelude: tuple[str, ...] = field(default_factory=tuple)
     command_timeout_seconds: float = 60
     transfer_timeout_seconds: float = 900
+    worker_image_digest: str | None = None
 
     def __post_init__(self) -> None:
+        if self.worker_image_digest is not None:
+            normalized_digest = self.worker_image_digest.strip()
+            if normalized_digest.lower().startswith("sha256:"):
+                normalized_digest = normalized_digest[7:]
+            normalized_digest = normalized_digest.lower()
+            if _SHA256.fullmatch(normalized_digest) is None:
+                raise ComputeBackendError("Invalid worker image digest")
+            object.__setattr__(self, "worker_image_digest", normalized_digest)
         for value in (self.command_timeout_seconds, self.transfer_timeout_seconds):
             if not math.isfinite(value) or value <= 0:
                 raise ComputeBackendError("SSH timeouts must be positive finite seconds")
@@ -837,8 +846,19 @@ class SSHSlurmComputeBackend:
             *self.config.module_prelude,
             f"module load {shlex.quote(self.config.apptainer_module)}",
             f"cd {shlex.quote(str(remote_directory))}",
-            shlex.join(command),
         ]
+        if self.config.worker_image_digest is not None:
+            digest_hex = self.config.worker_image_digest
+            body.extend(
+                (
+                    f"printf '%s  %s\\n' {shlex.quote(digest_hex)} "
+                    f"{shlex.quote(str(self.config.apptainer_image))} | sha256sum -c -",
+                    "export "
+                    "APPTAINERENV_AL_MEDLIT_WORKER_IMAGE_DIGEST="
+                    f"{shlex.quote(f'sha256:{digest_hex}')}",
+                )
+            )
+        body.append(shlex.join(command))
         return "\n".join((*directives, "", *body, ""))
 
     def _ssh_options(self) -> tuple[str, ...]:

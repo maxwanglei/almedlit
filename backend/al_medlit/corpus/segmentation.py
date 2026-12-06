@@ -205,8 +205,27 @@ def _valid_jats_blocks(
             or start < previous_end
         ):
             return []
+        section_path = raw.get("section_path", [])
+        if not isinstance(section_path, list) or not all(
+            isinstance(part, str) for part in section_path
+        ):
+            return []
+        section_title = raw.get("section_title")
+        if section_title is not None and not isinstance(section_title, str):
+            return []
+        section_kind = raw.get("section_kind")
+        if section_kind is not None and not isinstance(section_kind, str):
+            return []
+        trimmed_start, trimmed_end = _trim_span(text, start, end)
+        if trimmed_start >= trimmed_end:
+            return []
+        if not _sentence_spans_in_range(text, start, end):
+            return []
         expected_hash = raw.get("text_hash")
-        if expected_hash and expected_hash != text_sha256(text[start:end]):
+        if expected_hash is not None and (
+            not isinstance(expected_hash, str)
+            or expected_hash != text_sha256(text[start:end])
+        ):
             return []
         blocks.append(raw)
         previous_end = end

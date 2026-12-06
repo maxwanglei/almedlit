@@ -19,6 +19,19 @@ from al_medlit.workspace.models import WorkspaceMember
 router = APIRouter(prefix="/workspaces", tags=["artifact-quotas"])
 
 
+def _lock_active_quota_actor(db: Session, user_id: int) -> User:
+    actor = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if actor is None or not actor.is_active:
+        raise ForbiddenError("Workspace mutation actor is not active")
+    return actor
+
+
 def _snapshot(db: Session, workspace_id: int) -> WorkspaceArtifactQuotaRead:
     return WorkspaceArtifactQuotaRead.model_validate(
         quota.workspace_artifact_quota_snapshot(
@@ -51,6 +64,7 @@ def update_workspace_artifact_quota(
     manager: WorkspaceMember = Depends(require_role("manager")),
     db: Session = Depends(get_db),
 ):
+    actor = _lock_active_quota_actor(db, manager.user_id)
     workspace_service.lock_workspace_for_update(db, workspace_id)
     workspace_service.require_actor_role_after_workspace_lock(
         db,
@@ -62,12 +76,11 @@ def update_workspace_artifact_quota(
         db,
         workspace_id=workspace_id,
     )
-    actor = db.get(User, manager.user_id)
     if (
         "limit_bytes" in payload.model_fields_set
         and current.limit_bytes is not None
         and (payload.limit_bytes is None or payload.limit_bytes > current.limit_bytes)
-        and (actor is None or not actor.is_superuser)
+        and not actor.is_superuser
     ):
         raise ForbiddenError("Only instance administrators can increase storage allocations")
     quota.set_workspace_artifact_quota(
@@ -113,6 +126,7 @@ def release_artifact_reservation(
     manager: WorkspaceMember = Depends(require_role("manager")),
     db: Session = Depends(get_db),
 ):
+    _lock_active_quota_actor(db, manager.user_id)
     workspace_service.lock_workspace_for_update(db, workspace_id)
     workspace_service.require_actor_role_after_workspace_lock(
         db,
@@ -142,6 +156,7 @@ def expire_artifact_reservations(
     manager: WorkspaceMember = Depends(require_role("manager")),
     db: Session = Depends(get_db),
 ):
+    _lock_active_quota_actor(db, manager.user_id)
     workspace_service.lock_workspace_for_update(db, workspace_id)
     workspace_service.require_actor_role_after_workspace_lock(
         db,

@@ -20,10 +20,12 @@ from al_medlit.workspace.dependencies import ROLE_RANK
 ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT = ROOT / "frontend/e2e/fixtures/backendContract.json"
 PATHS = (
+    "/api/datasets/split-maps",
     "/api/projects",
     "/api/projects/my-work",
     "/api/projects/{project_id}",
     "/api/projects/{project_id}/datasets/annotation-progress",
+    "/api/projects/{project_id}/documents/{document_id}/evidence-adjudication",
     "/api/projects/{project_id}/prediction-runs",
     "/api/projects/{project_id}/prediction-runs/{run_id}",
     "/api/projects/{project_id}/prediction-runs/{run_id}/results",

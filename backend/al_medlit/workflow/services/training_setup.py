@@ -31,8 +31,6 @@ from .common import (
     _scoped,
 )
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -169,6 +167,8 @@ def ensure_trusted_training_recipe_version(
         db.add(recipe)
         db.flush()
 
+    from al_medlit.training.evaluators import evaluator_plugins
+
     version_data = schemas.TrainingRecipeVersionCreate(
         project_id=project_id,
         training_recipe_id=recipe.id,
@@ -179,7 +179,11 @@ def ensure_trusted_training_recipe_version(
         config_schema=descriptor.config_schema,
         default_config={},
         evaluation_defaults={
-            "splits": ["test"],
+            "splits": (
+                ["test"]
+                if evaluator_plugins.find_for_recipe(descriptor.key) is not None
+                else []
+            ),
             "selection_split": "validation",
         },
     )

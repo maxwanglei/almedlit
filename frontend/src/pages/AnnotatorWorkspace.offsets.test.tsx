@@ -356,6 +356,33 @@ describe("AnnotatorWorkspace legacy API Unicode offsets", () => {
     })));
     expect(within(sentenceBodies(container)[0]).getByRole("button", { name: "Disease: disease" })).toBeTruthy();
   });
+
+  it("snaps canonical surrogate-half DOM selections to complete Unicode code-point boundaries", async () => {
+    const text = "😀drug😀 responded.";
+    const { container } = render(<Harness canonical text={text} sentences={[[0, text.length]]} />);
+    const body = sentenceBodies(container)[0];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const node = walker.nextNode();
+    if (!node) throw new Error("Expected text node");
+    const range = document.createRange();
+    // Index 1 splits the leading astral emoji surrogate pair; index 7 splits the trailing one.
+    range.setStart(node, 1);
+    range.setEnd(node, 7);
+    Object.defineProperty(range, "getBoundingClientRect", {
+      value: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+    });
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(body);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Disease\s*D$/ }));
+    await waitFor(() => expect(mocks.createAnnotation).toHaveBeenCalled());
+    const payload = mocks.createAnnotation.mock.calls.at(-1)?.[0] as AnnotationCreate;
+    expect(payload.text_span).toBe("😀drug😀");
+    expect(payload.start_offset).toBe(0);
+    expect(payload.end_offset).toBe(8);
+    expect(Array.from(payload.text_span ?? "").join("")).toBe(payload.text_span);
+  });
 });
 
 it.each([{ ctrlKey: true }, { metaKey: true }])("preserves the browser copy shortcut with a pending C label selection (%j)", (modifier) => {

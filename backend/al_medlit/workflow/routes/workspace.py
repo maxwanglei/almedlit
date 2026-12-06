@@ -9,6 +9,7 @@ from al_medlit.core.database import get_db
 from al_medlit.workflow import schemas, service
 
 from .shared import (
+    _workspace_models_read,
     _workspace_training_read,
 )
 
@@ -87,7 +88,7 @@ def list_workspace_registered_models(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _workspace_training_read(db, current_user, workspace_id)
+    _workspace_models_read(db, current_user, workspace_id)
     items, next_cursor = service.list_workspace_registered_models(
         db,
         workspace_id=workspace_id,

@@ -80,7 +80,7 @@ export default function AnnotateScreen({
           canManage
             ? showingTasks
               ? onCreateTask
-              : onCreateRound
+              : () => onCreateRound()
             : undefined
         }
       />
@@ -183,7 +183,9 @@ export default function AnnotateScreen({
                       round.open_to_all_annotators ||
                       (currentUserId !== null &&
                         round.annotator_user_ids.includes(currentUserId));
-                    const canOpen = canManage || assigned;
+                    const canOpen =
+                      (round.status === "open" || round.status === "closed") &&
+                      (canManage || assigned);
                     return (
                     <tr key={round.id}>
                       <td data-label="Round" data-priority="identity">
@@ -236,7 +238,7 @@ export default function AnnotateScreen({
                 : "No annotation rounds have been assigned to this project."
             }
             actionLabel={canManage ? "Create round" : undefined}
-            onAction={canManage ? onCreateRound : undefined}
+            onAction={canManage ? () => onCreateRound() : undefined}
           />
         )}
       </PlatformSection> : null}

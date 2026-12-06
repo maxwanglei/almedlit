@@ -22,8 +22,6 @@ from .common import (
 )
 from .holdouts import lock_holdout_policy, protected_dataset_item_ids
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -1035,11 +1033,13 @@ def create_selection_set(
 
     protected_ids = protected_dataset_item_ids(db, selected_items, run.task_version_id)
     leaked = {item.stable_key for item in selected_items if item.id in protected_ids}
+    split_assignments: dict[str, str] = {}
     if run.split_map_id is not None:
         split_map = _scoped(db, models.SplitMap, run.split_map_id, data.project_id, "Split map")
+        split_assignments = dict(split_map.assignments or {})
         protected_splits = set(split_map.protected_splits)
         protected_keys = {
-            key for key, split in split_map.assignments.items() if split in protected_splits
+            key for key, split in split_assignments.items() if split in protected_splits
         }
         leaked.update(
             item.stable_key for item in selected_items if item.stable_key in protected_keys
@@ -1048,6 +1048,63 @@ def create_selection_set(
         raise ValidationError(
             "Protected evaluation items cannot enter active-learning selection: "
             + ", ".join(sorted(leaked)[:5])
+        )
+
+    reserved_ids = _unavailable_selection_item_ids(db, run, include_submitted=False)
+    reserved_keys = sorted(item.stable_key for item in selected_items if item.id in reserved_ids)
+    if reserved_keys:
+        raise ValidationError(
+            "Items currently reserved in open annotation rounds cannot be selected: "
+            + ", ".join(reserved_keys[:5])
+        )
+
+    eligibility_filter = run.eligibility_filter or {}
+    allowed_filter_keys = {
+        "include_stable_keys",
+        "exclude_stable_keys",
+        "include_group_keys",
+        "exclude_group_keys",
+        "splits",
+    }
+    unknown = set(eligibility_filter) - allowed_filter_keys
+    if unknown:
+        raise ValidationError(
+            "Unsupported selection eligibility filters: "
+            + ", ".join(sorted(str(key) for key in unknown))
+        )
+    include_stable = _filter_value_set(eligibility_filter, "include_stable_keys")
+    exclude_stable = _filter_value_set(eligibility_filter, "exclude_stable_keys") or set()
+    include_groups = _filter_value_set(eligibility_filter, "include_group_keys")
+    exclude_groups = _filter_value_set(eligibility_filter, "exclude_group_keys") or set()
+    allowed_splits = _filter_value_set(eligibility_filter, "splits")
+    if allowed_splits is not None and run.split_map_id is not None:
+        split_map = _scoped(db, models.SplitMap, run.split_map_id, data.project_id, "Split map")
+        if allowed_splits & set(split_map.protected_splits or []):
+            raise ValidationError(
+                "Protected splits cannot be requested by an active-learning selection"
+            )
+    ineligible_keys: list[str] = []
+    for item in selected_items:
+        split = split_assignments.get(item.stable_key)
+        if allowed_splits is not None and split not in allowed_splits:
+            ineligible_keys.append(item.stable_key)
+            continue
+        if include_stable is not None and item.stable_key not in include_stable:
+            ineligible_keys.append(item.stable_key)
+            continue
+        if item.stable_key in exclude_stable:
+            ineligible_keys.append(item.stable_key)
+            continue
+        if include_groups is not None and item.group_key not in include_groups:
+            ineligible_keys.append(item.stable_key)
+            continue
+        if item.group_key is not None and item.group_key in exclude_groups:
+            ineligible_keys.append(item.stable_key)
+            continue
+    if ineligible_keys:
+        raise ValidationError(
+            "Selected items violate the selection run eligibility filter: "
+            + ", ".join(sorted(ineligible_keys)[:5])
         )
 
     payloads = [item.model_dump() for item in sorted(data.items, key=lambda value: value.rank)]

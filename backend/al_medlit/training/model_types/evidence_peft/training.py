@@ -188,6 +188,7 @@ def train_peft_adapter(
             split="validation",
             training_dataset_hash=training_dataset_hash,
             validation_dataset_hash=validation_dataset_hash,
+            allow_invalid_fallback=True,
         )
         primary_value = validation["metrics"].get("macro_block_iou_f1_0_50")
         exact_value = validation["metrics"].get("macro_exact_block_f1")
@@ -244,6 +245,7 @@ def train_peft_adapter(
         split="test",
         training_dataset_hash=training_dataset_hash,
         validation_dataset_hash=validation_dataset_hash,
+        allow_invalid_fallback=True,
     )
     adapter_parameter_count = sum(parameter.numel() for parameter in parameters)
     trainable_parameter_count = sum(
@@ -349,8 +351,15 @@ def evaluate_peft_examples(
     split: str,
     training_dataset_hash: str,
     validation_dataset_hash: str | None,
+    allow_invalid_fallback: bool = False,
 ) -> tuple[dict, float]:
-    predictions, valid_count = predict_peft_examples(bundle, tokenizer, examples, config=config)
+    predictions, valid_count = predict_peft_examples(
+        bundle,
+        tokenizer,
+        examples,
+        config=config,
+        allow_invalid_fallback=allow_invalid_fallback,
+    )
     groups: dict[tuple[str, str], dict] = {}
     for example, predicted in zip(examples, predictions, strict=True):
         if example.gold_labels is None:
@@ -432,7 +441,7 @@ def evaluate_peft_examples(
         decoder_config={
             "kind": "structured_json_bio",
             "overlap": "majority_vote",
-            "invalid_output": "error",
+            "invalid_output": "all_O" if allow_invalid_fallback else "error",
         },
     )
     report = EvidenceBlockEvaluator().evaluate(
@@ -462,15 +471,21 @@ def predict_peft_examples(
     examples: Sequence[PeftEvidenceExample],
     *,
     config: EvidencePeftConfig,
+    allow_invalid_fallback: bool = False,
 ) -> tuple[tuple[tuple[str, ...], ...], int]:
     import torch
 
+    if not examples:
+        return (), 0
     model = bundle.model
     model.eval()
     predictions: list[tuple[str, ...]] = []
     valid_count = 0
     device = next(model.parameters()).device
     context_limit = _context_limit(config, tokenizer, model)
+    pad_token_id = (
+        tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    )
     with torch.no_grad():
         for example in examples:
             prompt_ids = _token_ids(tokenizer, example.prompt, add_special_tokens=True)
@@ -486,13 +501,16 @@ def predict_peft_examples(
                 attention_mask=attention_mask,
                 do_sample=False,
                 max_new_tokens=generation_budget,
-                pad_token_id=tokenizer.pad_token_id,
+                pad_token_id=pad_token_id,
                 eos_token_id=tokenizer.eos_token_id,
             )
             generated_ids = generated[0, len(prompt_ids) :].detach().to("cpu").tolist()
             decoded = tokenizer.decode(generated_ids, skip_special_tokens=True)
             labels = parse_evidence_completion(decoded, expected_count=len(example.sentences))
             if labels is None:
+                if allow_invalid_fallback:
+                    predictions.append(("O",) * len(example.sentences))
+                    continue
                 raise ValueError(
                     "Invalid PEFT structured output for document "
                     f"{example.document_id}, target {example.target_id}, "

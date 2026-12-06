@@ -17,5 +17,7 @@
   {"name":"annotator cannot audit all assignments", "role":"annotator", "preset":"annotate", "modules":null, "path":"/projects/{project}/assignments?scope=all", "status":403},
   {"name":"trainer cannot audit all progress", "role":"trainer", "preset":"annotate", "modules":null, "path":"/projects/{project}/progress?scope=all", "status":403},
   {"name":"second workspace role is annotator", "role":"manager", "preset":"full", "modules":null, "path":"/projects?workspace_id={other_workspace}", "status":403},
-  {"name":"unassigned My Work excludes project", "role":"trainer", "actorUserId":4, "preset":"annotate", "modules":null, "path":"/projects/my-work?workspace_id={workspace}", "status":200, "expected_body":[]}
+  {"name":"unassigned My Work excludes project", "role":"trainer", "actorUserId":4, "preset":"annotate", "modules":null, "path":"/projects/my-work?workspace_id={workspace}", "status":200, "expected_body":[]},
+  {"name":"inference-only workspace can list models", "role":"trainer", "preset":"custom", "overrides":["inference"], "modules":null, "path":"/workspaces/{workspace}/models", "status":200},
+  {"name":"annotate-only workspace cannot list models", "role":"trainer", "preset":"annotate", "modules":null, "path":"/workspaces/{workspace}/models", "status":403, "expected_body":{"detail":"None of the required capabilities are enabled for this workspace: training, inference, lineage"}}
 ]

@@ -37,8 +37,6 @@ from .workspace_training import (
     _workspace_projects_with_modules,
 )
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -992,14 +990,19 @@ def transition_annotation_round(
             (decision_id for submission in submissions for decision_id in submission.decision_ids),
             project_id, "Submitted annotation decision",
         )
-        submitted_item_ids = {decision.round_item_id for decision in submitted_decisions.values()}
+        human_decisions = [
+            decision
+            for decision in submitted_decisions.values()
+            if decision.decision_kind != "adjudication"
+        ]
+        submitted_item_ids = {decision.round_item_id for decision in human_decisions}
         if not submissions or submitted_item_ids != round_item_ids:
             raise ValidationError(
                 "A round can close only after finalized submissions cover every item"
             )
         for annotator_id in annotation_round.annotator_user_ids or []:
             submitted_ids = {
-                decision.round_item_id for decision in submitted_decisions.values()
+                decision.round_item_id for decision in human_decisions
                 if decision.annotator_user_id == annotator_id
             }
             if submitted_ids != round_item_ids:

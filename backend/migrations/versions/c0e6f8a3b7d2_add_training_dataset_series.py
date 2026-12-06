@@ -7,7 +7,7 @@ Revises: d9a3c5e1f742
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "c0e6f8a3b7d2"
@@ -67,40 +67,41 @@ def upgrade() -> None:
         )
         batch.create_check_constraint("ck_training_versions_positive_number", "version_number > 0")
 
-    bind = op.get_bind()
-    metadata = sa.MetaData()
-    versions = sa.Table("training_dataset_versions", metadata, autoload_with=bind)
-    series = sa.Table("training_datasets", metadata, autoload_with=bind)
-    reserved: set[tuple[int, str]] = set()
-    # Each historical row is an independent v1. Do not invent provenance or
-    # mutate historical IDs, names, content hashes, or training-run references.
-    for row in bind.execute(sa.select(versions).order_by(versions.c.id)).mappings():
-        name = row["name"]
-        candidate = name
-        attempt = 0
-        while (row["project_id"], candidate) in reserved:
-            suffix = f" (legacy-{row['id']}{'-' + str(attempt) if attempt else ''})"
-            candidate = f"{name[: 255 - len(suffix)]}{suffix}"
-            attempt += 1
-        reserved.add((row["project_id"], candidate))
-        inserted = bind.execute(
-            series.insert().values(
-                project_id=row["project_id"],
-                name=candidate,
-                task_version_id=row["task_version_id"],
-                created_by_user_id=row["created_by_user_id"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
+    if not context.is_offline_mode():
+        bind = op.get_bind()
+        metadata = sa.MetaData()
+        versions = sa.Table("training_dataset_versions", metadata, autoload_with=bind)
+        series = sa.Table("training_datasets", metadata, autoload_with=bind)
+        reserved: set[tuple[int, str]] = set()
+        # Each historical row is an independent v1. Do not invent provenance or
+        # mutate historical IDs, names, content hashes, or training-run references.
+        for row in bind.execute(sa.select(versions).order_by(versions.c.id)).mappings():
+            name = row["name"]
+            candidate = name
+            attempt = 0
+            while (row["project_id"], candidate) in reserved:
+                suffix = f" (legacy-{row['id']}{'-' + str(attempt) if attempt else ''})"
+                candidate = f"{name[: 255 - len(suffix)]}{suffix}"
+                attempt += 1
+            reserved.add((row["project_id"], candidate))
+            inserted = bind.execute(
+                series.insert().values(
+                    project_id=row["project_id"],
+                    name=candidate,
+                    task_version_id=row["task_version_id"],
+                    created_by_user_id=row["created_by_user_id"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                )
             )
-        )
-        bind.execute(
-            versions.update()
-            .where(versions.c.id == row["id"])
-            .values(
-                training_dataset_id=inserted.inserted_primary_key[0],
-                version_number=1,
+            bind.execute(
+                versions.update()
+                .where(versions.c.id == row["id"])
+                .values(
+                    training_dataset_id=inserted.inserted_primary_key[0],
+                    version_number=1,
+                )
             )
-        )
 
 
 def downgrade() -> None:

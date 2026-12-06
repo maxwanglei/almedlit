@@ -164,6 +164,88 @@ describe("RoundWorkbench", () => {
     expect(await screen.findByText("Decision saved.")).toBeTruthy();
   });
 
+  it("keeps a delayed save attached to its item after navigating", async () => {
+    const work = roundWork(41, "First source");
+    work.roundItems.push({ ...work.roundItems[0], id: 411, dataset_item_id: 4101 });
+    work.datasetItems.push({
+      ...work.datasetItems[0],
+      id: 4101,
+      stable_key: "second-item",
+      payload: { text: "Second source" },
+    });
+    work.decisions = [{ ...decision(411, 502, "annotation"), output: "Not relevant" }];
+    mocks.loadRoundWork.mockResolvedValue(work);
+    const save = deferred<AnnotationDecision>();
+    mocks.addRoundDecision.mockReturnValue(save.promise);
+    render(<RoundWorkbench round={round(41, "Round")} task={task} currentUserId={12} canManage onClose={vi.fn()} onRefresh={vi.fn()} />);
+
+    await screen.findByText("First source");
+    fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
+      target: { value: "Relevant" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next item" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard changes" }));
+    await screen.findByText("Second source");
+    expect(screen.getByRole("combobox", { name: "Label" })).toHaveProperty("value", "Not relevant");
+
+    await act(async () => save.resolve(decision(410, 501, "annotation")));
+
+    expect(screen.getByRole("combobox", { name: "Label" })).toHaveProperty("value", "Not relevant");
+    expect(screen.getByText("2 of 2 decided")).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
+      target: { value: "Relevant" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Previous item" }));
+    expect(screen.getByRole("alertdialog")).toHaveProperty("textContent", expect.stringContaining("Discard unsaved edits?"));
+  });
+
+  it("ignores a save response after switching rounds", async () => {
+    mocks.loadRoundWork
+      .mockResolvedValueOnce(roundWork(41, "Old source"))
+      .mockResolvedValueOnce(roundWork(42, "Current source"));
+    const save = deferred<AnnotationDecision>();
+    mocks.addRoundDecision.mockReturnValue(save.promise);
+    const onClose = vi.fn();
+    const onRefresh = vi.fn();
+    const rendered = render(<RoundWorkbench round={round(41, "Old round")} task={task} currentUserId={12} canManage onClose={onClose} onRefresh={onRefresh} />);
+    await screen.findByText("Old source");
+    fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
+      target: { value: "Relevant" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+
+    rendered.rerender(<RoundWorkbench round={round(42, "Current round")} task={task} currentUserId={12} canManage onClose={onClose} onRefresh={onRefresh} />);
+    await screen.findByText("Current source");
+    await act(async () => save.resolve(decision(410, 501, "annotation")));
+
+    expect(screen.getByText("0 of 1 decided")).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: "Label" })).toHaveProperty("value", "");
+    expect(screen.queryByText("Decision saved.")).toBeNull();
+  });
+
+  it("keeps feedback editing disabled until a pending save completes", async () => {
+    mocks.loadRoundWork.mockResolvedValue(roundWork(41, "Assisted source"));
+    mocks.revealRoundFeedback.mockResolvedValue({
+      exposure: { id: 701 },
+      candidate: { output: "Relevant", score: 0.8 },
+    });
+    const save = deferred<AnnotationDecision>();
+    mocks.addRoundDecision.mockReturnValue(save.promise);
+    render(<RoundWorkbench round={{ ...round(41, "Assisted round"), assistance_policy: "immediate_suggestions", feedback_available: true }} task={task} currentUserId={12} canManage onClose={vi.fn()} onRefresh={vi.fn()} />);
+    await screen.findByRole("region", { name: "Revealed feedback" });
+    fireEvent.click(screen.getByRole("button", { name: "Use suggestion" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+
+    expect(screen.getByRole("button", { name: "Use suggestion" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("combobox", { name: "Feedback decision" })).toHaveProperty("disabled", true);
+
+    await act(async () => save.resolve(decision(410, 501, "annotation")));
+
+    expect(screen.getByRole("button", { name: "Use suggestion" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("combobox", { name: "Feedback decision" })).toHaveProperty("disabled", false);
+  });
+
   it("keeps publication confirmation through refresh and prevents duplicates", async () => {
     const work = { ...roundWork(41, "Published source"), submissions: [{ id: 601, project_id: 7, annotation_round_id: 41, annotator_user_id: 12, sequence: 1, decision_ids: [501], content_hash: "submission" }] };
     mocks.loadRoundWork.mockImplementation(async () => structuredClone(work));
@@ -218,10 +300,9 @@ describe("RoundWorkbench", () => {
 
     const decisionType = await screen.findByRole("combobox", { name: "Decision type" });
     expect((decisionType as HTMLSelectElement).disabled).toBe(false);
+    expect((decisionType as HTMLSelectElement).value).toBe("adjudication");
     expect((screen.getByRole("option", { name: "Annotation" }) as HTMLOptionElement).disabled).toBe(true);
     expect((screen.getByRole("option", { name: "Correction" }) as HTMLOptionElement).disabled).toBe(true);
-    expect((screen.getByRole("combobox", { name: "Label" }) as HTMLSelectElement).disabled).toBe(true);
-    fireEvent.change(decisionType, { target: { value: "adjudication" } });
     expect((screen.getByRole("combobox", { name: "Label" }) as HTMLSelectElement).disabled).toBe(false);
     fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
       target: { value: "Relevant" },
@@ -288,12 +369,42 @@ describe("RoundWorkbench", () => {
     expect(mocks.submitRoundDecisions).not.toHaveBeenCalled();
   });
 
-  it("does not finalize mixed ordinary and adjudication decisions on a closed round", async () => {
+  it("keeps closed-round finalization disabled when only ordinary decisions exist", async () => {
+    const work = roundWork(41, "Ordinary decision only");
+    work.decisions = [decision(410, 501, "annotation")];
+    mocks.loadRoundWork.mockResolvedValue(work);
+    render(
+      <RoundWorkbench
+        round={{ ...round(41, "Ordinary closed round"), status: "closed" }}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await screen.findByText("Ordinary decision only");
+    expect((screen.getByRole("button", { name: "Save decision" }) as HTMLButtonElement).disabled).toBe(false);
+    const finalize = screen.getByRole("button", { name: "Finalize submission" });
+    expect((finalize as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(finalize);
+    expect(mocks.submitRoundDecisions).not.toHaveBeenCalled();
+  });
+
+  it("finalizes only adjudication decisions on a closed round with mixed decisions", async () => {
     const work = roundWork(41, "Ordinary decision needing adjudication");
     work.roundItems.push({ ...work.roundItems[0], id: 411, dataset_item_id: 4101 });
     work.datasetItems.push({ ...work.datasetItems[0], id: 4101, stable_key: "second-item" });
     work.decisions = [decision(410, 501, "annotation"), decision(411, 502, "adjudication")];
     mocks.loadRoundWork.mockResolvedValue(work);
+    mocks.submitRoundDecisions.mockResolvedValue({
+      id: 602,
+      project_id: 7,
+      annotation_round_id: 41,
+      decision_ids: [502],
+      annotator_user_id: 12,
+      sequence: 1,
+    });
     render(
       <RoundWorkbench
         round={{ ...round(41, "Mixed closed round"), status: "closed" }}
@@ -305,14 +416,11 @@ describe("RoundWorkbench", () => {
       />,
     );
     await screen.findByText("Ordinary decision needing adjudication");
-    fireEvent.change(screen.getByRole("combobox", { name: "Decision type" }), {
-      target: { value: "adjudication" },
-    });
-    expect((screen.getByRole("button", { name: "Save decision" }) as HTMLButtonElement).disabled).toBe(false);
     const finalize = screen.getByRole("button", { name: "Finalize submission" });
-    expect((finalize as HTMLButtonElement).disabled).toBe(true);
+    expect((finalize as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(finalize);
-    expect(mocks.submitRoundDecisions).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Finalize submission" }));
+    await waitFor(() => expect(mocks.submitRoundDecisions).toHaveBeenCalledWith(7, 41, [502]));
   });
 
   it("preserves ordinary decision authoring on open rounds", async () => {

@@ -8,7 +8,7 @@ from al_medlit.corpus.models import Document
 from al_medlit.evidence.models import EvidenceBlockAnnotation, EvidenceReviewCoverage
 from al_medlit.iaa import alignment, evidence_metrics, metrics
 from al_medlit.iaa.schemas import EvidencePairIaa, IaaReport
-from al_medlit.project.models import TaskAssignment
+from al_medlit.project.models import ProjectTask, TaskAssignment
 from al_medlit.submission.models import AnnotationSubmission
 
 
@@ -56,6 +56,16 @@ def _compute_evidence_iaa(
         coverage_rows = [row for row in coverage_rows if (
             row.reviewer_user_id, row.structure_version_id, row.guideline_version_id
         ) in finalized_scopes]
+    if not (filter_guideline_version or guideline_version_id is not None):
+        if len({row.guideline_version_id for row in coverage_rows}) > 1:
+            raise ValidationError(
+                "Evidence IAA cannot combine annotation rounds; specify guideline_version_id"
+            )
+    if not (filter_structure_version or structure_version_id is not None):
+        if len({row.structure_version_id for row in coverage_rows}) > 1:
+            raise ValidationError(
+                "Evidence IAA cannot combine annotation rounds; specify structure_version_id"
+            )
     reviewer_ids = sorted({row.reviewer_user_id for row in coverage_rows})
     usernames = {
         user.id: user.username
@@ -281,6 +291,12 @@ def compute_iaa(
     )
     if document_id is not None:
         submissions = submissions.filter(AnnotationSubmission.document_id == document_id)
+    matching_annotator_docs = {
+        (annotation.document_id, annotation.annotator_id)
+        for annotation in annotations
+        if annotation.annotator_id
+    }
+    doc_assignment_types_cache: dict[tuple[int, int | None], set[str]] = {}
     submitted_annotators = set()
     for submission in submissions:
         assignment = submission.assignment
@@ -298,6 +314,39 @@ def compute_iaa(
             ))
         elif filter_structure or filter_guideline:
             continue
+        else:
+            recorded_types = (submission.metadata_ or {}).get("annotation_types")
+            if isinstance(recorded_types, list):
+                if annotation_type not in recorded_types:
+                    continue
+            elif (submission.annotation_count or 0) > 0:
+                if (
+                    submission.document_id,
+                    submission.annotator_id,
+                ) not in matching_annotator_docs:
+                    continue
+            else:
+                cache_key = (submission.document_id, submission.annotator_user_id)
+                if cache_key not in doc_assignment_types_cache:
+                    type_query = (
+                        db.query(ProjectTask.annotation_type)
+                        .join(TaskAssignment, TaskAssignment.task_id == ProjectTask.id)
+                        .filter(
+                            TaskAssignment.project_id == project_id,
+                            TaskAssignment.document_id == submission.document_id,
+                            TaskAssignment.status != "withdrawn",
+                        )
+                    )
+                    if submission.annotator_user_id is not None:
+                        type_query = type_query.filter(
+                            TaskAssignment.assignee_user_id == submission.annotator_user_id
+                        )
+                    doc_assignment_types_cache[cache_key] = {
+                        row[0] for row in type_query.all()
+                    }
+                doc_types = doc_assignment_types_cache[cache_key]
+                if doc_types and annotation_type not in doc_types:
+                    continue
         if submission.annotator_id:
             submitted_annotators.add(submission.annotator_id)
 

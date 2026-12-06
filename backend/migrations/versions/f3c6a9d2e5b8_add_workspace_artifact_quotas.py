@@ -1,7 +1,7 @@
 """add workspace artifact quotas and reservations
 
 Revision ID: f3c6a9d2e5b8
-Revises: d1a4f7c9e2b6
+Revises: f8c5d3e0b217
 Create Date: 2026-07-27 18:05:00.000000
 """
 

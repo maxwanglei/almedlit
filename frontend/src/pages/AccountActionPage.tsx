@@ -20,10 +20,12 @@ import {
   getAccountActionPreview,
 } from "@/api/client";
 import BrandLogo from "@/components/BrandLogo";
+import { NativeInput } from "@/components/NativeField";
 import type { AccountActionPreview } from "@/types/api";
 
 interface AccountActionPageProps {
   token: string;
+  signedInUsername?: string | null;
   /** Called after the one-time action completes and its new session is stored. */
   onCompleted: () => void;
 }
@@ -73,6 +75,7 @@ function actionCopy(preview: AccountActionPreview): {
 
 export default function AccountActionPage({
   token,
+  signedInUsername = null,
   onCompleted,
 }: AccountActionPageProps): ReactElement {
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -85,6 +88,7 @@ export default function AccountActionPage({
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [confirmationError, setConfirmationError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -96,6 +100,7 @@ export default function AccountActionPage({
     setConfirmation("");
     setPasswordError(null);
     setConfirmationError(null);
+    setConfirmSwitch(false);
     setError(null);
 
     void getAccountActionPreview(token)
@@ -118,11 +123,22 @@ export default function AccountActionPage({
     };
   }, [token]);
 
+  const switchingAccount = Boolean(
+    preview && signedInUsername && signedInUsername !== preview.username,
+  );
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setError(null);
     setPasswordError(null);
     setConfirmationError(null);
+
+    if (switchingAccount && !confirmSwitch) {
+      setError(
+        `Confirm switching from ${signedInUsername} to ${preview!.username} before continuing.`,
+      );
+      return;
+    }
 
     const passwordBytes = new TextEncoder().encode(password).length;
     if (passwordBytes < PASSWORD_MIN_BYTES || passwordBytes > PASSWORD_MAX_BYTES) {
@@ -202,6 +218,14 @@ export default function AccountActionPage({
               <p className="account-action-expiry">
                 This link expires <time dateTime={preview.expires_at}>{formatDate(preview.expires_at)}</time>.
               </p>
+              {switchingAccount ? (
+                <Banner
+                  className="form-banner"
+                  status="warning"
+                  title="Different account signed in"
+                  description={`You are currently signed in as ${signedInUsername}. Completing this action will sign out ${signedInUsername} and sign in as ${preview.username}.`}
+                />
+              ) : null}
               <form className="auth-form" onSubmit={(event) => void submit(event)}>
                 <AuthTextInput
                   ref={passwordRef}
@@ -243,6 +267,21 @@ export default function AccountActionPage({
                   }
                   width="100%"
                 />
+                {switchingAccount ? (
+                  <label className="platform-checkbox-row">
+                    <NativeInput
+                      type="checkbox"
+                      checked={confirmSwitch}
+                      onChange={(event) => {
+                        setConfirmSwitch(event.target.checked);
+                        setError(null);
+                      }}
+                    />
+                    <span>
+                      Switch session from {signedInUsername} to {preview.username}
+                    </span>
+                  </label>
+                ) : null}
                 {error ? (
                   <Banner
                     className="form-banner"
@@ -256,7 +295,7 @@ export default function AccountActionPage({
                   type="submit"
                   variant="primary"
                   className="auth-submit"
-                  isDisabled={busy}
+                  isDisabled={busy || (switchingAccount && !confirmSwitch)}
                   isLoading={busy}
                 />
               </form>

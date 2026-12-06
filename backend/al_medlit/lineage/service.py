@@ -32,6 +32,7 @@ from al_medlit.lineage.schemas import (
     CorpusSnapshotCreate,
 )
 from al_medlit.project.models import Project, TaskAssignment
+from al_medlit.storage_reclaim import service as storage_reclaim_service
 from al_medlit.training.windowing import assign_grouped_splits
 
 
@@ -112,6 +113,26 @@ def register_stored_artifact(
     )
 
 
+def _record_orphan_if_unreferenced(
+    db: Session,
+    storage_key: str | None,
+    *,
+    origin: str,
+    error: BaseException,
+) -> None:
+    if storage_key is None:
+        return
+    if storage_reclaim_service.storage_key_is_referenced(db, storage_key):
+        return
+    storage_reclaim_service.record_orphaned_object(
+        db,
+        storage_key,
+        origin=origin,
+        error=error,
+        commit=True,
+    )
+
+
 def _store_manifest(
     db: Session,
     storage: ObjectStorage,
@@ -120,7 +141,7 @@ def _store_manifest(
     artifact_type: str,
     manifest: dict,
     created_by_user_id: int | None,
-) -> LineageArtifact:
+) -> tuple[LineageArtifact, str | None]:
     payload = canonical_json_bytes(manifest)
     digest = hashlib.sha256(payload).hexdigest()
     existing = (
@@ -133,7 +154,7 @@ def _store_manifest(
         .first()
     )
     if existing is not None:
-        return existing
+        return existing, None
     key = f"projects/{project_id}/lineage/{artifact_type}/{digest}.json"
     stored = storage.put_stream(
         key,
@@ -141,14 +162,25 @@ def _store_manifest(
         length=len(payload),
         content_type="application/json",
     )
-    return _artifact_for_stored_object(
-        db,
-        project_id=project_id,
-        artifact_type=artifact_type,
-        stored=stored,
-        manifest=manifest,
-        created_by_user_id=created_by_user_id,
-    )
+    try:
+        artifact = _artifact_for_stored_object(
+            db,
+            project_id=project_id,
+            artifact_type=artifact_type,
+            stored=stored,
+            manifest=manifest,
+            created_by_user_id=created_by_user_id,
+        )
+    except Exception as exc:
+        db.rollback()
+        _record_orphan_if_unreferenced(
+            db,
+            stored.key,
+            origin=f"lineage.{artifact_type}.manifest_rollback",
+            error=exc,
+        )
+        raise
+    return artifact, stored.key
 
 
 def freeze_corpus_snapshot(
@@ -197,7 +229,7 @@ def freeze_corpus_snapshot(
         "documents": manifest_documents,
         "metadata": data.metadata_,
     }
-    artifact = _store_manifest(
+    artifact, uploaded_key = _store_manifest(
         db,
         storage,
         project_id=project_id,
@@ -218,11 +250,21 @@ def freeze_corpus_snapshot(
         document_count=len(data.documents),
         metadata_=data.metadata_,
     )
-    db.add(snapshot)
-    db.flush()
-    for item in manifest_documents:
-        db.add(CorpusSnapshotDocument(snapshot_id=snapshot.id, **item))
-    db.commit()
+    try:
+        db.add(snapshot)
+        db.flush()
+        for item in manifest_documents:
+            db.add(CorpusSnapshotDocument(snapshot_id=snapshot.id, **item))
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        _record_orphan_if_unreferenced(
+            db,
+            uploaded_key,
+            origin="lineage.corpus_snapshot.commit_rollback",
+            error=exc,
+        )
+        raise
     db.refresh(snapshot)
     return snapshot
 
@@ -370,6 +412,7 @@ def _derive_frozen_annotation_contents(
         )
         .all()
     )
+    last_end_by_scope: dict[tuple[int, int, int], int] = {}
     for annotation in gold_annotations:
         block = annotation.evidence_block
         snapshot_document = snapshot_documents[annotation.document_id]
@@ -393,6 +436,12 @@ def _derive_frozen_annotation_contents(
             raise ValidationError(
                 f"Gold annotation {annotation.id} is outside frozen reviewed coverage"
             )
+        last_end = last_end_by_scope.get(scope)
+        if last_end is not None and block.start_sentence_ordinal <= last_end:
+            raise ValidationError(
+                f"Overlapping gold evidence blocks in scope {scope}: annotation {annotation.id}"
+            )
+        last_end_by_scope[scope] = block.end_sentence_ordinal
         document = db.get(Document, annotation.document_id)
         sentences = (
             db.query(DocumentSentence)
@@ -406,7 +455,11 @@ def _derive_frozen_annotation_contents(
         )
         source_ids = adjudication.get("source_annotation_ids") or []
         pending_source_ids.difference_update(source_ids)
-        solo_gold = adjudication.get("solo_gold", not source_ids)
+        solo_gold = (
+            bool(adjudication["solo_gold"])
+            if "solo_gold" in adjudication
+            else (not source_ids and len(adjudication.get("reviewed_annotator_ids") or []) < 2)
+        )
         items.append(
             AnnotationSetItemCreate(
                 source_annotation_id=annotation.id,
@@ -539,7 +592,7 @@ def freeze_annotation_set(
         "reviewed_regions": [item.model_dump() for item in derived_regions],
         "metadata": data.metadata_,
     }
-    artifact = _store_manifest(
+    artifact, uploaded_key = _store_manifest(
         db,
         storage,
         project_id=project_id,
@@ -562,24 +615,34 @@ def freeze_annotation_set(
         reviewed_region_count=len(derived_regions),
         metadata_=data.metadata_,
     )
-    db.add(annotation_set)
-    db.flush()
-    for item in derived_items:
-        db.add(AnnotationSetItem(annotation_set_id=annotation_set.id, **item.model_dump()))
-    for region in derived_regions:
-        db.add(
-            AnnotationSetReviewRegion(
-                annotation_set_id=annotation_set.id,
-                **region.model_dump(),
+    try:
+        db.add(annotation_set)
+        db.flush()
+        for item in derived_items:
+            db.add(AnnotationSetItem(annotation_set_id=annotation_set.id, **item.model_dump()))
+        for region in derived_regions:
+            db.add(
+                AnnotationSetReviewRegion(
+                    annotation_set_id=annotation_set.id,
+                    **region.model_dump(),
+                )
             )
+        add_lineage_edge(
+            db,
+            upstream_artifact_id=snapshot.artifact_id,
+            downstream_artifact_id=artifact.id,
+            relationship_type="frozen_from",
         )
-    add_lineage_edge(
-        db,
-        upstream_artifact_id=snapshot.artifact_id,
-        downstream_artifact_id=artifact.id,
-        relationship_type="frozen_from",
-    )
-    db.commit()
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        _record_orphan_if_unreferenced(
+            db,
+            uploaded_key,
+            origin="lineage.annotation_set.commit_rollback",
+            error=exc,
+        )
+        raise
     db.refresh(annotation_set)
     return annotation_set
 
@@ -597,61 +660,73 @@ def register_export_artifact(
     annotation_set_id: int | None = None,
     metadata: dict | None = None,
 ) -> ExportArtifact:
-    _require_project(db, project_id)
-    if corpus_snapshot_id is None and annotation_set_id is None:
-        raise ValidationError("An export must reference a corpus snapshot or annotation set")
-    annotation_set = db.get(AnnotationSet, annotation_set_id) if annotation_set_id else None
-    snapshot = db.get(CorpusSnapshot, corpus_snapshot_id) if corpus_snapshot_id else None
-    if annotation_set is not None:
-        if annotation_set.project_id != project_id:
-            raise ValidationError("Annotation set is not in project")
-        snapshot = annotation_set.corpus_snapshot
-        corpus_snapshot_id = snapshot.id
-    if snapshot is None or snapshot.project_id != project_id:
-        raise ValidationError("Corpus snapshot is not in project")
+    try:
+        _require_project(db, project_id)
+        if corpus_snapshot_id is None and annotation_set_id is None:
+            raise ValidationError("An export must reference a corpus snapshot or annotation set")
+        annotation_set = db.get(AnnotationSet, annotation_set_id) if annotation_set_id else None
+        snapshot = db.get(CorpusSnapshot, corpus_snapshot_id) if corpus_snapshot_id else None
+        if annotation_set is not None:
+            if annotation_set.project_id != project_id:
+                raise ValidationError("Annotation set is not in project")
+            snapshot = annotation_set.corpus_snapshot
+            corpus_snapshot_id = snapshot.id
+        if snapshot is None or snapshot.project_id != project_id:
+            raise ValidationError("Corpus snapshot is not in project")
 
-    manifest = {
-        "schema_version": "export-artifact-v1",
-        "format_key": format_key,
-        "file_name": file_name,
-        "row_count": row_count,
-        "corpus_snapshot_id": corpus_snapshot_id,
-        "annotation_set_id": annotation_set_id,
-        "checksum_sha256": stored.checksum_sha256,
-        "metadata": metadata or {},
-    }
-    artifact = _artifact_for_stored_object(
-        db,
-        project_id=project_id,
-        artifact_type="export",
-        stored=stored,
-        manifest=manifest,
-        created_by_user_id=actor_user_id,
-    )
-    existing = db.query(ExportArtifact).filter(ExportArtifact.artifact_id == artifact.id).first()
-    if existing is not None:
-        return existing
-    export = ExportArtifact(
-        project_id=project_id,
-        artifact_id=artifact.id,
-        corpus_snapshot_id=corpus_snapshot_id,
-        annotation_set_id=annotation_set_id,
-        format_key=format_key,
-        file_name=file_name,
-        row_count=row_count,
-        metadata_=metadata or {},
-    )
-    db.add(export)
-    upstream_artifact_id = (
-        annotation_set.artifact_id if annotation_set is not None else snapshot.artifact_id
-    )
-    add_lineage_edge(
-        db,
-        upstream_artifact_id=upstream_artifact_id,
-        downstream_artifact_id=artifact.id,
-        relationship_type="exported_as",
-    )
-    db.commit()
+        manifest = {
+            "schema_version": "export-artifact-v1",
+            "format_key": format_key,
+            "file_name": file_name,
+            "row_count": row_count,
+            "corpus_snapshot_id": corpus_snapshot_id,
+            "annotation_set_id": annotation_set_id,
+            "checksum_sha256": stored.checksum_sha256,
+            "metadata": metadata or {},
+        }
+        artifact = _artifact_for_stored_object(
+            db,
+            project_id=project_id,
+            artifact_type="export",
+            stored=stored,
+            manifest=manifest,
+            created_by_user_id=actor_user_id,
+        )
+        existing = (
+            db.query(ExportArtifact).filter(ExportArtifact.artifact_id == artifact.id).first()
+        )
+        if existing is not None:
+            return existing
+        export = ExportArtifact(
+            project_id=project_id,
+            artifact_id=artifact.id,
+            corpus_snapshot_id=corpus_snapshot_id,
+            annotation_set_id=annotation_set_id,
+            format_key=format_key,
+            file_name=file_name,
+            row_count=row_count,
+            metadata_=metadata or {},
+        )
+        db.add(export)
+        upstream_artifact_id = (
+            annotation_set.artifact_id if annotation_set is not None else snapshot.artifact_id
+        )
+        add_lineage_edge(
+            db,
+            upstream_artifact_id=upstream_artifact_id,
+            downstream_artifact_id=artifact.id,
+            relationship_type="exported_as",
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        _record_orphan_if_unreferenced(
+            db,
+            stored.key,
+            origin="lineage.export.commit_rollback",
+            error=exc,
+        )
+        raise
     db.refresh(export)
     return export
 

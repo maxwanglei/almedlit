@@ -601,4 +601,40 @@ describe("PlatformDialog accessibility", () => {
     expect(screen.getByRole<HTMLSelectElement>("combobox", { name: /Model feedback set/ }).value).toBe("73");
     expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Selection strategy" }).value).toBe("uncertainty");
   });
+
+  it("rotates creationIntentId when round draft fields change after a failed submit", async () => {
+    const user = userEvent.setup();
+    const intents: string[] = [];
+    const onCreateRound = vi.fn(async (draft: RoundDraft) => {
+      intents.push(draft.creationIntentId);
+      throw new Error("Validation failed");
+    });
+    const complete = async (): Promise<void> => undefined;
+    render(
+      <PlatformDialog
+        kind="round"
+        data={learningProjectData()}
+        busy={false}
+        onClose={vi.fn()}
+        onCreateDataset={complete}
+        onCreateRound={onCreateRound}
+        onScoreFeedback={complete}
+        onCreateTask={complete}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Round name"), "Original name");
+    await user.click(screen.getByLabelText("Open to all workspace annotators"));
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onCreateRound).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onCreateRound).toHaveBeenCalledTimes(2));
+    expect(intents[1]).toBe(intents[0]);
+
+    await user.type(screen.getByLabelText("Round name"), " v2");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onCreateRound).toHaveBeenCalledTimes(3));
+    expect(intents[2]).not.toBe(intents[0]);
+  });
 });

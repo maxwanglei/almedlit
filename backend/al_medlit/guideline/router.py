@@ -32,14 +32,17 @@ def create_guideline_version(
         db, current_user, payload.project_id, min_role="manager", lock_workspace=True
     )
     payload.author_id = current_user.username
-    guideline = service.create_guideline_version(db, payload)
+    guideline = service.create_guideline_version(db, payload, commit=False)
     if guideline.status == "active":
         project_service.ensure_personal_project_self_assignments(
             db,
             payload.project_id,
             current_user,
             assigned_by_user=current_user,
+            commit=False,
         )
+    db.commit()
+    db.refresh(guideline)
     return guideline
 
 

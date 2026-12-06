@@ -13,6 +13,10 @@ import type { FeedbackRun, PlatformProjectData } from "./types";
 const POLL_INTERVAL_MS = 3_000;
 const POLL_TIMEOUT_MS = 120_000;
 
+function isActiveStatus(status: FeedbackRun["status"]): boolean {
+  return status === "planned" || status === "queued" || status === "running";
+}
+
 function mergeRuns(
   current: FeedbackRun[],
   refreshed: FeedbackRun[],
@@ -41,12 +45,21 @@ export default function ModelScoringPanel({
   const [pollExpired, setPollExpired] = useState(false);
   const [pollGeneration, setPollGeneration] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const refreshRef = useRef(onRefresh);
   refreshRef.current = onRefresh;
   const projectRef = useRef(projectId);
   const runsRef = useRef(runs);
+  const seenActiveIdsRef = useRef<Set<number>>(new Set());
   projectRef.current = projectId;
   runsRef.current = runs;
+
+  useEffect(() => {
+    setPollExpired(false);
+    setError(null);
+    setRefreshing(false);
+    seenActiveIdsRef.current = new Set();
+  }, [projectId]);
 
   useEffect(() => {
     setRuns(
@@ -55,27 +68,35 @@ export default function ModelScoringPanel({
   }, [data.feedbackRuns, projectId]);
 
   const activeRuns = useMemo(
-    () => runs.filter((run) => run.status === "queued" || run.status === "running"),
+    () => runs.filter((run) => isActiveStatus(run.status)),
     [runs],
   );
   const activeRunKey = activeRuns.map((run) => run.id).join(":");
 
+  useEffect(() => {
+    const ids = activeRunKey ? activeRunKey.split(":").map(Number) : [];
+    const hasNewActiveRun = ids.some((id) => !seenActiveIdsRef.current.has(id));
+    for (const id of ids) seenActiveIdsRef.current.add(id);
+    if (hasNewActiveRun) setPollExpired(false);
+  }, [activeRunKey]);
+
   const refreshActive = useCallback(async (): Promise<void> => {
-    const currentActiveRuns = runsRef.current.filter(
-      (run) => run.status === "queued" || run.status === "running",
-    );
+    const requestedProjectId = projectId;
+    const currentActiveRuns = runsRef.current.filter((run) => isActiveStatus(run.status));
     if (!currentActiveRuns.length) {
       await refreshRef.current();
+      if (projectRef.current === requestedProjectId) setError(null);
       return;
     }
-    const requestedProjectId = projectId;
     const refreshed = await Promise.all(
-      currentActiveRuns.map((run) => getFeedbackRun(projectId, run.id)),
+      currentActiveRuns.map((run) => getFeedbackRun(requestedProjectId, run.id)),
     );
     if (projectRef.current !== requestedProjectId) return;
+    setError(null);
     setRuns((current) => mergeRuns(current, refreshed));
     if (refreshed.some((run) => run.status === "completed" || run.status === "failed")) {
       await refreshRef.current();
+      if (projectRef.current !== requestedProjectId) return;
     }
   }, [projectId]);
 
@@ -109,11 +130,17 @@ export default function ModelScoringPanel({
   }, [activeRunKey, pollExpired, pollGeneration, refreshActive]);
 
   async function manualRefresh(): Promise<void> {
+    const requestedProjectId = projectId;
     setRefreshing(true);
+    setError(null);
     setPollExpired(false);
     setPollGeneration((value) => value + 1);
     try {
       await refreshActive();
+    } catch (caught) {
+      if (projectRef.current === requestedProjectId) {
+        setError(caught instanceof Error ? caught.message : "Could not refresh model scoring runs.");
+      }
     } finally {
       setRefreshing(false);
     }
@@ -131,6 +158,11 @@ export default function ModelScoringPanel({
         />
       }
     >
+      {error ? (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      ) : null}
       {pollExpired ? (
         <p className="platform-scoring-notice" role="status">
           Automatic updates paused after two minutes. The scoring job is still active.

@@ -4,9 +4,11 @@ export const MEMBERSHIP_EVENT_STORAGE_KEY = "al_medlit_membership_event";
 
 export type SessionChangeListener = (authenticated: boolean) => void;
 
+const SESSION_USER_STORAGE_KEY = "al-medlit:session-user-id";
 const sessionChangeListeners = new Set<SessionChangeListener>();
 const membershipChangeListeners = new Set<() => void>();
 let sessionGeneration = 0;
+let currentSessionUserId: number | null = null;
 
 function storage(): Storage | null {
   try {
@@ -36,8 +38,59 @@ export function getSessionGeneration(): number {
   return sessionGeneration;
 }
 
+function readPersistedUserId(): number | null {
+  try {
+    if (typeof window !== "undefined" && typeof window.sessionStorage?.getItem === "function") {
+      const raw = window.sessionStorage.getItem(SESSION_USER_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed > 0) return parsed;
+      }
+    }
+  } catch { /* Ignore storage errors. */ }
+  return null;
+}
+
+export function getSessionUserId(): number | null {
+  return currentSessionUserId ?? readPersistedUserId();
+}
+
+export function matchesSessionUser(
+  storedUserId: unknown,
+  activeUserId: number | null = getSessionUserId(),
+): boolean {
+  return (
+    typeof storedUserId !== "number" ||
+    activeUserId === null ||
+    storedUserId === activeUserId
+  );
+}
+
+export function setSessionUserId(userId: number | null): void {
+  const previousUserId = currentSessionUserId ?? readPersistedUserId();
+  if (userId === null) {
+    currentSessionUserId = null;
+    try {
+      if (typeof window !== "undefined" && typeof window.sessionStorage?.removeItem === "function") {
+        window.sessionStorage.removeItem(SESSION_USER_STORAGE_KEY);
+      }
+    } catch { /* Ignore storage errors. */ }
+    return;
+  }
+  if (previousUserId !== null && previousUserId !== userId) {
+    clearSessionDrafts();
+  }
+  currentSessionUserId = userId;
+  try {
+    if (typeof window !== "undefined" && typeof window.sessionStorage?.setItem === "function") {
+      window.sessionStorage.setItem(SESSION_USER_STORAGE_KEY, String(userId));
+    }
+  } catch { /* Ignore storage errors. */ }
+}
+
 export function publishSessionChange(authenticated: boolean): void {
   sessionGeneration += 1;
+  currentSessionUserId = null;
   clearSessionDrafts();
   const tokenStorage = storage();
   try {
@@ -86,6 +139,7 @@ export function subscribeSessionChanges(
   const handleStorage = (event: StorageEvent): void => {
     if (event.key === null) {
       sessionGeneration += 1;
+      currentSessionUserId = null;
       clearSessionDrafts();
       listener(false);
       return;
@@ -100,6 +154,7 @@ export function subscribeSessionChanges(
       const parsed: unknown = JSON.parse(event.newValue);
       if (typeof parsed === "object" && parsed !== null && "authenticated" in parsed && typeof parsed.authenticated === "boolean") {
         sessionGeneration += 1;
+        currentSessionUserId = null;
         clearSessionDrafts();
         listener(parsed.authenticated);
       }

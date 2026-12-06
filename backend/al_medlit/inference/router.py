@@ -267,6 +267,11 @@ def execute_inference_run(
     _require_checkpoint_execution_access(
         db, current_user, member, run.checkpoint, project_id=run.project_id,
     )
+    if (
+        not has_assignment_bypass(current_user, member)
+        and service.snapshot_has_protected_documents(db, run.corpus_snapshot)
+    ):
+        raise ForbiddenError("Protected test documents cannot be used for item-level inference")
     return execute_backend_inference(db, storage, run_id=run.id)
 
 
@@ -282,8 +287,13 @@ def list_inference_windows(
     db: Session = Depends(get_db),
 ):
     run = service.get_inference_run(db, run_id)
-    assert_project_member(db, current_user, run.project_id, min_role="trainer")
+    member = assert_project_member(db, current_user, run.project_id, min_role="trainer")
     enforce_capability(db, project_id=run.project_id, key="inference")
+    if (
+        not has_assignment_bypass(current_user, member)
+        and service.snapshot_has_protected_documents(db, run.corpus_snapshot)
+    ):
+        raise ForbiddenError("Protected test windows are restricted to managers")
     return (
         db.query(InferenceWindow)
         .filter(InferenceWindow.run_id == run.id)

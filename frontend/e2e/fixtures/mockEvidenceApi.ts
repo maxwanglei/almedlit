@@ -821,6 +821,7 @@ export async function installEvidenceApiMock(
         structure_version_id: 201,
         guideline_version_id: 301,
         blocks: state.comparisonBlocks,
+        reviewed_coverage: [],
       });
     }
     if (

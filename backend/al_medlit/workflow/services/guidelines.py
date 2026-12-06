@@ -26,8 +26,6 @@ from .feedback import (
     _resolve_feedback_event_lineage,
 )
 
-MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
-MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
@@ -376,6 +374,13 @@ def complete_guideline_impact(
         project_id,
         "Guideline impact evaluation",
     )
+    evaluation = (
+        db.query(models.GuidelineImpactEvaluation)
+        .filter(models.GuidelineImpactEvaluation.id == evaluation.id)
+        .populate_existing()
+        .with_for_update()
+        .one()
+    )
     if evaluation.status == "completed":
         raise ConflictError("Guideline impact evaluation is already completed")
     if evaluation.protected_split_map_id is not None:
@@ -425,6 +430,7 @@ def complete_guideline_impact(
                     submitted_decision_ids[offset : offset + _IMPACT_DECISION_BATCH_SIZE]
                 ),
                 models.RoundAnnotationDecision.project_id == project_id,
+                models.RoundAnnotationDecision.decision_kind != "adjudication",
                 models.RoundItem.annotation_round_id == pilot_round.id,
                 models.RoundItem.project_id == project_id,
             )

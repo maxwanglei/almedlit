@@ -221,6 +221,8 @@ def activate_target(
     project_id: int,
     target_id: int,
     version_id: int,
+    *,
+    commit: bool = True,
 ) -> EvidenceTarget:
     target, task = _locked_target_and_task(db, project_id, target_id)
     version = db.get(EvidenceTargetVersion, version_id)
@@ -229,17 +231,29 @@ def activate_target(
     target.active_version_id = version.id
     target.is_active = True
     _write_active_target_settings(task, target_id=target.id, active=True)
-    db.commit()
-    db.refresh(target)
+    if commit:
+        db.commit()
+        db.refresh(target)
+    else:
+        db.flush()
     return target
 
 
-def deactivate_target(db: Session, project_id: int, target_id: int) -> EvidenceTarget:
+def deactivate_target(
+    db: Session,
+    project_id: int,
+    target_id: int,
+    *,
+    commit: bool = True,
+) -> EvidenceTarget:
     target, task = _locked_target_and_task(db, project_id, target_id)
     target.is_active = False
     _write_active_target_settings(task, target_id=target.id, active=False)
-    db.commit()
-    db.refresh(target)
+    if commit:
+        db.commit()
+        db.refresh(target)
+    else:
+        db.flush()
     return target
 
 
@@ -1857,6 +1871,51 @@ def comparison(
             require_ready_assignment=require_ready_assignment,
         )
     ]
+    coverage_query = db.query(EvidenceReviewCoverage).filter(
+        EvidenceReviewCoverage.project_id == project_id,
+        EvidenceReviewCoverage.document_id == document_id,
+        EvidenceReviewCoverage.structure_version_id == structure_version_id,
+        EvidenceReviewCoverage.target_version_id == target_version_id,
+        EvidenceReviewCoverage.guideline_version_id == guideline_version_id,
+    )
+    if annotator_user_ids:
+        coverage_query = coverage_query.filter(
+            EvidenceReviewCoverage.reviewer_user_id.in_(annotator_user_ids)
+        )
+    if require_ready_assignment:
+        eligible_reviewer_ids = [
+            row[0]
+            for row in db.query(TaskAssignment.assignee_user_id)
+            .filter(
+                TaskAssignment.project_id == project_id,
+                TaskAssignment.document_id == document_id,
+                TaskAssignment.structure_version_id == structure_version_id,
+                TaskAssignment.target_version_id == target_version_id,
+                TaskAssignment.guideline_version_id == guideline_version_id,
+                TaskAssignment.status.in_(_ADJUDICATION_ASSIGNMENT_STATUSES),
+            )
+            .distinct()
+            .all()
+        ]
+        coverage_rows = (
+            coverage_query.filter(
+                EvidenceReviewCoverage.reviewer_user_id.in_(eligible_reviewer_ids)
+            )
+            .order_by(
+                EvidenceReviewCoverage.reviewer_user_id.asc(),
+                EvidenceReviewCoverage.start_sentence_ordinal.asc(),
+                EvidenceReviewCoverage.id.asc(),
+            )
+            .all()
+            if eligible_reviewer_ids
+            else []
+        )
+    else:
+        coverage_rows = coverage_query.order_by(
+            EvidenceReviewCoverage.reviewer_user_id.asc(),
+            EvidenceReviewCoverage.start_sentence_ordinal.asc(),
+            EvidenceReviewCoverage.id.asc(),
+        ).all()
     return {
         "project_id": project_id,
         "document_id": document_id,
@@ -1877,6 +1936,16 @@ def comparison(
                 "note": annotation.evidence_block.note,
             }
             for annotation in annotations
+        ],
+        "reviewed_coverage": [
+            {
+                "reviewer_user_id": row.reviewer_user_id,
+                "start_sentence_id": row.start_sentence_id,
+                "end_sentence_id": row.end_sentence_id,
+                "start_sentence_ordinal": row.start_sentence_ordinal,
+                "end_sentence_ordinal": row.end_sentence_ordinal,
+            }
+            for row in coverage_rows
         ],
     }
 
@@ -1969,17 +2038,6 @@ def adjudicate(
         for source in sources
         if source.annotator_user_id is not None
     }
-    if workspace_kind == "team" and len(source_annotator_ids) < 2:
-        raise ValidationError(
-            "Team adjudication requires reviewed sources from at least two annotators"
-        )
-    if workspace_kind != "team" and len(source_annotator_ids) < 2:
-        if not data.solo_gold:
-            raise ValidationError(
-                "Individual-workspace promotion requires solo_gold=true"
-            )
-        if source_annotator_ids and source_annotator_ids != {actor_user_id}:
-            raise ValidationError("Solo-gold sources must belong to the acting owner")
     if data.solo_gold and len(source_annotator_ids) > 1:
         raise ValidationError("solo_gold cannot combine multiple annotators")
 
@@ -2031,8 +2089,67 @@ def adjudicate(
         start_sentence_id=start_sentence_id,
         end_sentence_id=end_sentence_id,
     )
+
+    finalized_assignments = (
+        db.query(TaskAssignment)
+        .filter(
+            TaskAssignment.project_id == project_id,
+            TaskAssignment.document_id == document_id,
+            TaskAssignment.structure_version_id == data.structure_version_id,
+            TaskAssignment.target_version_id == data.target_version_id,
+            TaskAssignment.guideline_version_id == data.guideline_version_id,
+            TaskAssignment.status.in_(_ADJUDICATION_ASSIGNMENT_STATUSES),
+        )
+        .order_by(TaskAssignment.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    finalized_reviewer_ids = {
+        assignment.assignee_user_id for assignment in finalized_assignments
+    }
+    covering_reviewer_ids = {
+        reviewer_user_id
+        for reviewer_user_id in finalized_reviewer_ids
+        if _coverage_contains(
+            db,
+            project_id=project_id,
+            document_id=document_id,
+            structure_version_id=data.structure_version_id,
+            target_version_id=data.target_version_id,
+            guideline_version_id=data.guideline_version_id,
+            reviewer_user_id=reviewer_user_id,
+            start_ordinal=adjudicated_start.ordinal,
+            end_ordinal=adjudicated_end.ordinal,
+        )
+    }
+    reviewed_annotator_ids = sorted(source_annotator_ids | covering_reviewer_ids)
+    if workspace_kind == "team" and len(reviewed_annotator_ids) < 2:
+        raise ValidationError(
+            "Team adjudication requires reviewed sources or coverage from at least two annotators"
+        )
+    if (
+        workspace_kind != "team"
+        and len(source_annotator_ids) < 2
+        and len(reviewed_annotator_ids) < 2
+    ):
+        if not data.solo_gold:
+            raise ValidationError(
+                "Individual-workspace promotion requires solo_gold=true"
+            )
+        if source_annotator_ids and source_annotator_ids != {actor_user_id}:
+            raise ValidationError("Solo-gold sources must belong to the acting owner")
+
     if data.strategy == "custom":
-        reviewers = source_annotator_ids or {actor_user_id}
+        reviewers = (
+            source_annotator_ids
+            if source_annotator_ids
+            else (
+                set(covering_reviewer_ids)
+                if workspace_kind == "team" and covering_reviewer_ids
+                else {actor_user_id}
+            )
+        )
         uncovered_reviewers = [
             reviewer_user_id
             for reviewer_user_id in sorted(reviewers)
@@ -2088,6 +2205,7 @@ def adjudicate(
                 "adjudication": {
                     "strategy": data.strategy,
                     "source_annotation_ids": data.source_annotation_ids,
+                    "reviewed_annotator_ids": reviewed_annotator_ids,
                     **(
                         {
                             "source_revisions": {

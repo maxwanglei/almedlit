@@ -1693,25 +1693,71 @@ export default function AnnotatorWorkspace({
     let start = sentenceStart + Math.min(localStart, localEnd);
     let end = sentenceStart + Math.max(localStart, localEnd);
     const text = activeWorkbench.document.text;
-    while (start < end && /\s/.test(text[start])) {
-      start += 1;
-    }
-    while (end > start && /\s/.test(text[end - 1])) {
-      end -= 1;
-    }
-    while (
+    const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+    const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+    if (
       start > sentenceStart &&
-      isWordCharacter(text[start - 1]) &&
-      isWordCharacter(text[start])
+      start < sentenceEnd &&
+      isLowSurrogate(text.charCodeAt(start)) &&
+      isHighSurrogate(text.charCodeAt(start - 1))
     ) {
       start -= 1;
+    } else if (start === sentenceStart && start < sentenceEnd && isLowSurrogate(text.charCodeAt(start))) {
+      start += 1;
     }
-    while (
+    if (
+      end > sentenceStart &&
       end < sentenceEnd &&
-      isWordCharacter(text[end - 1]) &&
-      isWordCharacter(text[end])
+      isLowSurrogate(text.charCodeAt(end)) &&
+      isHighSurrogate(text.charCodeAt(end - 1))
     ) {
       end += 1;
+    } else if (
+      end === sentenceEnd &&
+      end > start &&
+      isHighSurrogate(text.charCodeAt(end - 1))
+    ) {
+      end -= 1;
+    }
+    const codePointAt = (index: number): { char: string; width: number } => {
+      const codePoint = text.codePointAt(index);
+      if (codePoint === undefined) return { char: "", width: 0 };
+      return { char: String.fromCodePoint(codePoint), width: codePoint > 0xffff ? 2 : 1 };
+    };
+    const codePointBefore = (index: number): { char: string; width: number } => {
+      if (index <= 0) return { char: "", width: 0 };
+      const prev = text.charCodeAt(index - 1);
+      if (index >= 2 && isLowSurrogate(prev) && isHighSurrogate(text.charCodeAt(index - 2))) {
+        const codePoint = text.codePointAt(index - 2)!;
+        return { char: String.fromCodePoint(codePoint), width: 2 };
+      }
+      return { char: text[index - 1], width: 1 };
+    };
+    while (start < end) {
+      const next = codePointAt(start);
+      if (!next.char || !/\s/.test(next.char)) break;
+      start += next.width;
+    }
+    while (end > start) {
+      const prev = codePointBefore(end);
+      if (!prev.char || !/\s/.test(prev.char) || end - prev.width < start) break;
+      end -= prev.width;
+    }
+    while (start > sentenceStart) {
+      const prev = codePointBefore(start);
+      const curr = codePointAt(start);
+      if (start - prev.width < sentenceStart || !isWordCharacter(prev.char) || !isWordCharacter(curr.char)) {
+        break;
+      }
+      start -= prev.width;
+    }
+    while (end < sentenceEnd) {
+      const prev = codePointBefore(end);
+      const curr = codePointAt(end);
+      if (end + curr.width > sentenceEnd || !isWordCharacter(prev.char) || !isWordCharacter(curr.char)) {
+        break;
+      }
+      end += curr.width;
     }
     if (start >= end) {
       setPendingSelection(null);

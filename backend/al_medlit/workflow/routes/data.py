@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
+from al_medlit.auth.tenancy import assert_project_member, has_assignment_bypass
 from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.core.storage import ObjectStorage, get_object_storage
@@ -399,7 +400,13 @@ def list_label_sets(
         min_role="trainer",
         module="data",
     )
-    return service.list_label_set_versions(db, project_id, dataset_version_id)
+    member = assert_project_member(db, current_user, project_id)
+    return service.list_label_set_versions(
+        db,
+        project_id,
+        dataset_version_id,
+        include_protected=has_assignment_bypass(current_user, member),
+    )
 
 
 @router.post(
@@ -458,7 +465,13 @@ def list_split_maps(
         min_role="trainer",
         module="data",
     )
-    return service.list_split_maps(db, project_id, dataset_version_id)
+    member = assert_project_member(db, current_user, project_id)
+    return service.list_split_maps(
+        db,
+        project_id,
+        dataset_version_id,
+        include_protected=has_assignment_bypass(current_user, member),
+    )
 
 
 @router.post(
@@ -543,8 +556,10 @@ def get_composed_training_labels(
         min_role="trainer",
         module="data",
     )
+    member = assert_project_member(db, current_user, project_id)
     return service.compose_training_dataset_labels(
         db,
         project_id,
         training_dataset_version_id,
+        include_protected=has_assignment_bypass(current_user, member),
     )

@@ -2,7 +2,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from al_medlit.training.compute.slurm import SlurmResources, SSHSlurmConfig
 from al_medlit.training.runtime_profiles import (
@@ -53,6 +53,19 @@ class SSHSlurmProfileConfig(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    @field_validator("worker_image_digest")
+    @classmethod
+    def normalize_worker_image_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if normalized.lower().startswith("sha256:"):
+            normalized = normalized[7:]
+        normalized = normalized.lower()
+        if re.fullmatch(r"[0-9a-f]{64}", normalized) is None:
+            raise ValueError("worker_image_digest must be a SHA-256 digest")
+        return normalized
+
     @model_validator(mode="after")
     def validate_ascend_host(self):
         if self.site_profile == "osc_ascend" and self.host != "ascend.osc.edu":
@@ -76,6 +89,7 @@ class SSHSlurmProfileConfig(BaseModel):
             module_prelude=self.module_prelude,
             command_timeout_seconds=self.command_timeout_seconds,
             transfer_timeout_seconds=self.transfer_timeout_seconds,
+            worker_image_digest=self.worker_image_digest,
         )
 
 
@@ -140,7 +154,9 @@ def _validate_capability_attestation(config) -> None:
         "ascend",
     }:
         raise ValueError("accelerator runtime profiles require CUDA or Ascend")
-    if report.worker_image_digest != config.worker_image_digest:
+    if (report.worker_image_digest or "").removeprefix("sha256:").lower() != (
+        config.worker_image_digest
+    ):
         raise ValueError("readiness_report is not bound to worker_image_digest")
     if runtime_profile_report_sha256(report) != config.capability_report_sha256:
         raise ValueError("capability_report_sha256 does not match readiness_report")

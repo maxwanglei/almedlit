@@ -226,7 +226,9 @@ def test_local_inference_decodes_conventional_labels_as_probabilities(
     monkeypatch.setattr(
         conventional,
         "predict_window",
-        lambda model, *, target_text, sentences: labels[: len(sentences)],
+        lambda model, *, target_text, sentences, sentence_ordinals=None: labels[
+            : len(sentences)
+        ],
     )
     archive = tmp_path / "checkpoint.zip"
     with zipfile.ZipFile(archive, "w") as bundle:

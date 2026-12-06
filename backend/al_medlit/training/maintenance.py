@@ -57,8 +57,12 @@ async def run_eager_scheduled_maintenance() -> None:
 
 
 def reconcile_once(stop_requested: Event) -> None:
+    from al_medlit.workflow.services.feedback_scoring import reconcile_feedback_scoring_runs
+
     with SessionLocal() as db:
         reconcile_stale_training_runs(db, should_stop=stop_requested.is_set)
+        if not stop_requested.is_set():
+            reconcile_feedback_scoring_runs(db)
 
 
 def _reconcile_until_stopped(stop_requested: Event) -> None:

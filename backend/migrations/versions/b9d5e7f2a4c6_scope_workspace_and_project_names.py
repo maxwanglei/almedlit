@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 revision: str = "b9d5e7f2a4c6"
 down_revision: str | None = "a8c4e7d1f2b6"
@@ -98,18 +98,19 @@ def downgrade() -> None:
         batch_op.drop_constraint("uq_projects_workspace_name", type_="unique")
 
     # Preserve every row while restoring the old global keys.
-    _disambiguate_for_global_downgrade(
-        bind,
-        table_name="workspaces",
-        entity="workspace",
-        include_kind=True,
-    )
-    _disambiguate_for_global_downgrade(
-        bind,
-        table_name="projects",
-        entity="project",
-        include_kind=False,
-    )
+    if not context.is_offline_mode():
+        _disambiguate_for_global_downgrade(
+            bind,
+            table_name="workspaces",
+            entity="workspace",
+            include_kind=True,
+        )
+        _disambiguate_for_global_downgrade(
+            bind,
+            table_name="projects",
+            entity="project",
+            include_kind=False,
+        )
 
     with op.batch_alter_table("workspaces", schema=None) as batch_op:
         batch_op.create_unique_constraint(

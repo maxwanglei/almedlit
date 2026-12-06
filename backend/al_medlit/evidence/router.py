@@ -113,15 +113,21 @@ def activate_evidence_target(
         current_user,
         project_id,
         min_role="manager",
+        lock_workspace=True,
     )
-    target = service.activate_target(db, project_id, target_id, payload.version_id)
+    target = service.activate_target(
+        db, project_id, target_id, payload.version_id, commit=False
+    )
     project_service.ensure_personal_project_self_assignments(
         db,
         project_id,
         current_user,
         task_ids=[target.task_id],
         assigned_by_user=current_user,
+        commit=False,
     )
+    db.commit()
+    db.refresh(target)
     return target
 
 
@@ -141,8 +147,20 @@ def deactivate_evidence_target(
         current_user,
         project_id,
         min_role="manager",
+        lock_workspace=True,
     )
-    return service.deactivate_target(db, project_id, target_id)
+    target = service.deactivate_target(db, project_id, target_id, commit=False)
+    project_service.ensure_personal_project_self_assignments(
+        db,
+        project_id,
+        current_user,
+        task_ids=[target.task_id],
+        assigned_by_user=current_user,
+        commit=False,
+    )
+    db.commit()
+    db.refresh(target)
+    return target
 
 
 def _authorize_review_scope(

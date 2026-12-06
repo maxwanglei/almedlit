@@ -136,10 +136,16 @@ export function canPerform(
     case "training:read":
     case "training:launch":
     case "training:cancel-own":
-    case "models:read":
       return (
         hasEffectiveRole(access, "trainer") &&
         hasEffectiveCapability(access, "training")
+      );
+    case "models:read":
+      return (
+        hasEffectiveRole(access, "trainer") &&
+        (hasEffectiveCapability(access, "training") ||
+          hasEffectiveCapability(access, "inference") ||
+          hasEffectiveCapability(access, "lineage"))
       );
     case "runtime:provision":
     case "storage:provision":
@@ -184,6 +190,10 @@ export function AccessProvider({
       {children}
     </AccessContext.Provider>
   );
+}
+
+export function useOptionalAccess(): AccessSnapshot | null {
+  return useContext(AccessContext);
 }
 
 export function useAccess(): AccessSnapshot {

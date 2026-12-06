@@ -37,14 +37,17 @@ def create_document(
     lock_project_member_for_mutation(
         db, current_user, payload.project_id, min_role="manager", lock_workspace=True
     )
-    document = service.create_document(db, payload)
+    document = service.create_document(db, payload, commit=False)
     project_service.ensure_personal_project_self_assignments(
         db,
         payload.project_id,
         current_user,
         document_ids=[document.id],
         assigned_by_user=current_user,
+        commit=False,
     )
+    db.commit()
+    db.refresh(document)
     return document
 
 
@@ -133,6 +136,7 @@ def rebuild_document_structure(
         db,
         document_id,
         activate=payload.activate if payload is not None else True,
+        commit=False,
     )
     if payload is None or payload.activate:
         document = service.get_document(db, document_id)
@@ -142,7 +146,10 @@ def rebuild_document_structure(
             current_user,
             document_ids=[document_id],
             assigned_by_user=current_user,
+            commit=False,
         )
+    db.commit()
+    db.refresh(structure_version)
     return service.get_document_structure(
         db,
         document_id,
@@ -169,6 +176,7 @@ def activate_document_structure(
         db,
         document_id,
         structure_version_id,
+        commit=False,
     )
     document = service.get_document(db, document_id)
     project_service.ensure_personal_project_self_assignments(
@@ -177,7 +185,10 @@ def activate_document_structure(
         current_user,
         document_ids=[document_id],
         assigned_by_user=current_user,
+        commit=False,
     )
+    db.commit()
+    db.refresh(structure_version)
     return service.get_document_structure(
         db,
         document_id,

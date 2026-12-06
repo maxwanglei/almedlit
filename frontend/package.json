@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "AL-MedLit annotation UI — React + TypeScript",
+  "engines": {
+    "node": ">=20 <23"
+  },
   "scripts": {
     "audit:reachability": "node scripts/audit-reachability.mjs --check",
     "dev": "vite",

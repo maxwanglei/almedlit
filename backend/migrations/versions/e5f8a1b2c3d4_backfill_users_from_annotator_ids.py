@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 from passlib.context import CryptContext
 
 revision: str = "e5f8a1b2c3d4"
@@ -32,6 +32,8 @@ def _table_has_column(bind, table_name: str, column_name: str) -> bool:
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        return
     bind = op.get_bind()
     now = datetime.now(UTC)
 

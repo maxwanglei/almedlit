@@ -286,3 +286,35 @@ it("keeps the editor mounted and offers no reload for a validation error", async
   expect(screen.getByText("Shared paper editor")).toBeTruthy();
   expect(loadRoundWork).toHaveBeenCalledTimes(1);
 });
+
+it("rejects saved entity offsets that split a UTF-16 surrogate pair", async () => {
+  const source = fixture(true);
+  source.work.datasetItems[0].payload.text = "Drug 🧬 improved.";
+  source.work.decisions = [
+    {
+      id: 301,
+      project_id: 9,
+      round_item_id: source.work.roundItems[0].id,
+      output: { entities: [{ start: 6, end: 15, label: "DRUG" }] },
+      supersedes_decision_id: null,
+      decision_kind: "annotation",
+      is_initial_checkpoint: false,
+      rationale: null,
+      annotator_user_id: 5,
+      content_hash: "bad-surrogate",
+    },
+  ];
+  vi.mocked(loadRoundWork).mockResolvedValue(source.work);
+  render(
+    <PaperRoundWorkspace
+      context={source.context}
+      contexts={[source.context]}
+      currentUserId={5}
+      annotatorId="researcher"
+      onClose={vi.fn()}
+      onOpenProjectTasks={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/surrogate|boundary|saved entity/i));
+  expect(screen.queryByText("Shared paper editor")).toBeNull();
+});

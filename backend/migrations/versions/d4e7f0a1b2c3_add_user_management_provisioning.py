@@ -25,11 +25,10 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
     # The preceding schema allowed nullable 255-character display names. Normalize
     # those rows before narrowing the column so a populated PostgreSQL deployment
     # cannot fail its ALTER when legacy values exceed the new application limit.
-    bind.execute(
+    op.execute(
         sa.text(
             "UPDATE users "
             "SET display_name = SUBSTR(COALESCE(display_name, ''), 1, 120) "

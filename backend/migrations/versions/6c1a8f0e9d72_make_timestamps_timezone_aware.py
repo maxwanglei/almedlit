@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 from sqlalchemy import inspect
 
 
@@ -61,6 +61,8 @@ def _matching_timestamp_columns(
 
 
 def _alter_timestamp_columns(*, to_timezone: bool) -> None:
+    if context.is_offline_mode():
+        return
     connection = op.get_bind()
     dialect_name = connection.dialect.name
     if dialect_name == "sqlite":

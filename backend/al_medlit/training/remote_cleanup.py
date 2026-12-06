@@ -12,11 +12,40 @@ from al_medlit.core.storage import ObjectStorage
 from al_medlit.inference.models import InferenceRun
 from al_medlit.inference.service import lock_inference_run
 from al_medlit.lineage.service import register_stored_artifact
+from al_medlit.storage_reclaim import service as storage_reclaim_service
 from al_medlit.training.compute.slurm import SSHSlurmComputeBackend
 from al_medlit.training.compute_profiles import build_compute_backend
 from al_medlit.training.models import ComputeProfile
 
 logger = logging.getLogger(__name__)
+
+
+def _is_cleanup_eligible(run: InferenceRun) -> bool:
+    if run.status not in {"succeeded", "failed", "cancelled"}:
+        return False
+    if "remote_cleanup_completed_at" in run.metrics:
+        return False
+    if run.status == "succeeded" and (
+        run.diagnostics_artifact_id is None
+        or run.metrics.get("inference_log_artifact_id") is None
+    ):
+        return False
+    return True
+
+
+def _record_orphan_safely(db: Session, storage_key: str, error: BaseException) -> None:
+    try:
+        if not storage_reclaim_service.storage_key_is_referenced(db, storage_key):
+            storage_reclaim_service.record_orphaned_object(
+                db,
+                storage_key,
+                origin="remote_inference_cleanup",
+                error=error,
+                commit=True,
+            )
+    except Exception:
+        db.rollback()
+        logger.exception("Unable to record orphan object %s", storage_key)
 
 
 def cleanup_remote_inference_jobs(
@@ -26,44 +55,56 @@ def cleanup_remote_inference_jobs(
     limit: int = 100,
 ) -> int:
     cutoff = datetime.now(UTC) - timedelta(days=7)
-    runs = (
-        db.query(InferenceRun)
-        .join(ComputeProfile, ComputeProfile.id == InferenceRun.compute_profile_id)
-        .filter(
-            ComputeProfile.backend == "ssh_slurm",
-            InferenceRun.status.in_(("succeeded", "failed", "cancelled")),
-            InferenceRun.completed_at < cutoff,
-            (
-                (InferenceRun.status != "succeeded")
-                | (
-                    InferenceRun.diagnostics_artifact_id.is_not(None)
-                    & InferenceRun.metrics["inference_log_artifact_id"].as_integer().is_not(None)
-                )
-            ),
-            InferenceRun.metrics["remote_cleanup_completed_at"].as_string().is_(None),
+    candidates = [
+        (
+            run.id,
+            run.project_id,
+            run.created_by_user_id,
+            "scheduler_log_artifact_id" in run.metrics,
+            run.compute_profile,
         )
-        .order_by(InferenceRun.id)
-        .limit(min(max(limit, 1), 1000))
-        .all()
-    )
+        for run in (
+            db.query(InferenceRun)
+            .join(ComputeProfile, ComputeProfile.id == InferenceRun.compute_profile_id)
+            .filter(
+                ComputeProfile.backend == "ssh_slurm",
+                InferenceRun.status.in_(("succeeded", "failed", "cancelled")),
+                InferenceRun.completed_at < cutoff,
+                (
+                    (InferenceRun.status != "succeeded")
+                    | (
+                        InferenceRun.diagnostics_artifact_id.is_not(None)
+                        & InferenceRun.metrics["inference_log_artifact_id"].as_integer().is_not(
+                            None
+                        )
+                    )
+                ),
+                InferenceRun.metrics["remote_cleanup_completed_at"].as_string().is_(None),
+            )
+            .order_by(InferenceRun.id)
+            .limit(min(max(limit, 1), 1000))
+            .all()
+        )
+    ]
+    # End any read transaction before running external SSH/S3 calls.
+    db.rollback()
+
     cleaned = 0
-    for run in runs:
-        run_id = run.id
+    for run_id, project_id, created_by_user_id, has_scheduler_log, profile in candidates:
+        uploaded_key: str | None = None
         try:
-            run = lock_inference_run(db, run_id)
-            if run.status == "succeeded" and (
-                run.diagnostics_artifact_id is None
-                or run.metrics.get("inference_log_artifact_id") is None
-            ):
-                db.rollback()
-                continue
-            backend = build_compute_backend(run.compute_profile)
+            backend = build_compute_backend(profile)
             if not isinstance(backend, SSHSlurmComputeBackend):
                 continue
-            if "scheduler_log_artifact_id" not in run.metrics:
+
+            stored_log = None
+            if not has_scheduler_log:
                 with tempfile.TemporaryDirectory(prefix="al-medlit-scheduler-") as directory:
                     root = Path(directory)
-                    backend.collect_scheduler_logs(job_key=f"inference-{run.id}", output_root=root)
+                    backend.collect_scheduler_logs(
+                        job_key=f"inference-{run_id}",
+                        output_root=root,
+                    )
                     logs = [
                         f"{name}\n" + (root / name).read_text(encoding="utf-8", errors="replace")
                         for name in ("scheduler.stdout", "scheduler.stderr")
@@ -71,34 +112,59 @@ def cleanup_remote_inference_jobs(
                     ]
                     if logs:
                         payload = "\n".join(logs).encode()
-                        stored = storage.put_stream(
-                            f"projects/{run.project_id}/inference/runs/{run.id}/scheduler.log",
+                        stored_log = storage.put_stream(
+                            f"projects/{project_id}/inference/runs/{run_id}/scheduler.log",
                             io.BytesIO(payload),
                             length=len(payload),
                             content_type="text/plain",
                         )
-                        artifact = register_stored_artifact(
+                        uploaded_key = stored_log.key
+
+            if stored_log is not None:
+                run = lock_inference_run(db, run_id)
+                if not _is_cleanup_eligible(run) or "scheduler_log_artifact_id" in run.metrics:
+                    db.rollback()
+                    if uploaded_key is not None:
+                        _record_orphan_safely(
                             db,
-                            project_id=run.project_id,
-                            artifact_type="inference_scheduler_log",
-                            stored=stored,
-                            manifest={"run_id": run.id},
-                            created_by_user_id=run.created_by_user_id,
+                            uploaded_key,
+                            RuntimeError("Scheduler log superseded or run no longer eligible"),
                         )
-                        run.metrics = {**run.metrics, "scheduler_log_artifact_id": artifact.id}
-                        db.commit()
-                        run = lock_inference_run(db, run_id)
-            backend.cleanup_job_directory(f"inference-{run.id}")
+                        uploaded_key = None
+                    if not _is_cleanup_eligible(run):
+                        continue
+                else:
+                    artifact = register_stored_artifact(
+                        db,
+                        project_id=run.project_id,
+                        artifact_type="inference_scheduler_log",
+                        stored=stored_log,
+                        manifest={"run_id": run.id},
+                        created_by_user_id=created_by_user_id or run.created_by_user_id,
+                    )
+                    run.metrics = {**run.metrics, "scheduler_log_artifact_id": artifact.id}
+                    db.commit()
+                    uploaded_key = None
+
+            backend.cleanup_job_directory(f"inference-{run_id}")
+
+            run = lock_inference_run(db, run_id)
+            if not _is_cleanup_eligible(run):
+                db.rollback()
+                continue
             run.metrics = {
                 **run.metrics,
                 "remote_cleanup_completed_at": datetime.now(UTC).isoformat(),
             }
             db.commit()
             cleaned += 1
-        except Exception:
+        except Exception as exc:
             db.rollback()
+            if uploaded_key is not None:
+                _record_orphan_safely(db, uploaded_key, exc)
             logger.exception("Unable to clean remote inference run %s", run_id)
     profiles = db.query(ComputeProfile).filter(ComputeProfile.backend == "ssh_slurm").all()
+    db.rollback()
     for profile in profiles:
         try:
             backend = build_compute_backend(profile)

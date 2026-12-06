@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from al_medlit.core.config import settings
@@ -381,12 +381,35 @@ def reconcile_feedback_scoring_runs(
     effective_now = now or datetime.now(UTC)
     running_cutoff = effective_now - timedelta(seconds=running_stale_after_seconds)
     queued_cutoff = effective_now - timedelta(seconds=queued_stale_after_seconds)
+    queued_expire_cutoff = effective_now - timedelta(
+        seconds=max(3600, queued_stale_after_seconds * 3)
+    )
     bounded_limit = min(max(limit, 1), 1000)
     failed_ids: list[int] = []
     redispatch_ids: list[int] = []
+    running_heartbeat = func.coalesce(
+        models.FeedbackRun.heartbeat_at,
+        models.FeedbackRun.started_at,
+        models.FeedbackRun.updated_at,
+    )
+    queued_activity = func.coalesce(
+        models.FeedbackRun.updated_at,
+        models.FeedbackRun.created_at,
+    )
     candidates = (
         db.query(models.FeedbackRun.id)
-        .filter(models.FeedbackRun.status.in_(("running", "queued")))
+        .filter(
+            or_(
+                and_(
+                    models.FeedbackRun.status == "running",
+                    or_(running_heartbeat <= running_cutoff, running_heartbeat.is_(None)),
+                ),
+                and_(
+                    models.FeedbackRun.status == "queued",
+                    queued_activity <= queued_expire_cutoff,
+                ),
+            )
+        )
         .order_by(models.FeedbackRun.id)
         .limit(bounded_limit)
         .all()
@@ -400,7 +423,7 @@ def reconcile_feedback_scoring_runs(
             .one()
         )
         if run.status == "running":
-            heartbeat = run.heartbeat_at or run.started_at
+            heartbeat = run.heartbeat_at or run.started_at or run.updated_at
             if heartbeat is not None and _as_utc(heartbeat) > running_cutoff:
                 db.rollback()
                 continue
@@ -410,8 +433,8 @@ def reconcile_feedback_scoring_runs(
             run.completed_at = effective_now
             db.commit()
             failed_ids.append(run.id)
-        elif run.status == "queued" and _as_utc(run.created_at) <= (
-            effective_now - timedelta(seconds=max(3600, queued_stale_after_seconds * 3))
+        elif run.status == "queued" and _as_utc(run.updated_at or run.created_at) <= (
+            queued_expire_cutoff
         ):
             run.status = "failed"
             run.failure_code = "scoring_queue_wait_expired"

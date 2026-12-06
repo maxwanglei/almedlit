@@ -461,6 +461,14 @@ export interface EvidenceComparisonBlock {
   note: string | null;
 }
 
+export interface EvidenceReviewerCoverageRead {
+  reviewer_user_id: number;
+  start_sentence_id: number;
+  end_sentence_id: number;
+  start_sentence_ordinal: number;
+  end_sentence_ordinal: number;
+}
+
 export interface EvidenceAdjudicationRead {
   project_id: number;
   document_id: number;
@@ -468,6 +476,7 @@ export interface EvidenceAdjudicationRead {
   structure_version_id: number;
   guideline_version_id: number;
   blocks: EvidenceComparisonBlock[];
+  reviewed_coverage?: EvidenceReviewerCoverageRead[];
 }
 
 export interface EvidenceAdjudicationCreate {

@@ -1,9 +1,10 @@
 import hashlib
+import logging
 import secrets
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -29,10 +30,17 @@ from al_medlit.administration.schemas import (
 )
 from al_medlit.auth.models import User
 from al_medlit.auth.security import hash_password
-from al_medlit.core.config import settings
-from al_medlit.core.exceptions import ConflictError, ForbiddenError, NotFoundError
+from al_medlit.core.config import FORBIDDEN_BOOTSTRAP_ADMIN_PASSWORDS, settings
+from al_medlit.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from al_medlit.project.models import Project, TaskAssignment
-from al_medlit.workspace.models import Workspace, WorkspaceMember
+from al_medlit.workspace.models import Workspace, WorkspaceJoinRequest, WorkspaceMember
+
+logger = logging.getLogger(__name__)
 
 ACCOUNT_ACTION_ACTIVATION = "activation"
 ACCOUNT_ACTION_PASSWORD_RESET = "password_reset"
@@ -42,6 +50,14 @@ ACCOUNT_ACTION_PURPOSES = {
 }
 MUTABLE_ASSIGNMENT_STATUSES = ("assigned", "in_progress", "blocked")
 MUTABLE_ANNOTATION_ROUND_STATUSES = ("draft", "open")
+OPEN_TRAINING_EXPERIMENT_STATUSES = (
+    "queued",
+    "submitted",
+    "starting",
+    "running",
+    "cancel_requested",
+)
+OPEN_INFERENCE_RUN_STATUSES = ("queued", "submitted", "running")
 UNUSABLE_PASSWORD_PREFIX = "!"
 
 
@@ -473,7 +489,9 @@ def _withdraw_user_assignments(
     actor_user_id: int,
     now: datetime,
 ) -> tuple[int, list[int]]:
-    from al_medlit.workflow.models import AnnotationRound, ReviewCase
+    from al_medlit.inference.models import InferenceRun
+    from al_medlit.training.models import TrainingExperiment, TrainingJob
+    from al_medlit.workflow.models import AnnotationRound, ReviewCase, TrainingRun
 
     membership_workspace_ids = {
         workspace_id
@@ -501,6 +519,49 @@ def _withdraw_user_assignments(
         )
         .all()
     }
+    join_request_workspace_ids = {
+        workspace_id
+        for (workspace_id,) in db.query(WorkspaceJoinRequest.workspace_id)
+        .filter(
+            WorkspaceJoinRequest.user_id == user_id,
+            WorkspaceJoinRequest.status == "pending",
+        )
+        .all()
+    }
+    training_run_workspace_ids = {
+        workspace_id
+        for (workspace_id,) in db.query(Project.workspace_id)
+        .join(TrainingRun, TrainingRun.project_id == Project.id)
+        .filter(
+            TrainingRun.created_by_user_id == user_id,
+            TrainingRun.status.in_(("queued", "running")),
+        )
+        .all()
+    }
+    experiment_workspace_ids = {
+        workspace_id
+        for (workspace_id,) in db.query(Project.workspace_id)
+        .join(TrainingExperiment, TrainingExperiment.project_id == Project.id)
+        .outerjoin(TrainingJob, TrainingJob.experiment_id == TrainingExperiment.id)
+        .filter(
+            TrainingExperiment.created_by_user_id == user_id,
+            or_(
+                TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+            ),
+        )
+        .all()
+    }
+    inference_workspace_ids = {
+        workspace_id
+        for (workspace_id,) in db.query(Project.workspace_id)
+        .join(InferenceRun, InferenceRun.project_id == Project.id)
+        .filter(
+            InferenceRun.created_by_user_id == user_id,
+            InferenceRun.status.in_(OPEN_INFERENCE_RUN_STATUSES),
+        )
+        .all()
+    }
     mutable_round_rows = (
         db.query(
             AnnotationRound.id,
@@ -525,6 +586,10 @@ def _withdraw_user_assignments(
         membership_workspace_ids
         | assignment_workspace_ids
         | review_case_workspace_ids
+        | join_request_workspace_ids
+        | training_run_workspace_ids
+        | experiment_workspace_ids
+        | inference_workspace_ids
         | annotation_round_workspace_ids
     )
     if workspace_ids:
@@ -692,17 +757,79 @@ def set_user_status(
             actor_user_id=actor_user_id,
             now=now,
         )
+        pending_join_requests = (
+            db.query(WorkspaceJoinRequest)
+            .filter(
+                WorkspaceJoinRequest.user_id == user.id,
+                WorkspaceJoinRequest.status == "pending",
+            )
+            .order_by(WorkspaceJoinRequest.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        for join_request in pending_join_requests:
+            join_request.status = "rejected"
+            join_request.decided_by = actor_user_id
+            join_request.decided_at = now
+        rejected_join_request_count = len(pending_join_requests)
+
+        from al_medlit.inference.models import InferenceRun
         from al_medlit.model_artifacts import quota as artifact_quota
+        from al_medlit.model_artifacts.models import ArtifactStorageReservation
+        from al_medlit.training.compute_profiles import build_compute_backend
+        from al_medlit.training.models import TrainingExperiment, TrainingJob
         from al_medlit.workflow.models import TrainingRun
         from al_medlit.workflow.services.training_runs import lock_training_run_for_mutation
         from al_medlit.workflow.services.workspace_training import (
             _archive_abandoned_training_candidate,
         )
 
+        # Lock affected WorkspaceArtifactQuota rows in canonical ascending order
+        # before locking TrainingRun, TrainingExperiment, or TrainingJob rows.
+        run_quota_ws_ids = {
+            ws_id
+            for (ws_id,) in db.query(Project.workspace_id)
+            .join(TrainingRun, TrainingRun.project_id == Project.id)
+            .filter(
+                TrainingRun.created_by_user_id == user.id,
+                TrainingRun.status.in_(("queued", "running")),
+            )
+            .all()
+        }
+        exp_quota_ws_ids = {
+            ws_id
+            for (ws_id,) in db.query(Project.workspace_id)
+            .join(TrainingExperiment, TrainingExperiment.project_id == Project.id)
+            .outerjoin(TrainingJob, TrainingJob.experiment_id == TrainingExperiment.id)
+            .filter(
+                TrainingExperiment.created_by_user_id == user.id,
+                or_(
+                    TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                    TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                ),
+            )
+            .all()
+        }
+        job_reservation_ws_ids = {
+            ws_id
+            for (ws_id,) in db.query(ArtifactStorageReservation.workspace_id)
+            .join(TrainingJob, TrainingJob.artifact_reservation_id == ArtifactStorageReservation.id)
+            .join(TrainingExperiment, TrainingExperiment.id == TrainingJob.experiment_id)
+            .filter(
+                TrainingExperiment.created_by_user_id == user.id,
+                TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+            )
+            .all()
+        }
+        for ws_id in sorted(run_quota_ws_ids | exp_quota_ws_ids | job_reservation_ws_ids):
+            artifact_quota.lock_workspace_artifact_quota(db, workspace_id=ws_id)
+
         training_run_ids = [run_id for (run_id,) in db.query(TrainingRun.id).filter(
             TrainingRun.created_by_user_id == user.id,
             TrainingRun.status.in_(("queued", "running")),
         ).order_by(TrainingRun.id)]
+        cancelled_training_run_count = 0
         for run_id in training_run_ids:
             run = lock_training_run_for_mutation(db, run_id)
             if run.status not in {"queued", "running"}:
@@ -716,6 +843,87 @@ def set_user_status(
             run.failure_code = "owner_deactivated"
             run.failure_reason = "Training owner deactivated"
             _archive_abandoned_training_candidate(db, run, now=now)
+            cancelled_training_run_count += 1
+
+        open_job_experiment_ids = select(TrainingJob.experiment_id).where(
+            TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES)
+        )
+        open_experiments = (
+            db.query(TrainingExperiment)
+            .filter(
+                TrainingExperiment.created_by_user_id == user.id,
+                or_(
+                    TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                    TrainingExperiment.id.in_(open_job_experiment_ids),
+                ),
+            )
+            .order_by(TrainingExperiment.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        cancelled_training_experiment_count = 0
+        for experiment in open_experiments:
+            open_jobs = (
+                db.query(TrainingJob)
+                .filter(
+                    TrainingJob.experiment_id == experiment.id,
+                    TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                )
+                .order_by(TrainingJob.id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+            for job in open_jobs:
+                if job.artifact_reservation_id is not None:
+                    artifact_quota.release_artifact_reservation(
+                        db,
+                        reservation_id=job.artifact_reservation_id,
+                        reason="Training owner deactivated",
+                    )
+                job.status = "cancelled"
+                job.completed_at = now
+                job.failure_code = "owner_deactivated"
+                job.failure_reason = "Training owner deactivated"
+            if experiment.status in OPEN_TRAINING_EXPERIMENT_STATUSES:
+                experiment.status = "cancelled"
+                experiment.cancelled_at = now
+                cancelled_training_experiment_count += 1
+
+        open_inference_runs = (
+            db.query(InferenceRun)
+            .filter(
+                InferenceRun.created_by_user_id == user.id,
+                InferenceRun.status.in_(OPEN_INFERENCE_RUN_STATUSES),
+            )
+            .order_by(InferenceRun.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        cancelled_inference_run_count = 0
+        for inf_run in open_inference_runs:
+            if (
+                inf_run.external_job_id is not None
+                and inf_run.compute_profile is not None
+                and inf_run.compute_profile.backend != "local"
+            ):
+                try:
+                    build_compute_backend(inf_run.compute_profile).cancel(
+                        inf_run.external_job_id
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort remote cancel failed for inference run %s: %s",
+                        inf_run.id,
+                        exc,
+                    )
+            inf_run.status = "cancelled"
+            inf_run.completed_at = now
+            inf_run.failure_reason = "Inference owner deactivated"
+            cancelled_inference_run_count += 1
+
         revoked_action_count = _revoke_unused_actions(db, user.id, now=now)
         user.is_active = False
         user.session_version += 1
@@ -731,6 +939,10 @@ def set_user_status(
                 ),
                 "withdrawn_annotation_round_ids": withdrawn_annotation_round_ids,
                 "unassigned_review_case_count": unassigned_review_case_count,
+                "rejected_join_request_count": rejected_join_request_count,
+                "cancelled_training_run_count": cancelled_training_run_count,
+                "cancelled_training_experiment_count": cancelled_training_experiment_count,
+                "cancelled_inference_run_count": cancelled_inference_run_count,
                 "revoked_account_action_count": revoked_action_count,
             },
         )
@@ -813,6 +1025,15 @@ def complete_account_action(
         user.is_active = True
     elif not user.is_active or not _has_usable_password(user):
         raise NotFoundError("Account action link is invalid or expired")
+
+    if (
+        user.is_superuser
+        and user.username == settings.bootstrap_admin_username.strip()
+        and password.strip() in FORBIDDEN_BOOTSTRAP_ADMIN_PASSWORDS
+    ):
+        raise ValidationError(
+            "Bootstrap administrator password must not use a known default value"
+        )
 
     now = datetime.now(UTC)
     user.password_hash = hash_password(password)

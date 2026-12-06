@@ -80,4 +80,24 @@ describe("AccessContext policy", () => {
       canPerform({ ...workspaceAdmin, isSuperuser: true }, "system:admin"),
     ).toBe(true);
   });
+
+  it("permits models:read under inference or lineage capabilities without training:launch", () => {
+    for (const capability of ["inference", "lineage"] as const) {
+      const access = createAccessSnapshot({
+        workspaceId: 1,
+        workspaceKind: "team",
+        membershipRole: "trainer",
+        effectiveCapabilities: [capability],
+      });
+      expect(canPerform(access, "models:read")).toBe(true);
+      expect(canPerform(access, "training:launch")).toBe(false);
+    }
+    const annotateOnly = createAccessSnapshot({
+      workspaceId: 1,
+      workspaceKind: "team",
+      membershipRole: "trainer",
+      effectiveCapabilities: ["annotation"],
+    });
+    expect(canPerform(annotateOnly, "models:read")).toBe(false);
+  });
 });
