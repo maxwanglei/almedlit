@@ -453,3 +453,227 @@ def test_structured_preparation_does_not_materialize_unrelated_history(
         )
     assert response.status_code == status, response.text
     assert not (loads.item_ids & (protected | learning))
+
+
+def test_protected_keys_for_dataset_version_multihop_avoids_unrelated_history(
+    db, workflow_scope, workflow_data, testing_session_factory, test_engine,
+):
+    from al_medlit.workflow.services.holdouts import protected_keys_for_dataset_version
+
+    project_id = workflow_scope.project.id
+    task_id = workflow_data.task_version.id
+    unrelated_protected, unrelated_learning, unrelated_versions = _history(
+        db, project_id, count=5, prefix="unrelated-multihop", task_version_id=task_id,
+    )
+
+    root_ds = models.Dataset(project_id=project_id, name="Chain root", source_type="upload")
+    db.add(root_ds)
+    db.flush()
+    v1 = models.DatasetVersion(
+        project_id=project_id,
+        dataset_id=root_ds.id,
+        version_number=1,
+        source_revision="chain-v1",
+        source_format="jsonl",
+        content_hash=_canonical_hash(["chain-v1"]),
+        item_count=3,
+    )
+    db.add(v1)
+    db.flush()
+    v1_test = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v1.id,
+        stable_key="root-test",
+        group_key="root-group",
+        payload={"text": "Root test text"},
+        content_hash=_canonical_hash({"text": "Root test text"}),
+    )
+    v1_peer = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v1.id,
+        stable_key="root-peer",
+        group_key="root-group",
+        payload={"text": "Root peer text"},
+        content_hash=_canonical_hash({"text": "Root peer text"}),
+    )
+    v1_clean = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v1.id,
+        stable_key="root-clean",
+        group_key="clean-group",
+        payload={"text": "Root clean text"},
+        content_hash=_canonical_hash({"text": "Root clean text"}),
+    )
+    db.add_all([v1_test, v1_peer, v1_clean])
+    db.flush()
+    db.add(
+        models.SplitMap(
+            project_id=project_id,
+            dataset_version_id=v1.id,
+            name="chain-v1-split",
+            strategy="manual",
+            assignments={"root-test": "test", "root-peer": "pool", "root-clean": "pool"},
+            protected_splits=["test"],
+            content_hash=_canonical_hash(["chain-v1-split"]),
+        )
+    )
+
+    prep_ds = models.Dataset(project_id=project_id, name="Chain prep", source_type="generated")
+    db.add(prep_ds)
+    db.flush()
+    v2 = models.DatasetVersion(
+        project_id=project_id,
+        dataset_id=prep_ds.id,
+        version_number=1,
+        source_revision="chain-v2",
+        source_format="other",
+        provenance={
+            "ingestion": "training_preparation_v1",
+            "items": {
+                "hop-peer": {
+                    "origins": [{"dataset_item_id": v1_peer.id}],
+                    "identity_tokens": [],
+                },
+                "hop-sibling": {
+                    "origins": [{"dataset_item_id": v1_clean.id}],
+                    "identity_tokens": [],
+                },
+                "hop-independent": {
+                    "origins": [],
+                    "identity_tokens": [],
+                },
+            },
+        },
+        content_hash=_canonical_hash(["chain-v2"]),
+        item_count=3,
+    )
+    db.add(v2)
+    db.flush()
+    v2_peer = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        stable_key="hop-peer",
+        group_key="hop-group",
+        payload={"text": "Hop peer"},
+        content_hash=_canonical_hash({"text": "Hop peer"}),
+    )
+    v2_sibling = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        stable_key="hop-sibling",
+        group_key="hop-group",
+        payload={"text": "Hop sibling"},
+        content_hash=_canonical_hash({"text": "Hop sibling"}),
+    )
+    v2_independent = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        stable_key="hop-independent",
+        group_key="independent-group",
+        payload={"text": "Hop independent"},
+        content_hash=_canonical_hash({"text": "Hop independent"}),
+    )
+    db.add_all([v2_peer, v2_sibling, v2_independent])
+    db.flush()
+    v2_split = models.SplitMap(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        name="chain-v2-split",
+        strategy="manual",
+        assignments={"hop-peer": "pool", "hop-sibling": "pool", "hop-independent": "pool"},
+        protected_splits=["test"],
+        content_hash=_canonical_hash(["chain-v2-split"]),
+    )
+    db.add(v2_split)
+    db.flush()
+    db.add(
+        models.TrainingDatasetVersion(
+            project_id=project_id,
+            name="chain-v2-training",
+            dataset_version_id=v2.id,
+            task_version_id=task_id,
+            split_map_id=v2_split.id,
+            preparation_manifest={"kind": "training_preparation_v1"},
+            content_hash=_canonical_hash(["chain-v2-training"]),
+        )
+    )
+
+    leaf_ds = models.Dataset(project_id=project_id, name="Chain leaf", source_type="generated")
+    db.add(leaf_ds)
+    db.flush()
+    v3 = models.DatasetVersion(
+        project_id=project_id,
+        dataset_id=leaf_ds.id,
+        version_number=1,
+        source_revision="chain-v3",
+        source_format="other",
+        provenance={
+            "ingestion": "training_preparation_v1",
+            "items": {
+                "leaf-derived": {
+                    "origins": [{"dataset_item_id": v2_sibling.id}],
+                    "identity_tokens": [],
+                },
+                "leaf-clean": {
+                    "origins": [{"dataset_item_id": v2_independent.id}],
+                    "identity_tokens": [],
+                },
+            },
+        },
+        content_hash=_canonical_hash(["chain-v3"]),
+        item_count=2,
+    )
+    db.add(v3)
+    db.flush()
+    db.add_all([
+        models.DatasetItem(
+            project_id=project_id,
+            dataset_version_id=v3.id,
+            stable_key="leaf-derived",
+            group_key="leaf-group",
+            payload={"text": "Leaf derived"},
+            content_hash=_canonical_hash({"text": "Leaf derived"}),
+        ),
+        models.DatasetItem(
+            project_id=project_id,
+            dataset_version_id=v3.id,
+            stable_key="leaf-clean",
+            group_key="leaf-clean-group",
+            payload={"text": "Leaf clean"},
+            content_hash=_canonical_hash({"text": "Leaf clean"}),
+        ),
+    ])
+    db.flush()
+    v3_split = models.SplitMap(
+        project_id=project_id,
+        dataset_version_id=v3.id,
+        name="chain-v3-split",
+        strategy="manual",
+        assignments={"leaf-derived": "pool", "leaf-clean": "pool"},
+        protected_splits=["test"],
+        content_hash=_canonical_hash(["chain-v3-split"]),
+    )
+    db.add(v3_split)
+    db.flush()
+    db.add(
+        models.TrainingDatasetVersion(
+            project_id=project_id,
+            name="chain-v3-training",
+            dataset_version_id=v3.id,
+            task_version_id=task_id,
+            split_map_id=v3_split.id,
+            preparation_manifest={"kind": "training_preparation_v1"},
+            content_hash=_canonical_hash(["chain-v3-training"]),
+        )
+    )
+    db.commit()
+    v3_id = v3.id
+
+    with testing_session_factory() as fresh:
+        fresh_v3 = fresh.get(models.DatasetVersion, v3_id)
+        with _capture_loads(test_engine) as loads:
+            actual = protected_keys_for_dataset_version(fresh, fresh_v3, task_version_id=None)
+
+    assert actual == {"leaf-derived"}
+    assert not (loads.version_ids & unrelated_versions)
+    assert not (loads.item_ids & (unrelated_protected | unrelated_learning))

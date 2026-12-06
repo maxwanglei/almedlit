@@ -111,6 +111,30 @@ def _related_dataset_items(
             return candidates, origins, ancestry
 
 
+def _expand_protected_closure(
+    candidates: dict[int, models.DatasetItem],
+    origins: dict[int, set[int]],
+    protected: set[int],
+) -> set[int]:
+    """Propagate protection across dataset groups and preparation origins."""
+    protected = set(protected)
+    while True:
+        protected_groups = {
+            (item.dataset_version_id, item.group_key)
+            for item in candidates.values()
+            if item.id in protected and item.group_key is not None
+        }
+        related = {
+            item.id
+            for item in candidates.values()
+            if (item.dataset_version_id, item.group_key) in protected_groups
+            or origins[item.id] & protected
+        }
+        if related.issubset(protected):
+            return protected
+        protected.update(related)
+
+
 def protected_dataset_item_ids(
     db: Session, items: list[models.DatasetItem], task_version_id: int
 ) -> set[int]:
@@ -156,21 +180,8 @@ def protected_dataset_item_ids(
         protected.update(
             item.id for item in current if constraints.get(item.stable_key) == {"test"}
         )
-    while True:
-        protected_groups = {
-            (item.dataset_version_id, item.group_key)
-            for item in candidates.values()
-            if item.id in protected and item.group_key is not None
-        }
-        related = {
-            item.id
-            for item in candidates.values()
-            if (item.dataset_version_id, item.group_key) in protected_groups
-            or origins[item.id] & protected
-        }
-        if related.issubset(protected):
-            return {item.id for item in items if item.id in protected}
-        protected.update(related)
+    protected = _expand_protected_closure(candidates, origins, protected)
+    return {item.id for item in items if item.id in protected}
 
 
 def _item_identity(
@@ -385,7 +396,7 @@ def protected_keys_for_dataset_version(
         return protected_keys
 
     versions: dict[int, models.DatasetVersion] = {dataset_version.id: dataset_version}
-    candidates, _, ancestry = _related_dataset_items(db, items, versions)
+    candidates, origins, ancestry = _related_dataset_items(db, items, versions)
     identity_ids: set[int] = set()
     identity_tokens: set[str] = set()
     identities: dict[int, tuple[set[int], set[str]]] = {}
@@ -408,18 +419,15 @@ def protected_keys_for_dataset_version(
     protected_item_ids = {
         candidate.id
         for candidate in candidates.values()
-        if identities[candidate.id][0] & hist_ids or identities[candidate.id][1] & hist_tokens
-    }
-    protected_groups = {
-        (candidate.dataset_version_id, candidate.group_key)
-        for candidate in candidates.values()
-        if (candidate.id in protected_item_ids or candidate.stable_key in protected_keys)
-        and candidate.group_key is not None
-    }
-    for item in items:
         if (
-            item.id in protected_item_ids
-            or (item.dataset_version_id, item.group_key) in protected_groups
-        ):
-            protected_keys.add(item.stable_key)
+            identities[candidate.id][0] & hist_ids
+            or identities[candidate.id][1] & hist_tokens
+            or (
+                candidate.dataset_version_id == dataset_version.id
+                and candidate.stable_key in protected_keys
+            )
+        )
+    }
+    protected_item_ids = _expand_protected_closure(candidates, origins, protected_item_ids)
+    protected_keys.update(item.stable_key for item in items if item.id in protected_item_ids)
     return protected_keys

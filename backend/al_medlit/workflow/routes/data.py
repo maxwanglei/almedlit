@@ -312,13 +312,21 @@ def list_dataset_versions(
         min_role="trainer",
         module="data",
     )
-    return service.list_dataset_versions(db, project_id, dataset_id)
+    member = assert_project_member(db, current_user, project_id)
+    return service.list_dataset_versions(
+        db,
+        project_id,
+        dataset_id,
+        include_protected=has_assignment_bypass(current_user, member),
+    )
 
 
 @router.get("/datasets/items", response_model=list[schemas.DatasetItemRead])
 def list_dataset_items(
     project_id: int = Query(...),
     dataset_version_id: int = Query(...),
+    limit: int = Query(default=500, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -329,7 +337,15 @@ def list_dataset_items(
         min_role="trainer",
         module="data",
     )
-    return service.list_dataset_items(db, project_id, dataset_version_id)
+    member = assert_project_member(db, current_user, project_id)
+    return service.list_dataset_items(
+        db,
+        project_id,
+        dataset_version_id,
+        include_protected=has_assignment_bypass(current_user, member),
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post(

@@ -1,5 +1,6 @@
 """Domain operations for the canonical learning workflow."""
 
+import copy
 import csv
 import hashlib
 import io
@@ -255,11 +256,212 @@ def create_project_corpus_dataset_version(
     return create_dataset_version(db, version_data, actor)
 
 
+def _redact_provenance_items(
+    db: Session,
+    version: models.DatasetVersion,
+) -> dict:
+    """Return a detached provenance copy without protected item identities."""
+    provenance = copy.deepcopy(version.provenance or {})
+    items_provenance = provenance.get("items")
+    if not items_provenance or not isinstance(items_provenance, (dict, list)):
+        return provenance
+
+    from .holdouts import protected_keys_for_dataset_version
+
+    protected_keys = protected_keys_for_dataset_version(db, version)
+    if isinstance(items_provenance, dict):
+        provenance["items"] = {
+            key: value
+            for key, value in items_provenance.items()
+            if key not in protected_keys
+        }
+        return provenance
+
+    protected_ids = {
+        item_id
+        for item_id, stable_key in db.query(models.DatasetItem.id, models.DatasetItem.stable_key)
+        .filter(
+            models.DatasetItem.project_id == version.project_id,
+            models.DatasetItem.dataset_version_id == version.id,
+        )
+        if stable_key in protected_keys
+    }
+    provenance["items"] = [
+        entry
+        for entry in items_provenance
+        if not (
+            isinstance(entry, dict)
+            and (
+                entry.get("stable_key") in protected_keys
+                or entry.get("key") in protected_keys
+                or entry.get("dataset_item_id") in protected_ids
+            )
+        )
+    ]
+    return provenance
+
+
+def _matching_imported_label_fields(
+    db: Session,
+    dataset_version: models.DatasetVersion,
+    items: list[models.DatasetItem],
+    known_input_fields: set[str],
+) -> set[str]:
+    """Match imported LabelSetVersion mappings back to source payload columns."""
+    imported_label_sets = (
+        db.query(models.LabelSetVersion)
+        .filter(
+            models.LabelSetVersion.project_id == dataset_version.project_id,
+            models.LabelSetVersion.dataset_version_id == dataset_version.id,
+            models.LabelSetVersion.source_kind == "imported",
+        )
+        .all()
+    )
+    if not imported_label_sets or not items:
+        return set()
+
+    match_excluded = set(known_input_fields)
+    task_version_ids = {label_set.task_version_id for label_set in imported_label_sets}
+    if task_version_ids:
+        tasks = (
+            db.query(models.TaskVersion)
+            .filter(
+                models.TaskVersion.project_id == dataset_version.project_id,
+                models.TaskVersion.id.in_(task_version_ids),
+            )
+            .all()
+        )
+        for task_version in tasks:
+            schema = (
+                task_version.input_schema
+                if isinstance(task_version.input_schema, dict)
+                else {}
+            )
+            properties = schema.get("properties") if "type" in schema else schema
+            if isinstance(properties, dict):
+                match_excluded.update(
+                    field for field in properties if isinstance(field, str) and field
+                )
+
+    items_by_key = {item.stable_key: item for item in items}
+    matched: set[str] = set()
+    for label_set in imported_label_sets:
+        expected_labels = label_set.labels
+        if not isinstance(expected_labels, dict) or not expected_labels:
+            continue
+        if not set(expected_labels).issubset(items_by_key):
+            continue
+        common_fields: set[str] | None = None
+        for key in expected_labels:
+            payload = items_by_key[key].payload
+            if not isinstance(payload, dict):
+                common_fields = set()
+                break
+            keys = set(payload) - match_excluded
+            common_fields = keys if common_fields is None else (common_fields & keys)
+        if not common_fields:
+            continue
+        for field in sorted(common_fields):
+            if all(
+                items_by_key[key].payload[field] == expected
+                for key, expected in expected_labels.items()
+            ):
+                matched.add(field)
+    return matched
+
+
+def _dataset_version_label_fields(
+    db: Session,
+    dataset_version: models.DatasetVersion,
+    items: list[models.DatasetItem],
+) -> set[str]:
+    """Identify payload fields carrying imported ground-truth labels for this version."""
+    provenance = dataset_version.provenance or {}
+    is_prepared = provenance.get("ingestion") == "training_preparation_v1"
+
+    label_fields: set[str] = set()
+    known_input_fields: set[str] = set()
+    for key in ("stable_key_field", "group_key_field"):
+        value = provenance.get(key)
+        if isinstance(value, str) and value:
+            known_input_fields.add(value)
+
+    def _add_label_field(value: Any) -> None:
+        if isinstance(value, str) and value:
+            label_fields.add(value)
+
+    def _add_mapping_inputs(mapping: Any, *, use_keys: bool) -> None:
+        if not isinstance(mapping, dict):
+            return
+        fields = mapping.keys() if use_keys else mapping.values()
+        for field in fields:
+            if isinstance(field, str) and field:
+                known_input_fields.add(field)
+
+    _add_label_field(provenance.get("label_field"))
+    _add_label_field(provenance.get("target_field"))
+    raw_label_fields = provenance.get("label_fields")
+    if isinstance(raw_label_fields, (list, tuple, set)):
+        for field in raw_label_fields:
+            _add_label_field(field)
+
+    prov_sources = provenance.get("sources")
+    if isinstance(prov_sources, list):
+        for source in prov_sources:
+            if not isinstance(source, dict):
+                continue
+            if is_prepared or source.get("dataset_version_id") == dataset_version.id:
+                _add_label_field(source.get("label_field"))
+                _add_mapping_inputs(source.get("input_mapping"), use_keys=is_prepared)
+
+    for tdv in (
+        db.query(models.TrainingDatasetVersion)
+        .filter(models.TrainingDatasetVersion.project_id == dataset_version.project_id)
+        .all()
+    ):
+        manifest = tdv.preparation_manifest if isinstance(tdv.preparation_manifest, dict) else {}
+        prep = tdv.preprocessing if isinstance(tdv.preprocessing, dict) else {}
+        if tdv.dataset_version_id == dataset_version.id:
+            input_field = prep.get("input_field")
+            if isinstance(input_field, str) and input_field:
+                known_input_fields.add(input_field)
+            if (
+                manifest.get("kind") != "training_preparation_v1"
+                and "target_label_set_version_id" not in prep
+            ):
+                _add_label_field(prep.get("target_field"))
+        request = manifest.get("request")
+        for source_list in (
+            manifest.get("sources"),
+            request.get("sources") if isinstance(request, dict) else None,
+        ):
+            if not isinstance(source_list, list):
+                continue
+            for source in source_list:
+                if not isinstance(source, dict):
+                    continue
+                if source.get("dataset_version_id") == dataset_version.id:
+                    _add_label_field(source.get("label_field"))
+                    _add_mapping_inputs(source.get("input_mapping"), use_keys=False)
+                elif tdv.dataset_version_id == dataset_version.id:
+                    _add_label_field(source.get("label_field"))
+                    _add_mapping_inputs(source.get("input_mapping"), use_keys=True)
+
+    label_fields.update(
+        _matching_imported_label_fields(db, dataset_version, items, known_input_fields)
+    )
+    return label_fields - known_input_fields
+
+
 def list_dataset_versions(
-    db: Session, project_id: int, dataset_id: int
-) -> list[models.DatasetVersion]:
+    db: Session,
+    project_id: int,
+    dataset_id: int,
+    *,
+    include_protected: bool = True,
+) -> list[models.DatasetVersion] | list[schemas.DatasetVersionRead]:
     _scoped(db, models.Dataset, dataset_id, project_id, "Dataset")
-    return (
+    versions = (
         db.query(models.DatasetVersion)
         .filter(
             models.DatasetVersion.project_id == project_id,
@@ -268,24 +470,75 @@ def list_dataset_versions(
         .order_by(models.DatasetVersion.version_number)
         .all()
     )
+    if include_protected or not versions:
+        return versions
+    return [
+        schemas.DatasetVersionRead.model_validate(version).model_copy(
+            update={"provenance": _redact_provenance_items(db, version)}
+        )
+        for version in versions
+    ]
 
 
 def list_dataset_items(
-    db: Session, project_id: int, dataset_version_id: int
-) -> list[models.DatasetItem]:
-    _scoped(
+    db: Session,
+    project_id: int,
+    dataset_version_id: int,
+    *,
+    include_protected: bool = True,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[models.DatasetItem] | list[schemas.DatasetItemRead]:
+    dataset_version = _scoped(
         db,
         models.DatasetVersion,
         dataset_version_id,
         project_id,
         "Dataset version",
     )
-    return (
+    query = (
         db.query(models.DatasetItem)
-        .filter(models.DatasetItem.dataset_version_id == dataset_version_id)
+        .filter(
+            models.DatasetItem.project_id == project_id,
+            models.DatasetItem.dataset_version_id == dataset_version_id,
+        )
         .order_by(models.DatasetItem.id)
-        .all()
     )
+    if include_protected:
+        if offset:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
+        return query.all()
+
+    items = query.all()
+    if not items:
+        return []
+
+    from .holdouts import protected_keys_for_dataset_version
+
+    protected_keys = protected_keys_for_dataset_version(db, dataset_version)
+    label_fields = _dataset_version_label_fields(db, dataset_version, items)
+    visible = [item for item in items if item.stable_key not in protected_keys]
+    sliced = visible[offset : offset + limit] if limit is not None else visible[offset:]
+    redacted: list[schemas.DatasetItemRead] = []
+    for item in sliced:
+        serialized = schemas.DatasetItemRead.model_validate(item)
+        if not label_fields:
+            redacted.append(
+                serialized.model_copy(update={"payload": copy.deepcopy(item.payload)})
+            )
+            continue
+        stripped_payload = {
+            key: copy.deepcopy(value)
+            for key, value in item.payload.items()
+            if key not in label_fields
+        }
+        update: dict[str, Any] = {"payload": stripped_payload}
+        if stripped_payload.keys() != item.payload.keys():
+            update["content_hash"] = _canonical_hash(stripped_payload)
+        redacted.append(serialized.model_copy(update=update))
+    return redacted
 
 
 def _read_dataset_upload(stream) -> bytes:

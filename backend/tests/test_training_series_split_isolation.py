@@ -325,3 +325,202 @@ def test_reordered_positional_csv_preserves_article_boundaries_across_series(cli
         (second_by_text[text] == "test") == (split == "test")
         for text, split in first_by_text.items()
     )
+
+
+def test_protected_keys_for_dataset_version_propagates_multihop_group_and_origins(client, db):
+    from al_medlit.workflow.services.holdouts import protected_keys_for_dataset_version
+
+    project, task = _context(client)
+    project_id = project["id"]
+    task_id = task["id"]
+
+    # Hop 0: raw source V1 with a protected item ("v1-test") sharing group_key="g1" with "v1-peer",
+    # plus unrelated/clean items so identity tokens don't directly match V1's test item later.
+    v1_resp = _source(
+        client,
+        project,
+        "Hop 1 raw",
+        [
+            {"key": "v1-test", "group": "g1", "text": "Holdout root", "label": "yes"},
+            {"key": "v1-peer", "group": "g1", "text": "Same article peer", "label": "yes"},
+            {"key": "v1-other", "group": "g_other", "text": "Unrelated paper", "label": "no"},
+            {"key": "v1-clean", "group": "g_clean", "text": "Clean paper", "label": "no"},
+        ],
+    )
+    v1 = db.get(models.DatasetVersion, v1_resp["id"])
+    v1_items = {
+        item.stable_key: item
+        for item in db.query(models.DatasetItem).filter_by(dataset_version_id=v1.id)
+    }
+    v1_split = models.SplitMap(
+        project_id=project_id,
+        dataset_version_id=v1.id,
+        name="hop-1-split",
+        strategy="manual",
+        assignments={
+            "v1-test": "test",
+            "v1-peer": "pool",
+            "v1-other": "pool",
+            "v1-clean": "pool",
+        },
+        protected_splits=["test"],
+        content_hash=_canonical_hash(["hop-1-split"]),
+    )
+    db.add(v1_split)
+    db.flush()
+
+    # Hop 1 -> 2: prepared V2 where "v2-from-peer" derives from "v1-peer" (not directly from
+    # "v1-test") and shares group_key="g2" with "v2-sibling" (whose own origin is "v1-other").
+    ds2 = models.Dataset(project_id=project_id, name="Hop 2 prepared", source_type="generated")
+    db.add(ds2)
+    db.flush()
+    v2 = models.DatasetVersion(
+        project_id=project_id,
+        dataset_id=ds2.id,
+        version_number=1,
+        source_revision="hop-2",
+        source_format="other",
+        provenance={
+            "ingestion": "training_preparation_v1",
+            "items": {
+                "v2-from-peer": {
+                    "origins": [{"dataset_item_id": v1_items["v1-peer"].id}],
+                    "identity_tokens": [],
+                },
+                "v2-sibling": {
+                    "origins": [{"dataset_item_id": v1_items["v1-other"].id}],
+                    "identity_tokens": [],
+                },
+            },
+        },
+        content_hash=_canonical_hash(["hop-2"]),
+        item_count=2,
+    )
+    db.add(v2)
+    db.flush()
+    v2_from_peer = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        stable_key="v2-from-peer",
+        group_key="g2",
+        payload={"text": "Same article peer"},
+        content_hash=_canonical_hash({"text": "Same article peer"}),
+    )
+    v2_sibling = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        stable_key="v2-sibling",
+        group_key="g2",
+        payload={"text": "Unrelated paper"},
+        content_hash=_canonical_hash({"text": "Unrelated paper"}),
+    )
+    db.add_all([v2_from_peer, v2_sibling])
+    db.flush()
+    v2_split = models.SplitMap(
+        project_id=project_id,
+        dataset_version_id=v2.id,
+        name="hop-2-split",
+        strategy="manual",
+        assignments={"v2-from-peer": "pool", "v2-sibling": "pool"},
+        protected_splits=["test"],
+        content_hash=_canonical_hash(["hop-2-split"]),
+    )
+    db.add(v2_split)
+    db.flush()
+    db.add(
+        models.TrainingDatasetVersion(
+            project_id=project_id,
+            name="hop-2-training",
+            dataset_version_id=v2.id,
+            task_version_id=task_id,
+            split_map_id=v2_split.id,
+            preparation_manifest={"kind": "training_preparation_v1"},
+            content_hash=_canonical_hash(["hop-2-training"]),
+        )
+    )
+
+    # Hop 2 -> 3: prepared V3 where "v3-from-sibling" derives from "v2-sibling" and shares
+    # group_key="g3" with "v3-sibling", plus an independent "v3-clean".
+    ds3 = models.Dataset(project_id=project_id, name="Hop 3 prepared", source_type="generated")
+    db.add(ds3)
+    db.flush()
+    v3 = models.DatasetVersion(
+        project_id=project_id,
+        dataset_id=ds3.id,
+        version_number=1,
+        source_revision="hop-3",
+        source_format="other",
+        provenance={
+            "ingestion": "training_preparation_v1",
+            "items": {
+                "v3-from-sibling": {
+                    "origins": [{"dataset_item_id": v2_sibling.id}],
+                    "identity_tokens": [],
+                },
+                "v3-sibling": {
+                    "origins": [{"dataset_item_id": v1_items["v1-other"].id}],
+                    "identity_tokens": [],
+                },
+                "v3-clean": {
+                    "origins": [{"dataset_item_id": v1_items["v1-clean"].id}],
+                    "identity_tokens": [],
+                },
+            },
+        },
+        content_hash=_canonical_hash(["hop-3"]),
+        item_count=3,
+    )
+    db.add(v3)
+    db.flush()
+    v3_from_sibling = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v3.id,
+        stable_key="v3-from-sibling",
+        group_key="g3",
+        payload={"text": "Hop 3 origin peer"},
+        content_hash=_canonical_hash({"text": "Hop 3 origin peer"}),
+    )
+    v3_sibling = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v3.id,
+        stable_key="v3-sibling",
+        group_key="g3",
+        payload={"text": "Hop 3 group sibling"},
+        content_hash=_canonical_hash({"text": "Hop 3 group sibling"}),
+    )
+    v3_clean = models.DatasetItem(
+        project_id=project_id,
+        dataset_version_id=v3.id,
+        stable_key="v3-clean",
+        group_key="g_clean_3",
+        payload={"text": "Clean paper"},
+        content_hash=_canonical_hash({"text": "Clean paper"}),
+    )
+    db.add_all([v3_from_sibling, v3_sibling, v3_clean])
+    db.flush()
+    v3_split = models.SplitMap(
+        project_id=project_id,
+        dataset_version_id=v3.id,
+        name="hop-3-split",
+        strategy="manual",
+        assignments={"v3-from-sibling": "pool", "v3-sibling": "pool", "v3-clean": "pool"},
+        protected_splits=["test"],
+        content_hash=_canonical_hash(["hop-3-split"]),
+    )
+    db.add(v3_split)
+    db.flush()
+    db.add(
+        models.TrainingDatasetVersion(
+            project_id=project_id,
+            name="hop-3-training",
+            dataset_version_id=v3.id,
+            task_version_id=task_id,
+            split_map_id=v3_split.id,
+            preparation_manifest={"kind": "training_preparation_v1"},
+            content_hash=_canonical_hash(["hop-3-training"]),
+        )
+    )
+    db.commit()
+
+    protected_keys = protected_keys_for_dataset_version(db, v3, task_version_id=None)
+    assert protected_keys == {"v3-from-sibling", "v3-sibling"}

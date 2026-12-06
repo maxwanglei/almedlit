@@ -642,3 +642,410 @@ def test_create_project_without_workspace_id_requires_system_default_membership(
         .all()
         == []
     )
+
+
+def test_trainer_dataset_items_and_versions_hide_holdouts_and_imported_labels(client, db):
+    import hashlib
+
+    from al_medlit.project import service as project_service
+    from al_medlit.project.schemas import ProjectCreate
+    from al_medlit.workflow import models
+    from al_medlit.workflow.services.common import _canonical_hash
+    from al_medlit.workspace import capability_service
+    from al_medlit.workspace import service as workspace_service
+
+    manager = _make_user(db, "dataset-leak-manager")
+    trainer = _make_user(db, "dataset-leak-trainer")
+    annotator = _make_user(db, "dataset-leak-annotator")
+    workspace = workspace_service.create_team_workspace(db, manager, name="Dataset Leak WS")
+    capability_service.set_capability(
+        db,
+        workspace.id,
+        preset="full",
+        actor_user_id=manager.id,
+    )
+    workspace_service.add_member(db, workspace.id, trainer.id, role="trainer")
+    workspace_service.add_member(db, workspace.id, annotator.id, role="annotator")
+    project = project_service.create_project(
+        db,
+        ProjectCreate(name="dataset-leak-project", workspace_id=workspace.id),
+    )
+    db.commit()
+
+    manager_headers = _headers_for(manager)
+    trainer_headers = _headers_for(trainer)
+    annotator_headers = _headers_for(annotator)
+
+    task_def = client.post(
+        "/api/tasks",
+        json={"project_id": project.id, "key": "cls-leak", "name": "Classify"},
+        headers=manager_headers,
+    )
+    assert task_def.status_code == 201, task_def.text
+    task_ver = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": project.id,
+            "task_definition_id": task_def.json()["id"],
+            "task_kind": "classification",
+            "input_schema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {"text": {"type": "string", "minLength": 1}},
+                "additionalProperties": False,
+            },
+            "output_schema": {"type": "string", "enum": ["yes", "no"]},
+        },
+        headers=manager_headers,
+    )
+    assert task_ver.status_code == 201, task_ver.text
+    task_id = task_ver.json()["id"]
+
+    # 1. Uploaded CSV with label column used to prepare a training dataset.
+    csv_ds = client.post(
+        "/api/datasets",
+        json={"project_id": project.id, "name": "Uploaded CSV", "source_type": "upload"},
+        headers=manager_headers,
+    ).json()
+    csv_bytes = (
+        b"id,text,label\n"
+        b"c0,Paper zero,yes\n"
+        b"c1,Paper one,no\n"
+        b"c2,Paper two,yes\n"
+        b"c3,Paper three,no\n"
+        b"c4,Paper four,yes\n"
+    )
+    csv_ver = client.post(
+        f"/api/projects/{project.id}/datasets/{csv_ds['id']}/versions/upload",
+        data={"source_format": "csv", "stable_key_field": "id"},
+        files={"file": ("papers.csv", csv_bytes, "text/csv")},
+        headers=manager_headers,
+    )
+    assert csv_ver.status_code == 201, csv_ver.text
+    csv_ver_id = csv_ver.json()["id"]
+
+    prep = client.post(
+        f"/api/projects/{project.id}/training-datasets/prepare",
+        json={
+            "name": "Prepared leakage check",
+            "task_version_id": task_id,
+            "sources": [{"dataset_version_id": csv_ver_id, "label_field": "label"}],
+            "seed": 7,
+            "idempotency_key": "prep-leak-check",
+        },
+        headers=manager_headers,
+    )
+    assert prep.status_code == 201, prep.text
+    prepared_ver_id = prep.json()["training_dataset_version"]["dataset_version_id"]
+    prepared_ds_id = db.get(models.DatasetVersion, prepared_ver_id).dataset_id
+    split_id = prep.json()["training_dataset_version"]["split_map_id"]
+    split_assignments = db.get(models.SplitMap, split_id).assignments
+    prepared_test_keys = {k for k, v in split_assignments.items() if v == "test"}
+    assert prepared_test_keys
+
+    # Annotator cannot read dataset items at all.
+    assert (
+        client.get(
+            "/api/datasets/items",
+            params={"project_id": project.id, "dataset_version_id": prepared_ver_id},
+            headers=annotator_headers,
+        ).status_code
+        == 403
+    )
+
+    # Prepared dataset: manager gets all items including test; trainer gets only non-test items.
+    mgr_prepared_items = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": prepared_ver_id},
+        headers=manager_headers,
+    )
+    assert mgr_prepared_items.status_code == 200
+    assert {item["stable_key"] for item in mgr_prepared_items.json()} == set(split_assignments)
+
+    trn_prepared_items = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": prepared_ver_id},
+        headers=trainer_headers,
+    )
+    assert trn_prepared_items.status_code == 200
+    trn_prepared_keys = {item["stable_key"] for item in trn_prepared_items.json()}
+    assert trn_prepared_keys == set(split_assignments) - prepared_test_keys
+    assert not (trn_prepared_keys & prepared_test_keys)
+
+    # Prepared dataset versions: trainer provenance["items"] omits protected entries; ORM intact.
+    mgr_versions = client.get(
+        "/api/datasets/versions",
+        params={"project_id": project.id, "dataset_id": prepared_ds_id},
+        headers=manager_headers,
+    )
+    assert mgr_versions.status_code == 200
+    assert set(mgr_versions.json()[0]["provenance"]["items"]) == set(split_assignments)
+
+    trn_versions = client.get(
+        "/api/datasets/versions",
+        params={"project_id": project.id, "dataset_id": prepared_ds_id},
+        headers=trainer_headers,
+    )
+    assert trn_versions.status_code == 200
+    redacted_prov_items = trn_versions.json()[0]["provenance"]["items"]
+    assert set(redacted_prov_items) == set(split_assignments) - prepared_test_keys
+    assert not (set(redacted_prov_items) & prepared_test_keys)
+    # Verify attached ORM provenance was not mutated.
+    orm_prepared_ver = db.get(models.DatasetVersion, prepared_ver_id)
+    assert set(orm_prepared_ver.provenance["items"]) == set(split_assignments)
+    db.commit()
+
+    # Uploaded CSV source: manager sees all rows and "label"; trainer has both hidden.
+    prepared_orm = db.get(models.DatasetVersion, prepared_ver_id)
+    source_test_keys = {
+        origin["stable_key"]
+        for key in prepared_test_keys
+        for origin in prepared_orm.provenance["items"][key]["origins"]
+        if origin["dataset_version_id"] == csv_ver_id
+    }
+    assert source_test_keys
+
+    mgr_csv_items = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": csv_ver_id},
+        headers=manager_headers,
+    )
+    assert mgr_csv_items.status_code == 200
+    assert {item["stable_key"] for item in mgr_csv_items.json()} == {"c0", "c1", "c2", "c3", "c4"}
+    assert all("label" in item["payload"] for item in mgr_csv_items.json())
+
+    trn_csv_items = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": csv_ver_id},
+        headers=trainer_headers,
+    )
+    assert trn_csv_items.status_code == 200
+    assert {item["stable_key"] for item in trn_csv_items.json()} == (
+        {"c0", "c1", "c2", "c3", "c4"} - source_test_keys
+    )
+    assert all("label" not in item["payload"] for item in trn_csv_items.json())
+    assert all("text" in item["payload"] for item in trn_csv_items.json())
+    # Verify ORM DatasetItem.payload was not mutated.
+    for row in db.query(models.DatasetItem).filter_by(dataset_version_id=csv_ver_id).all():
+        assert "label" in row.payload
+
+    # 2. DatasetVersion with provenance["label_field"] and explicit SplitMap.
+    prov_ds = client.post(
+        "/api/datasets",
+        json={"project_id": project.id, "name": "Labeled provenance", "source_type": "upload"},
+        headers=manager_headers,
+    ).json()
+    prov_ver = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": project.id,
+            "dataset_id": prov_ds["id"],
+            "source_revision": "prov-1",
+            "source_format": "jsonl",
+            "provenance": {"ingestion": "direct_upload", "label_field": "gold_label"},
+            "items": [
+                {"stable_key": "p1", "payload": {"text": "Alpha", "gold_label": "yes"}},
+                {"stable_key": "p2", "payload": {"text": "Beta", "gold_label": "no"}},
+            ],
+        },
+        headers=manager_headers,
+    ).json()
+    assert (
+        client.post(
+            "/api/datasets/split-maps",
+            json={
+                "project_id": project.id,
+                "dataset_version_id": prov_ver["id"],
+                "name": "prov-split",
+                "strategy": "manual",
+                "assignments": {"p1": "train", "p2": "test"},
+                "protected_splits": ["test"],
+            },
+            headers=manager_headers,
+        ).status_code
+        == 201
+    )
+    trn_prov_items = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": prov_ver["id"]},
+        headers=trainer_headers,
+    )
+    assert trn_prov_items.status_code == 200
+    mgr_p1 = next(
+        item
+        for item in client.get(
+            "/api/datasets/items",
+            params={"project_id": project.id, "dataset_version_id": prov_ver["id"]},
+            headers=manager_headers,
+        ).json()
+        if item["stable_key"] == "p1"
+    )
+    assert trn_prov_items.json() == [
+        {
+            **mgr_p1,
+            "payload": {"text": "Alpha"},
+            "content_hash": _canonical_hash({"text": "Alpha"}),
+        }
+    ]
+    assert trn_prov_items.json()[0]["content_hash"] != mgr_p1["content_hash"]
+    assert "gold_label" not in trn_prov_items.json()[0]["payload"]
+
+    # 3. Public registry snapshot with imported-field LabelSetVersion (without preparation).
+    reg_ds = client.post(
+        "/api/datasets",
+        json={"project_id": project.id, "name": "Registry", "source_type": "public_registry"},
+        headers=manager_headers,
+    ).json()
+    snapshot_bytes = (
+        b'{"id":"r1","text":"First","verdict":"yes"}\n'
+        b'{"id":"r2","text":"Second","verdict":"no"}\n'
+    )
+    reg_ver = client.post(
+        f"/api/projects/{project.id}/datasets/{reg_ds['id']}/versions/public-registry-snapshot",
+        data={
+            "registry_dataset_id": "owner/corpus",
+            "exact_revision": "a" * 40,
+            "source_format": "jsonl",
+            "stable_key_field": "id",
+            "expected_content_sha256": hashlib.sha256(snapshot_bytes).hexdigest(),
+        },
+        files={"file": ("reg.jsonl", snapshot_bytes, "application/x-ndjson")},
+        headers=manager_headers,
+    )
+    assert reg_ver.status_code == 201, reg_ver.text
+    reg_ver_id = reg_ver.json()["id"]
+    assert (
+        client.post(
+            "/api/datasets/label-sets/imported-field",
+            json={
+                "project_id": project.id,
+                "dataset_version_id": reg_ver_id,
+                "task_version_id": task_id,
+                "name": "Imported verdicts",
+                "label_field": "verdict",
+            },
+            headers=manager_headers,
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/datasets/split-maps",
+            json={
+                "project_id": project.id,
+                "dataset_version_id": reg_ver_id,
+                "name": "reg-split",
+                "strategy": "manual",
+                "assignments": {"r1": "pool", "r2": "test"},
+                "protected_splits": ["test"],
+            },
+            headers=manager_headers,
+        ).status_code
+        == 201
+    )
+    trn_reg_items = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": reg_ver_id},
+        headers=trainer_headers,
+    )
+    assert trn_reg_items.status_code == 200
+    assert [item["stable_key"] for item in trn_reg_items.json()] == ["r1"]
+    assert trn_reg_items.json()[0]["payload"] == {"id": "r1", "text": "First"}
+
+
+def test_dataset_items_pagination_and_bounds(client, db):
+    from al_medlit.project import service as project_service
+    from al_medlit.project.schemas import ProjectCreate
+    from al_medlit.workspace import capability_service
+    from al_medlit.workspace import service as workspace_service
+
+    manager = _make_user(db, "page-manager")
+    trainer = _make_user(db, "page-trainer")
+    workspace = workspace_service.create_team_workspace(db, manager, name="Pagination WS")
+    capability_service.set_capability(
+        db,
+        workspace.id,
+        preset="full",
+        actor_user_id=manager.id,
+    )
+    workspace_service.add_member(db, workspace.id, trainer.id, role="trainer")
+    project = project_service.create_project(
+        db,
+        ProjectCreate(name="pagination-project", workspace_id=workspace.id),
+    )
+    db.commit()
+
+    manager_headers = _headers_for(manager)
+    trainer_headers = _headers_for(trainer)
+
+    ds = client.post(
+        "/api/datasets",
+        json={"project_id": project.id, "name": "Paged", "source_type": "upload"},
+        headers=manager_headers,
+    ).json()
+    ver = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": project.id,
+            "dataset_id": ds["id"],
+            "source_revision": "page-1",
+            "source_format": "jsonl",
+            "items": [
+                {"stable_key": f"k{i}", "payload": {"text": f"doc {i}"}} for i in range(5)
+            ],
+        },
+        headers=manager_headers,
+    ).json()
+    assert (
+        client.post(
+            "/api/datasets/split-maps",
+            json={
+                "project_id": project.id,
+                "dataset_version_id": ver["id"],
+                "name": "page-split",
+                "strategy": "manual",
+                "assignments": {
+                    "k0": "test",
+                    "k1": "pool",
+                    "k2": "test",
+                    "k3": "pool",
+                    "k4": "pool",
+                },
+                "protected_splits": ["test"],
+            },
+            headers=manager_headers,
+        ).status_code
+        == 201
+    )
+
+    mgr_page = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": ver["id"], "limit": 2, "offset": 1},
+        headers=manager_headers,
+    )
+    assert mgr_page.status_code == 200
+    assert [item["stable_key"] for item in mgr_page.json()] == ["k1", "k2"]
+
+    trn_page_1 = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": ver["id"], "limit": 2, "offset": 0},
+        headers=trainer_headers,
+    )
+    assert trn_page_1.status_code == 200
+    assert [item["stable_key"] for item in trn_page_1.json()] == ["k1", "k3"]
+
+    trn_page_2 = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": ver["id"], "limit": 2, "offset": 2},
+        headers=trainer_headers,
+    )
+    assert trn_page_2.status_code == 200
+    assert [item["stable_key"] for item in trn_page_2.json()] == ["k4"]
+
+    for bad_params in ({"limit": 0}, {"limit": 2001}, {"offset": -1}):
+        bad = client.get(
+            "/api/datasets/items",
+            params={"project_id": project.id, "dataset_version_id": ver["id"], **bad_params},
+            headers=trainer_headers,
+        )
+        assert bad.status_code == 422
