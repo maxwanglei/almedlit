@@ -97,7 +97,7 @@ class WorkspaceInvite(Base, IntPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "workspace_invites"
 
     workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id"), index=True)
-    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     role: Mapped[str] = mapped_column(String(40), default="annotator", index=True)
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     expires_at: Mapped[datetime | None] = mapped_column(
@@ -116,6 +116,15 @@ class WorkspaceInvite(Base, IntPrimaryKeyMixin, TimestampMixin):
     revoked_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
     creator = relationship("User", foreign_keys=[created_by])
+
+    @property
+    def token(self) -> str | None:
+        """Return the plaintext invite token when freshly created in memory."""
+        return getattr(self, "_raw_token", None)
+
+    @token.setter
+    def token(self, value: str | None) -> None:
+        self._raw_token = value
 
     @property
     def created_by_username(self) -> str:

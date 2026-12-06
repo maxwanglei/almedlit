@@ -129,8 +129,10 @@ def create_invite(
         role=payload.role,
         expires_minutes=payload.expires_minutes,
     )
+    raw_token = invite.token
     db.commit()
     db.refresh(invite)
+    invite._raw_token = raw_token
     return invite
 
 

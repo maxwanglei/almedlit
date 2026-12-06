@@ -509,3 +509,52 @@ def test_recent_login_failure_count_uses_indexed_subject_fingerprint(db, monkeyp
     db.commit()
 
     assert service._recent_login_failure_count(db, "indexed-lookup") == 0
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "expected_path"),
+    [
+        (
+            "/api/workspaces/by-code/SECRET/join-requests",
+            "/api/workspaces/by-code/[redacted]/join-requests",
+        ),
+        (
+            "/api/workspaces/by-code/SECRET/join-requests/",
+            "/api/workspaces/by-code/[redacted]/join-requests/",
+        ),
+        (
+            "/api/workspaces/by-code/SECRET/join-requests?source=ui",
+            "/api/workspaces/by-code/[redacted]/join-requests?source=ui",
+        ),
+        (
+            "/api/workspaces/by-code/SECRET",
+            "/api/workspaces/by-code/[redacted]",
+        ),
+        (
+            "/api/workspaces/by-code/SECRET?check=1",
+            "/api/workspaces/by-code/[redacted]?check=1",
+        ),
+        (
+            "/api/workspaces/42/join-requests",
+            "/api/workspaces/42/join-requests",
+        ),
+    ],
+)
+def test_access_log_filter_redacts_workspace_join_code(raw_path: str, expected_path: str):
+    import logging
+
+    from al_medlit.auth.logging import ActionTokenAccessFilter
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %s',
+        ("127.0.0.1:1234", "POST", raw_path, "1.1", 200),
+        None,
+    )
+    assert ActionTokenAccessFilter().filter(record)
+    assert record.args[2] == expected_path
+    if "SECRET" in raw_path:
+        assert "SECRET" not in record.getMessage()

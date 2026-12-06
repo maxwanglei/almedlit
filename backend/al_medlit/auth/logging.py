@@ -8,7 +8,7 @@ class ActionTokenAccessFilter(logging.Filter):
             client, method, path, version, status = record.args
             if isinstance(path, str):
                 path = re.sub(
-                    r"^(/api/(?:invites|account-actions))/[^/?]+",
+                    r"^(/api/(?:invites|account-actions|workspaces/by-code))/[^/?]+",
                     r"\1/[redacted]",
                     path,
                 )

@@ -1,3 +1,4 @@
+import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 
@@ -40,6 +41,11 @@ def _aware(value: datetime) -> datetime:
 
 def _new_join_code() -> str:
     return secrets.token_urlsafe(12)[:40]
+
+
+def hash_invite_token(token: str) -> str:
+    """Return the SHA-256 hex digest persisted for a workspace invite token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _record_admin_event(
@@ -521,13 +527,15 @@ def create_invite(
             "Invite expiry must be between 60 and 43200 minutes"
         )
     expires_at = datetime.now(UTC) + timedelta(minutes=expiry_minutes)
+    raw_token = secrets.token_urlsafe(24)
     invite = WorkspaceInvite(
         workspace_id=workspace_id,
-        token=secrets.token_urlsafe(24),
+        token_hash=hash_invite_token(raw_token),
         role=role,
         created_by=created_by,
         expires_at=expires_at,
     )
+    invite._raw_token = raw_token
     db.add(invite)
     db.flush()
     _record_admin_event(
@@ -638,7 +646,11 @@ def _require_invite_creator_authority(
 
 
 def get_open_invite(db: Session, token: str) -> WorkspaceInvite:
-    invite = db.query(WorkspaceInvite).filter(WorkspaceInvite.token == token).first()
+    invite = (
+        db.query(WorkspaceInvite)
+        .filter(WorkspaceInvite.token_hash == hash_invite_token(token))
+        .first()
+    )
     if (
         invite is None
         or invite.accepted_at is not None

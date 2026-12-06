@@ -1796,6 +1796,7 @@ def test_invite_preview_rejects_unknown_and_consumed_tokens(auth_client):
 def test_invite_preview_rejects_expired_tokens(auth_client, db):
     from datetime import UTC, datetime, timedelta
 
+    from al_medlit.workspace import service
     from al_medlit.workspace.models import WorkspaceInvite
 
     ws = auth_client.post("/api/workspaces", json={"name": "ExpiredTeam"}).json()
@@ -1804,7 +1805,11 @@ def test_invite_preview_rejects_expired_tokens(auth_client, db):
         json={"role": "annotator", "expires_minutes": 60},
     ).json()["token"]
 
-    invite = db.query(WorkspaceInvite).filter(WorkspaceInvite.token == token).one()
+    invite = (
+        db.query(WorkspaceInvite)
+        .filter(WorkspaceInvite.token_hash == service.hash_invite_token(token))
+        .one()
+    )
     invite.expires_at = datetime.now(UTC) - timedelta(minutes=1)
     db.commit()
 
@@ -2282,3 +2287,57 @@ def test_ensure_default_workspace_integrity_error_preserves_uncommitted_caller_o
     preserved_user = db.query(User).filter(User.id == caller_user_id).first()
     assert preserved_user is not None
     assert preserved_user.username == "uncommitted-caller-user"
+
+
+def test_workspace_invite_token_is_hashed_at_rest_and_transient_on_creation(auth_client, db):
+    import hashlib
+
+    from sqlalchemy import inspect
+
+    from al_medlit.core.exceptions import NotFoundError
+    from al_medlit.workspace import service
+    from al_medlit.workspace.models import WorkspaceInvite
+
+    columns = {col["name"] for col in inspect(db.get_bind()).get_columns("workspace_invites")}
+    assert "token_hash" in columns
+    assert "token" not in columns
+
+    workspace = auth_client.post(
+        "/api/workspaces",
+        json={"name": "Hashed Invite Team"},
+    ).json()
+    created_response = auth_client.post(
+        f"/api/workspaces/{workspace['id']}/invites",
+        json={"role": "trainer", "expires_minutes": 120},
+    )
+    assert created_response.status_code == 200
+    created = created_response.json()
+    raw_token = created["token"]
+    assert raw_token
+    expected_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    db.expire_all()
+    stored = db.get(WorkspaceInvite, created["id"])
+    assert stored is not None
+    assert stored.token_hash == expected_hash
+    assert stored.token_hash != raw_token
+    assert len(stored.token_hash) == 64
+    assert stored.token is None
+
+    loaded = service.get_open_invite(db, raw_token)
+    assert loaded.id == created["id"]
+
+    with pytest.raises(NotFoundError, match="invalid or already used"):
+        service.get_open_invite(db, stored.token_hash)
+
+    assert (
+        auth_client.get(f"/api/invites/{raw_token}", headers={"Authorization": ""}).status_code
+        == 200
+    )
+    assert (
+        auth_client.get(
+            f"/api/invites/{stored.token_hash}",
+            headers={"Authorization": ""},
+        ).status_code
+        == 404
+    )
