@@ -49,7 +49,7 @@ pytestmark = [
 
 
 class PausedPublicationStorage(MemoryObjectStorage):
-    """Keep the publisher's quota lock while the heartbeat starts."""
+    """Pause Phase 2 object upload while concurrent workers run."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -111,8 +111,8 @@ def test_training_publication_and_heartbeat_do_not_deadlock(
 
     def observed_locked_quota(db: Session, workspace_id: int) -> WorkspaceArtifactQuota:
         if db.info.get("publication_race_role") == "heartbeat":
-            # The original heartbeat held the run lock at this point. With the
-            # fixed order, it waits for quota before acquiring the run lock.
+            # Phase 2 releases WorkspaceArtifactQuota before put_stream, so
+            # heartbeat acquires quota and renews the lease immediately.
             heartbeat_at_quota.set()
         return original_locked_quota(db, workspace_id)
 
@@ -156,6 +156,12 @@ def test_training_publication_and_heartbeat_do_not_deadlock(
         assert heartbeat_at_quota.wait(timeout=_LOCK_TIMEOUT_SECONDS), (
             f"The heartbeat did not reach its quota lock: {results!r}"
         )
+        # Heartbeat must complete without waiting on Phase 2 storage upload.
+        heartbeat.join(timeout=_LOCK_TIMEOUT_SECONDS)
+        assert not heartbeat.is_alive(), (
+            f"The heartbeat blocked on WorkspaceArtifactQuota during storage upload: {results!r}"
+        )
+        assert results.get("heartbeat") == ("ok", True), results
     finally:
         storage.resume_upload.set()
         deadline = time.monotonic() + _THREAD_TIMEOUT_SECONDS
@@ -168,7 +174,7 @@ def test_training_publication_and_heartbeat_do_not_deadlock(
     )
     assert results == {
         "publisher": ("ok", "succeeded"),
-        "heartbeat": ("ok", False),
+        "heartbeat": ("ok", True),
     }, results
     assert trainer.train_calls == 1
 

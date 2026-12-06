@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -389,6 +390,112 @@ def _candidate_sizes(
     return sizes
 
 
+def _check_publication_capacity(
+    db: Session,
+    quota: WorkspaceArtifactQuota,
+    *,
+    workspace_id: int,
+    project_id: int,
+    physical_delta: int,
+    reservation_id: int | None,
+    effective_now: datetime,
+) -> tuple[ArtifactStorageReservation | None, int, bool]:
+    reservation = None
+    own_reserved_bytes = 0
+    if reservation_id is not None:
+        reservation = (
+            db.query(ArtifactStorageReservation)
+            .filter(ArtifactStorageReservation.id == reservation_id)
+            .populate_existing()
+            .with_for_update()
+            .one_or_none()
+        )
+        if (
+            reservation is None
+            or reservation.workspace_id != workspace_id
+            or reservation.project_id != project_id
+        ):
+            raise NotFoundError("Artifact storage reservation not found for publication")
+    _expire_locked(db, quota, now=effective_now)
+    if reservation is not None:
+        if reservation.status == "committed" and physical_delta == 0:
+            return reservation, 0, True
+        if reservation.status != _ACTIVE_STATUS:
+            raise ConflictError(
+                f"Artifact reservation cannot be committed from status "
+                f"'{reservation.status}'"
+            )
+        own_reserved_bytes = _remaining_reserved_bytes(reservation)
+
+    projected = (
+        quota.used_bytes
+        + quota.reserved_bytes
+        - own_reserved_bytes
+        + physical_delta
+    )
+    if quota.limit_bytes is not None and projected > quota.limit_bytes:
+        available = max(
+            0,
+            quota.limit_bytes
+            - quota.used_bytes
+            - quota.reserved_bytes
+            + own_reserved_bytes,
+        )
+        raise ConflictError(
+            "Workspace artifact quota exceeded during publication: "
+            f"{physical_delta} physical bytes required, {available} bytes available"
+        )
+    return reservation, own_reserved_bytes, False
+
+
+def prepare_artifact_publication(
+    db: Session,
+    *,
+    workspace_id: int,
+    project_id: int,
+    physical_delta: int,
+    reservation_id: int | None = None,
+    actor_user_id: int | None = None,
+) -> ArtifactStorageReservation | None:
+    """Validate quota or create a temporary reservation before Phase 2 storage I/O."""
+
+    if physical_delta < 0:
+        raise ValidationError("Artifact candidate size cannot be negative")
+    if _project_workspace_id(db, project_id) != workspace_id:
+        raise ValidationError("Artifact publication project is not in the workspace")
+    quota = _locked_quota(db, workspace_id)
+    effective_now = datetime.now(UTC)
+    _check_publication_capacity(
+        db,
+        quota,
+        workspace_id=workspace_id,
+        project_id=project_id,
+        physical_delta=physical_delta,
+        reservation_id=reservation_id,
+        effective_now=effective_now,
+    )
+    if reservation_id is not None or physical_delta == 0:
+        db.flush()
+        return None
+    token = uuid4().hex
+    reservation = ArtifactStorageReservation(
+        workspace_id=workspace_id,
+        project_id=project_id,
+        owner_type=f"pub:{token}",
+        owner_id=1,
+        idempotency_key=f"pub:{token}",
+        reserved_bytes=physical_delta,
+        committed_bytes=0,
+        status=_ACTIVE_STATUS,
+        expires_at=effective_now + timedelta(seconds=quota.reservation_ttl_seconds),
+        created_by_user_id=actor_user_id,
+    )
+    db.add(reservation)
+    quota.reserved_bytes += physical_delta
+    db.flush()
+    return reservation
+
+
 def admit_artifact_publication(
     db: Session,
     *,
@@ -426,52 +533,18 @@ def admit_artifact_publication(
         if blob is None or blob.status == "purged":
             physical_delta += size_bytes
 
-    reservation = None
-    own_reserved_bytes = 0
-    if reservation_id is not None:
-        reservation = (
-            db.query(ArtifactStorageReservation)
-            .filter(ArtifactStorageReservation.id == reservation_id)
-            .populate_existing()
-            .with_for_update()
-            .one_or_none()
-        )
-        if (
-            reservation is None
-            or reservation.workspace_id != workspace_id
-            or reservation.project_id != project_id
-        ):
-            raise NotFoundError("Artifact storage reservation not found for publication")
-    _expire_locked(db, quota, now=effective_now)
-    if reservation is not None:
-        if reservation.status == "committed" and physical_delta == 0:
-            db.flush()
-            return 0
-        if reservation.status != _ACTIVE_STATUS:
-            raise ConflictError(
-                f"Artifact reservation cannot be committed from status "
-                f"'{reservation.status}'"
-            )
-        own_reserved_bytes = _remaining_reserved_bytes(reservation)
-
-    projected = (
-        quota.used_bytes
-        + quota.reserved_bytes
-        - own_reserved_bytes
-        + physical_delta
+    reservation, own_reserved_bytes, already_committed = _check_publication_capacity(
+        db,
+        quota,
+        workspace_id=workspace_id,
+        project_id=project_id,
+        physical_delta=physical_delta,
+        reservation_id=reservation_id,
+        effective_now=effective_now,
     )
-    if quota.limit_bytes is not None and projected > quota.limit_bytes:
-        available = max(
-            0,
-            quota.limit_bytes
-            - quota.used_bytes
-            - quota.reserved_bytes
-            + own_reserved_bytes,
-        )
-        raise ConflictError(
-            "Workspace artifact quota exceeded during publication: "
-            f"{physical_delta} physical bytes required, {available} bytes available"
-        )
+    if already_committed:
+        db.flush()
+        return 0
 
     quota.used_bytes += physical_delta
     if reservation is not None:

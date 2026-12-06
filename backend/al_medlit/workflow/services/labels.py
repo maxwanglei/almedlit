@@ -195,6 +195,7 @@ def create_label_set_version(
                 )
             ],
             actor_user_id=actor.id,
+            commit=False,
         )
         artifact_package_id = package.id
     label_set = models.LabelSetVersion(

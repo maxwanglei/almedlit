@@ -562,3 +562,391 @@ def test_purge_requires_grace_and_archive_refuses_live_protections(db, object_st
             package=base,
             actor_user_id=user.id,
         )
+
+
+def test_prepare_files_closes_handles_sequentially_and_bounds_memory(monkeypatch):
+    import io
+    import tempfile
+    import tracemalloc
+    from pathlib import Path
+
+    from al_medlit.model_artifacts.service import _prepare_files
+
+    opened_stage_handles: list[object] = []
+    original_path_open = Path.open
+
+    def tracking_path_open(self, mode="r", *args, **kwargs):
+        handle = original_path_open(self, mode, *args, **kwargs)
+        if str(self).startswith(tempfile.gettempdir()):
+            opened_stage_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracking_path_open)
+
+    class _StreamingZeroSource(io.RawIOBase):
+        def __init__(self, total_bytes: int, on_first_read=None) -> None:
+            self._remaining = total_bytes
+            self._on_first_read = on_first_read
+            self._started = False
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            if not self._started:
+                self._started = True
+                if self._on_first_read is not None:
+                    self._on_first_read()
+            if self._remaining <= 0:
+                return b""
+            n = self._remaining if size is None or size < 0 else min(size, self._remaining)
+            self._remaining -= n
+            return b"\x00" * n
+
+    prior_handles_closed_during_next: list[bool] = []
+
+    def assert_previous_closed() -> None:
+        prior_handles_closed_during_next.append(
+            len(opened_stage_handles) >= 2
+            and all(h.closed for h in opened_stage_handles[:-1])
+            and not opened_stage_handles[-1].closed
+        )
+
+    file_bytes = 3 * 1024 * 1024
+    uploads = [
+        PackageFileUpload(
+            "config.json",
+            b'{"model_type":"tiny"}',
+            role="model_config",
+            content_type="application/json",
+        ),
+        PackageFileUpload(
+            "shard-01.safetensors",
+            _StreamingZeroSource(file_bytes, on_first_read=assert_previous_closed),
+            role="model_weights",
+        ),
+        PackageFileUpload(
+            "shard-02.safetensors",
+            _StreamingZeroSource(file_bytes, on_first_read=assert_previous_closed),
+            role="model_weights",
+        ),
+        PackageFileUpload(
+            "shard-03.safetensors",
+            _StreamingZeroSource(file_bytes, on_first_read=assert_previous_closed),
+            role="model_weights",
+        ),
+    ]
+
+    tracemalloc.start()
+    try:
+        prepared = _prepare_files(uploads)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    try:
+        # 4 write handles (one per file) + 1 read handle for config.json inspection.
+        assert len(opened_stage_handles) == len(uploads) + 1
+        assert prior_handles_closed_during_next == [True, True, True]
+        assert all(handle.closed for handle in opened_stage_handles)
+        assert peak_bytes <= 1024 * 1024, f"Peak memory exceeded 1 MiB: {peak_bytes}"
+        staging_dirs = {item.staged_path.parent for item in prepared}
+        assert len(staging_dirs) == 1
+        staging_dir = next(iter(staging_dirs))
+        assert all(item.staged_path.is_file() for item in prepared)
+    finally:
+        for item in prepared:
+            item.close()
+
+    assert not staging_dir.exists()
+
+
+def test_failed_phase2_and_phase3_publication_clean_staging_release_quota_and_queue_orphans(
+    db,
+    object_storage,
+    monkeypatch,
+):
+    import tempfile
+    from pathlib import Path
+
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.model_artifacts import service as artifact_service
+    from al_medlit.storage_reclaim.models import OrphanedStorageObject
+    from al_medlit.storage_reclaim.service import reclaim_orphaned_objects
+
+    user, workspace, project = _workspace_project(db, suffix="phase-failure")
+    stage_dirs: list[Path] = []
+    original_temp_dir = tempfile.TemporaryDirectory
+
+    class _TrackingTempDir(original_temp_dir):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if str(kwargs.get("prefix", "")).startswith("al-medlit-artifact-stage-"):
+                stage_dirs.append(Path(self.name))
+
+    monkeypatch.setattr(artifact_service.tempfile, "TemporaryDirectory", _TrackingTempDir)
+
+    original_put_stream = object_storage.put_stream
+    put_calls = 0
+
+    def fail_on_second_upload(*args, **kwargs):
+        nonlocal put_calls
+        put_calls += 1
+        if put_calls == 2:
+            raise RuntimeError("simulated Phase 2 S3 failure")
+        return original_put_stream(*args, **kwargs)
+
+    monkeypatch.setattr(object_storage, "put_stream", fail_on_second_upload)
+
+    with pytest.raises(RuntimeError, match="simulated Phase 2 S3 failure"):
+        publish_artifact_package(
+            db,
+            object_storage,
+            project_id=project.id,
+            data=_neural_spec(display_name="Phase 2 failure"),
+            files=_neural_files(),
+            actor_user_id=user.id,
+        )
+
+    assert len(stage_dirs) == 1
+    assert not stage_dirs[0].exists()
+    assert db.query(ArtifactPackage).count() == 0
+    assert db.query(ArtifactBlob).count() == 0
+    snapshot = artifact_quota.workspace_artifact_quota_snapshot(db, workspace_id=workspace.id)
+    assert snapshot.reserved_bytes == 0
+    assert snapshot.used_bytes == 0
+    orphans = db.query(OrphanedStorageObject).all()
+    assert len(orphans) == 1
+    orphan_key = orphans[0].storage_key
+    assert object_storage.get_bytes(orphan_key)
+
+    reclaimed = reclaim_orphaned_objects(
+        db,
+        object_storage,
+        now=datetime.now(UTC) + timedelta(hours=1),
+    )
+    db.commit()
+    assert reclaimed.reclaimed_count == 1
+    with pytest.raises(ObjectNotFoundError):
+        object_storage.get_bytes(orphan_key)
+
+    # Phase 3 failure after all Phase 2 uploads succeeded (files + manifest).
+    monkeypatch.setattr(object_storage, "put_stream", original_put_stream)
+    original_admit = artifact_quota.admit_artifact_publication
+
+    def fail_phase3_admit(*args, **kwargs):
+        raise ConflictError("simulated Phase 3 DB conflict")
+
+    monkeypatch.setattr(artifact_quota, "admit_artifact_publication", fail_phase3_admit)
+    try:
+        with pytest.raises(ConflictError, match="simulated Phase 3 DB conflict"):
+            publish_artifact_package(
+                db,
+                object_storage,
+                project_id=project.id,
+                data=_neural_spec(display_name="Phase 3 failure"),
+                files=_neural_files(),
+                actor_user_id=user.id,
+            )
+    finally:
+        monkeypatch.setattr(artifact_quota, "admit_artifact_publication", original_admit)
+
+    assert len(stage_dirs) == 2
+    assert not stage_dirs[1].exists()
+    assert db.query(ArtifactPackage).count() == 0
+    assert db.query(ArtifactBlob).count() == 0
+    snapshot = artifact_quota.workspace_artifact_quota_snapshot(db, workspace_id=workspace.id)
+    assert snapshot.reserved_bytes == 0
+    assert snapshot.used_bytes == 0
+    phase3_orphans = db.query(OrphanedStorageObject).all()
+    assert len(phase3_orphans) == 3  # config.json, model.safetensors, and manifest
+    reclaimed = reclaim_orphaned_objects(
+        db,
+        object_storage,
+        now=datetime.now(UTC) + timedelta(hours=1),
+    )
+    db.commit()
+    assert reclaimed.reclaimed_count == 3
+
+
+def test_garbage_collect_task_pages_past_partial_skip_locked_batches(
+    db,
+    testing_session_factory,
+    object_storage,
+    monkeypatch,
+):
+    from al_medlit.model_artifacts import service as artifact_service
+    from al_medlit.model_artifacts.service import (
+        ArtifactGarbageCollectionResult,
+        PurgedPackagePayloadCollectionResult,
+    )
+    from al_medlit.training import tasks as training_tasks
+
+    monkeypatch.setattr(training_tasks, "SessionLocal", testing_session_factory)
+    monkeypatch.setattr(training_tasks, "get_object_storage", lambda: object_storage)
+    monkeypatch.setattr(
+        artifact_service,
+        "sweep_unregistered_artifact_objects",
+        lambda *_args, **_kwargs: 0,
+    )
+
+    payload_batches = iter(
+        [
+            PurgedPackagePayloadCollectionResult(
+                processed_package_count=2,
+                last_scanned_retention_id=10,
+            ),
+            PurgedPackagePayloadCollectionResult(
+                processed_package_count=1,
+                last_scanned_retention_id=20,
+            ),
+            PurgedPackagePayloadCollectionResult(
+                processed_package_count=0,
+                last_scanned_retention_id=None,
+            ),
+        ]
+    )
+    payload_after_ids: list[int] = []
+
+    def fake_payload_gc(_db, _storage, *, workspace_id=None, limit=1000, after_retention_id=0):
+        payload_after_ids.append(after_retention_id)
+        return next(payload_batches)
+
+    blob_batches = iter(
+        [
+            ArtifactGarbageCollectionResult(
+                scanned_blob_count=2,
+                deleted_blob_count=2,
+                reclaimed_bytes=200,
+                last_scanned_blob_id=3,
+            ),
+            ArtifactGarbageCollectionResult(
+                scanned_blob_count=1,
+                deleted_blob_count=1,
+                reclaimed_bytes=100,
+                last_scanned_blob_id=6,
+            ),
+            ArtifactGarbageCollectionResult(
+                scanned_blob_count=0,
+                deleted_blob_count=0,
+                reclaimed_bytes=0,
+                last_scanned_blob_id=None,
+            ),
+        ]
+    )
+    blob_after_ids: list[int] = []
+
+    def fake_blob_gc(_db, _storage, *, workspace_id=None, limit=1000, after_blob_id=0):
+        blob_after_ids.append(after_blob_id)
+        return next(blob_batches)
+
+    monkeypatch.setattr(
+        artifact_service,
+        "garbage_collect_purged_package_payloads",
+        fake_payload_gc,
+    )
+    monkeypatch.setattr(
+        artifact_service,
+        "garbage_collect_artifact_blobs",
+        fake_blob_gc,
+    )
+
+    summary = training_tasks.garbage_collect_artifact_blobs_task(limit=3)
+
+    assert payload_after_ids == [0, 10, 20]
+    assert blob_after_ids == [0, 3, 6]
+    assert summary == {
+        "unregistered_object_count": 0,
+        "processed_package_count": 3,
+        "scanned_blob_count": 3,
+        "deleted_blob_count": 3,
+        "reclaimed_bytes": 300,
+    }
+
+
+def test_garbage_collect_task_real_db_continues_past_partial_batch_and_caps_iterations(
+    db,
+    testing_session_factory,
+    object_storage,
+    monkeypatch,
+):
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.model_artifacts import service as artifact_service
+    from al_medlit.training import tasks as training_tasks
+
+    user, workspace, _project = _workspace_project(db, suffix="gc-real-partial")
+    blobs = []
+    for idx in range(5):
+        payload = f"orphan-blob-{idx}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        key = f"workspaces/{workspace.id}/artifact-blobs/sha256/{digest[:2]}/{digest}"
+        object_storage.put_bytes(key, payload)
+        blob = ArtifactBlob(
+            workspace_id=workspace.id,
+            checksum_sha256=digest,
+            size_bytes=len(payload),
+            content_type="application/octet-stream",
+            storage_key=key,
+            status="ready",
+            created_by_user_id=user.id,
+        )
+        db.add(blob)
+        blobs.append(blob)
+    db.commit()
+
+    monkeypatch.setattr(training_tasks, "SessionLocal", testing_session_factory)
+    monkeypatch.setattr(training_tasks, "get_object_storage", lambda: object_storage)
+    monkeypatch.setattr(
+        artifact_service,
+        "sweep_unregistered_artifact_objects",
+        lambda *_args, **_kwargs: 0,
+    )
+
+    original_lock_quota = artifact_quota.lock_workspace_artifact_quota
+    flipped = False
+
+    def flip_second_blob_once(session, *, workspace_id):
+        nonlocal flipped
+        result = original_lock_quota(session, workspace_id=workspace_id)
+        if not flipped:
+            flipped = True
+            # Simulate a concurrent GC/lock taking blob #2 after candidate_rows
+            # discovery, making batch 1 return 2 (< limit=3) candidates.
+            session.query(ArtifactBlob).filter(ArtifactBlob.id == blobs[1].id).update(
+                {ArtifactBlob.status: "purged"}
+            )
+            session.flush()
+        return result
+
+    monkeypatch.setattr(artifact_quota, "lock_workspace_artifact_quota", flip_second_blob_once)
+
+    summary = training_tasks.garbage_collect_artifact_blobs_task(limit=3)
+    assert summary["scanned_blob_count"] == 4
+    assert summary["deleted_blob_count"] == 4
+    db.expire_all()
+    remaining_ready = db.query(ArtifactBlob).filter(ArtifactBlob.status == "ready").all()
+    assert remaining_ready == []
+
+    # Verify iteration cap stops runaway cursors cleanly.
+    calls = 0
+
+    def infinite_blob_gc(_db, _storage, *, workspace_id=None, limit=1000, after_blob_id=0):
+        nonlocal calls
+        calls += 1
+        return artifact_service.ArtifactGarbageCollectionResult(
+            scanned_blob_count=1,
+            deleted_blob_count=0,
+            reclaimed_bytes=0,
+            last_scanned_blob_id=after_blob_id + 1,
+        )
+
+    monkeypatch.setattr(training_tasks, "_MAX_GC_BATCHES", 5)
+    monkeypatch.setattr(
+        artifact_service,
+        "garbage_collect_purged_package_payloads",
+        lambda *_args, **_kwargs: artifact_service.PurgedPackagePayloadCollectionResult(0, None),
+    )
+    monkeypatch.setattr(artifact_service, "garbage_collect_artifact_blobs", infinite_blob_gc)
+    capped = training_tasks.garbage_collect_artifact_blobs_task(limit=10)
+    assert calls == 5
+    assert capped["scanned_blob_count"] == 5

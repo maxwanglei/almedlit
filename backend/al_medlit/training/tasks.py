@@ -20,6 +20,7 @@ from al_medlit.training.runtime_profiles import runtime_queue_for_environment_cl
 
 logger = logging.getLogger(__name__)
 FEEDBACK_SCORING_HEARTBEAT_INTERVAL_SECONDS = 30.0
+_MAX_GC_BATCHES = 1000
 
 
 @app.task(name="al_medlit.inference.cleanup_remote_jobs")
@@ -152,8 +153,7 @@ def garbage_collect_artifact_blobs_task(
         db.commit()
         processed_packages = 0
         after_retention_id = 0
-        bounded_limit = min(max(limit, 1), 10_000)
-        while True:
+        for _ in range(_MAX_GC_BATCHES):
             payload_result = artifact_service.garbage_collect_purged_package_payloads(
                 db,
                 get_object_storage(),
@@ -164,8 +164,9 @@ def garbage_collect_artifact_blobs_task(
             db.commit()
             processed_packages += payload_result.processed_package_count
             if (
-                payload_result.processed_package_count < bounded_limit
+                payload_result.processed_package_count == 0
                 or payload_result.last_scanned_retention_id is None
+                or payload_result.last_scanned_retention_id <= after_retention_id
             ):
                 break
             after_retention_id = payload_result.last_scanned_retention_id
@@ -173,7 +174,7 @@ def garbage_collect_artifact_blobs_task(
         deleted = 0
         reclaimed = 0
         after_blob_id = 0
-        while True:
+        for _ in range(_MAX_GC_BATCHES):
             result = artifact_service.garbage_collect_artifact_blobs(
                 db,
                 get_object_storage(),
@@ -185,7 +186,11 @@ def garbage_collect_artifact_blobs_task(
             scanned += result.scanned_blob_count
             deleted += result.deleted_blob_count
             reclaimed += result.reclaimed_bytes
-            if result.scanned_blob_count < bounded_limit or result.last_scanned_blob_id is None:
+            if (
+                result.scanned_blob_count == 0
+                or result.last_scanned_blob_id is None
+                or result.last_scanned_blob_id <= after_blob_id
+            ):
                 break
             after_blob_id = result.last_scanned_blob_id
         return {

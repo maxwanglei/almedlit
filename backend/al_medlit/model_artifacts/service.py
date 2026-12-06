@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import logging
 import re
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -50,6 +52,9 @@ from al_medlit.model_artifacts.schemas import (
     LegacyCheckpointMigrationRead,
 )
 from al_medlit.project.models import Project
+from al_medlit.storage_reclaim import service as storage_reclaim_service
+
+logger = logging.getLogger(__name__)
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -61,6 +66,7 @@ MAX_JSON_INSPECTION_BYTES = 5 * 1024 * 1024
 MAX_MODEL_METADATA_JSON_BYTES = 128 * 1024 * 1024
 MAX_SAFETENSORS_HEADER_BYTES = 5 * 1024 * 1024
 DEFAULT_COPY_CHUNK_SIZE = 1024 * 1024
+_STAGING_COPY_CHUNK_SIZE = 256 * 1024
 _MODEL_ACCESS_RELATIONSHIPS = frozenset(
     {
         "uses_base_model",
@@ -181,6 +187,18 @@ class PurgedPackagePayloadCollectionResult:
     last_scanned_retention_id: int | None
 
 
+class _StagingDirCleanup:
+    def __init__(self, temp_dir: tempfile.TemporaryDirectory[str], count: int) -> None:
+        self._temp_dir = temp_dir
+        self._remaining = count
+
+    def release(self) -> None:
+        if self._remaining > 0:
+            self._remaining -= 1
+            if self._remaining == 0:
+                self._temp_dir.cleanup()
+
+
 @dataclass(slots=True)
 class _PreparedFile:
     relative_path: str
@@ -189,11 +207,20 @@ class _PreparedFile:
     checksum_sha256: str
     size_bytes: int
     metadata: dict
-    spool: BinaryIO
+    staged_path: Path
     json_value: Any | None = None
+    _cleanup: Callable[[], None] | None = None
+
+    @contextmanager
+    def open_stream(self) -> Iterator[BinaryIO]:
+        with self.staged_path.open("rb") as handle:
+            yield handle
 
     def close(self) -> None:
-        self.spool.close()
+        cleanup = self._cleanup
+        if cleanup is not None:
+            self._cleanup = None
+            cleanup()
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,22 +287,32 @@ def publish_artifact_package(
     prepared_validator: Callable[[Sequence[_PreparedFile]], None] | None = None,
     reservation_id: int | None = None,
     keep_reservation_open: bool = False,
+    commit: bool = True,
 ) -> ArtifactPackage:
-    """Publish all files and their manifest, leaving commit control to the caller.
+    """Publish all files and their manifest.
 
-    Object writes necessarily precede the database transaction. If publication fails,
-    database references are rolled back and any newly written objects are safe orphan
-    candidates because their keys are content addressed.
+    When ``commit=True`` (the default), publication uses three phases so object
+    storage I/O never holds ``WorkspaceArtifactQuota`` or database locks:
+      1. Reserve quota (or validate ``reservation_id``) and inspect ready blobs,
+         then ``db.commit()`` to release locks.
+      2. Stream missing/rehydrated blobs to object storage and verify reused
+         blobs outside any database transaction.
+      3. Re-acquire ``WorkspaceArtifactQuota`` -> ``Project`` (when lineage edges
+         are created) -> blob/retention locks, persist rows, commit reservation.
+
+    When ``commit=False``, publication executes in a single caller-owned
+    savepoint/transaction (intended for small synchronous label-set uploads).
     """
 
     project = db.get(Project, project_id)
     if project is None:
         raise NotFoundError("Project not found")
-    prepared = _prepare_files(files)
-    try:
+    workspace_id = project.workspace_id
+    with tempfile.TemporaryDirectory(prefix="al-medlit-artifact-stage-") as staging_dir:
+        prepared = _prepare_files(files, staging_dir=Path(staging_dir))
         upstream_ids = sorted(set(upstream_lineage_artifact_ids))
         upstream_artifacts = _validate_upstream_artifacts(db, project_id, upstream_ids)
-        references = _resolve_references(db, project, data)
+        references = _resolve_references(db, project, data, lock_retention=False)
         _validate_package_policy(data, prepared, references)
         if prepared_validator is not None:
             prepared_validator(prepared)
@@ -302,201 +339,882 @@ def publish_artifact_package(
         )
         manifest_bytes = canonical_json_bytes(manifest)
         manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
-        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=project.workspace_id)
-        existing_package = (
-            db.query(ArtifactPackage)
-            .filter(
-                ArtifactPackage.project_id == project_id,
-                ArtifactPackage.manifest_digest == manifest_digest,
-            )
-            .first()
-        )
-        if existing_package is not None:
-            if (
-                existing_package.retention is None
-                or existing_package.retention.archived_at is not None
-                or existing_package.retention.purged_at is not None
-            ):
-                raise ConflictError(
-                    "An archived or purged package identity cannot be republished in place"
-                )
-            if verify_reused_blobs:
-                verify_artifact_package(
-                    db,
-                    storage,
-                    project_id=project_id,
-                    package_id=existing_package.id,
-                )
-            if reservation_id is not None:
-                with begin_savepoint(db):
-                    artifact_quota.admit_artifact_publication(
-                        db,
-                        workspace_id=project.workspace_id,
-                        project_id=project.id,
-                        candidates=[
-                            *(
-                                (item.checksum_sha256, item.size_bytes)
-                                for item in prepared
-                            ),
-                            (manifest_digest, len(manifest_bytes)),
-                        ],
-                        reservation_id=reservation_id,
-                        keep_reservation_open=keep_reservation_open,
-                    )
-                    if not keep_reservation_open or data.package_kind == "model_candidate":
-                        artifact_quota.link_reservation_artifact_package(
-                            db,
-                            reservation_id=reservation_id,
-                            artifact_package_id=existing_package.id,
-                        )
-            return existing_package
-
-        with begin_savepoint(db):
-            artifact_quota.admit_artifact_publication(
+        if not commit:
+            return _publish_artifact_package_single_tx(
                 db,
-                workspace_id=project.workspace_id,
-                project_id=project.id,
-                candidates=[
-                    *((item.checksum_sha256, item.size_bytes) for item in prepared),
-                    (manifest_digest, len(manifest_bytes)),
-                ],
+                storage,
+                project=project,
+                data=data,
+                prepared=prepared,
+                references=references,
+                upstream_artifacts=upstream_artifacts,
+                manifest=manifest,
+                manifest_bytes=manifest_bytes,
+                manifest_digest=manifest_digest,
+                task_contract_hash=task_contract_hash,
+                actor_user_id=actor_user_id,
+                verify_reused_blobs=verify_reused_blobs,
                 reservation_id=reservation_id,
                 keep_reservation_open=keep_reservation_open,
             )
-            blob_cache: dict[str, ArtifactBlob] = {}
-            file_rows: list[tuple[_PreparedFile, ArtifactBlob]] = []
-            for item in prepared:
-                blob = blob_cache.get(item.checksum_sha256)
-                if blob is None:
-                    item.spool.seek(0)
-                    blob = _ensure_blob(
+        return _publish_artifact_package_three_phase(
+            db,
+            storage,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            data=data,
+            prepared=prepared,
+            references=references,
+            upstream_ids=upstream_ids,
+            manifest=manifest,
+            manifest_bytes=manifest_bytes,
+            manifest_digest=manifest_digest,
+            task_contract_hash=task_contract_hash,
+            actor_user_id=actor_user_id,
+            verify_reused_blobs=verify_reused_blobs,
+            reservation_id=reservation_id,
+            keep_reservation_open=keep_reservation_open,
+        )
+
+
+def _needs_project_lineage_lock(
+    project_id: int,
+    references: Sequence[tuple[Any, ArtifactPackage]],
+    upstream_ids: Sequence[int],
+) -> bool:
+    return bool(upstream_ids) or any(
+        target.project_id == project_id for _ref, target in references
+    )
+
+
+def _lock_project_for_lineage(db: Session, project_id: int) -> None:
+    (
+        db.query(Project)
+        .filter(Project.id == project_id)
+        .populate_existing()
+        .with_for_update()
+        .one()
+    )
+
+
+def _require_reusable_existing_package(
+    db: Session,
+    existing_package: ArtifactPackage,
+) -> None:
+    retention = (
+        db.query(ArtifactPackageRetention)
+        .filter(ArtifactPackageRetention.package_id == existing_package.id)
+        .populate_existing()
+        .one_or_none()
+    )
+    if (
+        retention is None
+        or retention.archived_at is not None
+        or retention.purged_at is not None
+    ):
+        raise ConflictError(
+            "An archived or purged package identity cannot be republished in place"
+        )
+
+
+def _admit_existing_package_reservation(
+    db: Session,
+    *,
+    workspace_id: int,
+    project_id: int,
+    candidates: Sequence[tuple[str, int]],
+    package_kind: str,
+    existing_package_id: int,
+    reservation_id: int,
+    keep_reservation_open: bool,
+) -> None:
+    artifact_quota.admit_artifact_publication(
+        db,
+        workspace_id=workspace_id,
+        project_id=project_id,
+        candidates=candidates,
+        reservation_id=reservation_id,
+        keep_reservation_open=keep_reservation_open,
+    )
+    if not keep_reservation_open or package_kind == "model_candidate":
+        artifact_quota.link_reservation_artifact_package(
+            db,
+            reservation_id=reservation_id,
+            artifact_package_id=existing_package_id,
+        )
+
+
+def _persist_package_records(
+    db: Session,
+    *,
+    project_id: int,
+    workspace_id: int,
+    data: ArtifactPackageCreate,
+    prepared: Sequence[_PreparedFile],
+    references: Sequence[tuple[Any, ArtifactPackage]],
+    upstream_artifacts: Sequence[LineageArtifact],
+    blob_by_checksum: dict[str, ArtifactBlob],
+    manifest_blob: ArtifactBlob,
+    manifest: dict,
+    manifest_digest: str,
+    task_contract_hash: str,
+    actor_user_id: int | None,
+    reservation_id: int | None,
+    keep_reservation_open: bool,
+) -> ArtifactPackage:
+    lineage = register_stored_artifact(
+        db,
+        project_id=project_id,
+        artifact_type="model_package",
+        stored=_stored_object(manifest_blob, content_type="application/json"),
+        manifest=manifest,
+        created_by_user_id=actor_user_id,
+        schema_version=data.schema_version,
+    )
+    package = ArtifactPackage(
+        project_id=project_id,
+        workspace_id=workspace_id,
+        lineage_artifact_id=lineage.id,
+        manifest_blob_id=manifest_blob.id,
+        package_kind=data.package_kind,
+        package_format=data.package_format,
+        schema_version=data.schema_version,
+        display_name=data.display_name,
+        model_family=data.model_family,
+        model_type=data.model_type,
+        readiness=data.readiness,
+        deployable=data.deployable,
+        loader_policy=data.loader_policy,
+        manifest_digest=manifest_digest,
+        task_contract_hash=task_contract_hash,
+        logical_size_bytes=sum(item.size_bytes for item in prepared),
+        file_count=len(prepared),
+        sensitivity=data.sensitivity,
+        task_contract=data.task_contract,
+        license_info=data.license_info,
+        runtime=data.runtime,
+        manifest=manifest,
+        metadata_=data.metadata,
+        created_by_user_id=actor_user_id,
+    )
+    db.add(package)
+    db.flush()
+    for item in prepared:
+        blob = blob_by_checksum[item.checksum_sha256]
+        db.add(
+            ArtifactPackageFile(
+                package_id=package.id,
+                blob_id=blob.id,
+                relative_path=item.relative_path,
+                role=item.role,
+                content_type=item.content_type,
+                checksum_sha256=item.checksum_sha256,
+                size_bytes=item.size_bytes,
+                metadata_=item.metadata,
+            )
+        )
+    for reference_data, target in references:
+        db.add(
+            ArtifactPackageReference(
+                source_package_id=package.id,
+                target_package_id=target.id,
+                relationship_type=reference_data.relationship_type,
+                metadata_=reference_data.metadata,
+            )
+        )
+        if target.project_id == project_id:
+            add_lineage_edge(
+                db,
+                upstream_artifact_id=target.lineage_artifact_id,
+                downstream_artifact_id=lineage.id,
+                relationship_type=reference_data.relationship_type,
+            )
+    retention_class = data.retention_class
+    expires_at = None
+    if retention_class == "resume_14d":
+        expires_at = datetime.now(UTC) + timedelta(days=14)
+    retained_at = datetime.now(UTC)
+    db.add(
+        ArtifactPackageRetention(
+            package_id=package.id,
+            retention_class=retention_class,
+            pinned=data.pinned or retention_class == "candidate",
+            expires_at=expires_at,
+            updated_by_user_id=actor_user_id,
+            created_at=retained_at,
+            updated_at=retained_at,
+        )
+    )
+    if reservation_id is not None and (
+        not keep_reservation_open or data.package_kind == "model_candidate"
+    ):
+        artifact_quota.link_reservation_artifact_package(
+            db,
+            reservation_id=reservation_id,
+            artifact_package_id=package.id,
+        )
+    for upstream in upstream_artifacts:
+        add_lineage_edge(
+            db,
+            upstream_artifact_id=upstream.id,
+            downstream_artifact_id=lineage.id,
+            relationship_type="packaged_from",
+        )
+    db.flush()
+    return package
+
+
+def _publish_artifact_package_single_tx(
+    db: Session,
+    storage: ObjectStorage,
+    *,
+    project: Project,
+    data: ArtifactPackageCreate,
+    prepared: Sequence[_PreparedFile],
+    references: Sequence[tuple[Any, ArtifactPackage]],
+    upstream_artifacts: Sequence[LineageArtifact],
+    manifest: dict,
+    manifest_bytes: bytes,
+    manifest_digest: str,
+    task_contract_hash: str,
+    actor_user_id: int | None,
+    verify_reused_blobs: bool,
+    reservation_id: int | None,
+    keep_reservation_open: bool,
+) -> ArtifactPackage:
+    candidates = [
+        *((item.checksum_sha256, item.size_bytes) for item in prepared),
+        (manifest_digest, len(manifest_bytes)),
+    ]
+    artifact_quota.lock_workspace_artifact_quota(db, workspace_id=project.workspace_id)
+    if _needs_project_lineage_lock(
+        project.id,
+        references,
+        [artifact.id for artifact in upstream_artifacts],
+    ):
+        _lock_project_for_lineage(db, project.id)
+    _lock_and_verify_references(db, [target.id for _ref, target in references])
+    existing_package = (
+        db.query(ArtifactPackage)
+        .filter(
+            ArtifactPackage.project_id == project.id,
+            ArtifactPackage.manifest_digest == manifest_digest,
+        )
+        .populate_existing()
+        .first()
+    )
+    if existing_package is not None:
+        _require_reusable_existing_package(db, existing_package)
+        if verify_reused_blobs:
+            verify_artifact_package(
+                db,
+                storage,
+                project_id=project.id,
+                package_id=existing_package.id,
+            )
+        if reservation_id is not None:
+            with begin_savepoint(db):
+                _admit_existing_package_reservation(
+                    db,
+                    workspace_id=project.workspace_id,
+                    project_id=project.id,
+                    candidates=candidates,
+                    package_kind=data.package_kind,
+                    existing_package_id=existing_package.id,
+                    reservation_id=reservation_id,
+                    keep_reservation_open=keep_reservation_open,
+                )
+        return existing_package
+
+    with begin_savepoint(db):
+        artifact_quota.admit_artifact_publication(
+            db,
+            workspace_id=project.workspace_id,
+            project_id=project.id,
+            candidates=candidates,
+            reservation_id=reservation_id,
+            keep_reservation_open=keep_reservation_open,
+        )
+        blob_cache: dict[str, ArtifactBlob] = {}
+        for item in prepared:
+            if item.checksum_sha256 not in blob_cache:
+                with item.open_stream() as source_stream:
+                    blob_cache[item.checksum_sha256] = _ensure_blob(
                         db,
                         storage,
                         workspace_id=project.workspace_id,
                         checksum_sha256=item.checksum_sha256,
                         size_bytes=item.size_bytes,
                         content_type=item.content_type,
-                        source=item.spool,
+                        source=source_stream,
                         actor_user_id=actor_user_id,
                         verify_reused=verify_reused_blobs,
                     )
-                    blob_cache[item.checksum_sha256] = blob
-                file_rows.append((item, blob))
 
-            manifest_blob = _ensure_blob(
+        manifest_blob = _ensure_blob(
+            db,
+            storage,
+            workspace_id=project.workspace_id,
+            checksum_sha256=manifest_digest,
+            size_bytes=len(manifest_bytes),
+            content_type="application/json",
+            source=_BytesReader(manifest_bytes),
+            actor_user_id=actor_user_id,
+            verify_reused=verify_reused_blobs,
+        )
+        package = _persist_package_records(
+            db,
+            project_id=project.id,
+            workspace_id=project.workspace_id,
+            data=data,
+            prepared=prepared,
+            references=references,
+            upstream_artifacts=upstream_artifacts,
+            blob_by_checksum=blob_cache,
+            manifest_blob=manifest_blob,
+            manifest=manifest,
+            manifest_digest=manifest_digest,
+            task_contract_hash=task_contract_hash,
+            actor_user_id=actor_user_id,
+            reservation_id=reservation_id,
+            keep_reservation_open=keep_reservation_open,
+        )
+    db.refresh(package)
+    return package
+
+
+def _upload_blobs_phase2(
+    db: Session,
+    storage: ObjectStorage,
+    *,
+    sizes: dict[str, int],
+    missing_or_purged: dict[str, str],
+    ready_existing: dict[str, tuple[int, str]],
+    prepared_by_checksum: dict[str, _PreparedFile],
+    manifest_digest: str,
+    manifest_bytes: bytes,
+    verify_reused_blobs: bool,
+    uploaded_keys: list[str],
+    uploaded_checksums: set[str],
+) -> None:
+    def _upload_one(checksum: str, key: str) -> None:
+        size_bytes = sizes[checksum]
+        if checksum == manifest_digest:
+            content_type = "application/json"
+            stream_ctx = nullcontext(_BytesReader(manifest_bytes))
+        else:
+            item = prepared_by_checksum[checksum]
+            content_type = item.content_type
+            stream_ctx = item.open_stream()
+        with stream_ctx as source_stream:
+            stored = storage.put_stream(
+                key,
+                source_stream,
+                length=size_bytes,
+                content_type=content_type,
+            )
+        uploaded_keys.append(key)
+        if stored.checksum_sha256 != checksum or stored.size_bytes != size_bytes:
+            raise ConflictError("Object storage returned bytes that do not match their digest")
+        uploaded_checksums.add(checksum)
+
+    for checksum, key in missing_or_purged.items():
+        _upload_one(checksum, key)
+
+    if verify_reused_blobs:
+        for checksum, (blob_id, existing_key) in ready_existing.items():
+            try:
+                _verify_storage_blob(
+                    storage,
+                    existing_key,
+                    checksum_sha256=checksum,
+                    size_bytes=sizes[checksum],
+                )
+            except ConflictError:
+                has_live = _blob_has_live_package_reference(db, blob_id)
+                db.rollback()
+                if has_live:
+                    raise
+                _upload_one(checksum, existing_key)
+
+
+def _existing_package_by_digest(
+    db: Session,
+    *,
+    project_id: int,
+    manifest_digest: str,
+) -> ArtifactPackage | None:
+    return (
+        db.query(ArtifactPackage)
+        .filter(
+            ArtifactPackage.project_id == project_id,
+            ArtifactPackage.manifest_digest == manifest_digest,
+        )
+        .populate_existing()
+        .first()
+    )
+
+
+def _existing_blobs_by_checksum(
+    db: Session,
+    *,
+    workspace_id: int,
+    checksums: Iterable[str],
+) -> dict[str, ArtifactBlob]:
+    return {
+        blob.checksum_sha256: blob
+        for blob in db.query(ArtifactBlob)
+        .filter(
+            ArtifactBlob.workspace_id == workspace_id,
+            ArtifactBlob.checksum_sha256.in_(checksums),
+        )
+        .populate_existing()
+        .with_for_update()
+        .all()
+    }
+
+
+def _reactivate_existing_blob(
+    db: Session,
+    blob: ArtifactBlob,
+    *,
+    checksum: str,
+    size_bytes: int,
+) -> ArtifactBlob:
+    _validate_existing_blob(blob, checksum, size_bytes)
+    if blob.status == "purged":
+        if _blob_has_live_package_reference(db, blob.id):
+            raise ConflictError("A live package references a purged artifact blob")
+        blob.status = "ready"
+        db.flush()
+    return blob
+
+
+def _reuse_existing_package_three_phase(
+    db: Session,
+    storage: ObjectStorage,
+    *,
+    existing_package: ArtifactPackage,
+    workspace_id: int,
+    project_id: int,
+    candidates: Sequence[tuple[str, int]],
+    package_kind: str,
+    actor_user_id: int | None,
+    verify_reused_blobs: bool,
+    reservation_id: int | None,
+    keep_reservation_open: bool,
+) -> ArtifactPackage:
+    _require_reusable_existing_package(db, existing_package)
+    if not verify_reused_blobs:
+        if reservation_id is not None:
+            _admit_existing_package_reservation(
+                db,
+                workspace_id=workspace_id,
+                project_id=project_id,
+                candidates=candidates,
+                package_kind=package_kind,
+                existing_package_id=existing_package.id,
+                reservation_id=reservation_id,
+                keep_reservation_open=keep_reservation_open,
+            )
+        db.commit()
+        db.refresh(existing_package)
+        return existing_package
+
+    existing_package_id = existing_package.id
+    verify_targets = [
+        (
+            existing_package.manifest_blob.storage_key,
+            existing_package.manifest_digest,
+            len(canonical_json_bytes(existing_package.manifest)),
+        ),
+        *(
+            (item.blob.storage_key, item.checksum_sha256, item.size_bytes)
+            for item in existing_package.files
+        ),
+    ]
+    if reservation_id is not None:
+        artifact_quota.prepare_artifact_publication(
+            db,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            physical_delta=0,
+            reservation_id=reservation_id,
+            actor_user_id=actor_user_id,
+        )
+    db.commit()
+    for storage_key, expected_digest, expected_size in verify_targets:
+        _verify_storage_blob(
+            storage,
+            storage_key,
+            checksum_sha256=expected_digest,
+            size_bytes=expected_size,
+        )
+    if reservation_id is not None:
+        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+        retention = _locked_package_retention(db, existing_package_id)
+        if retention.archived_at is not None or retention.purged_at is not None:
+            raise ConflictError(
+                "An archived or purged package identity cannot be republished in place"
+            )
+        _admit_existing_package_reservation(
+            db,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            candidates=candidates,
+            package_kind=package_kind,
+            existing_package_id=existing_package_id,
+            reservation_id=reservation_id,
+            keep_reservation_open=keep_reservation_open,
+        )
+        db.commit()
+    reloaded = db.get(ArtifactPackage, existing_package_id)
+    assert reloaded is not None
+    return reloaded
+
+
+def _collect_phase1_blob_plan(
+    db: Session,
+    *,
+    workspace_id: int,
+    sizes: dict[str, int],
+) -> tuple[dict[str, str], dict[str, tuple[int, str]], int]:
+    existing_by_checksum = _existing_blobs_by_checksum(
+        db,
+        workspace_id=workspace_id,
+        checksums=sizes,
+    )
+    missing_or_purged: dict[str, str] = {}
+    ready_existing: dict[str, tuple[int, str]] = {}
+    physical_delta = 0
+    for checksum, size_bytes in sizes.items():
+        blob = existing_by_checksum.get(checksum)
+        if blob is None:
+            missing_or_purged[checksum] = blob_storage_key(workspace_id, checksum)
+            physical_delta += size_bytes
+            continue
+        _validate_existing_blob(blob, checksum, size_bytes)
+        if blob.status == "purged":
+            if _blob_has_live_package_reference(db, blob.id):
+                raise ConflictError("A live package references a purged artifact blob")
+            missing_or_purged[checksum] = blob.storage_key
+            physical_delta += size_bytes
+        else:
+            ready_existing[checksum] = (blob.id, blob.storage_key)
+    return missing_or_purged, ready_existing, physical_delta
+
+
+def _persist_phase3_blobs(
+    db: Session,
+    *,
+    workspace_id: int,
+    sizes: dict[str, int],
+    existing_by_checksum: dict[str, ArtifactBlob],
+    prepared_by_checksum: dict[str, _PreparedFile],
+    manifest_digest: str,
+    actor_user_id: int | None,
+) -> dict[str, ArtifactBlob]:
+    blob_by_checksum: dict[str, ArtifactBlob] = {}
+    for checksum, size_bytes in sizes.items():
+        blob = existing_by_checksum.get(checksum)
+        if blob is not None:
+            blob_by_checksum[checksum] = _reactivate_existing_blob(
+                db, blob, checksum=checksum, size_bytes=size_bytes
+            )
+            continue
+        content_type = (
+            "application/json"
+            if checksum == manifest_digest
+            else prepared_by_checksum[checksum].content_type
+        )
+        candidate = ArtifactBlob(
+            workspace_id=workspace_id,
+            checksum_sha256=checksum,
+            size_bytes=size_bytes,
+            content_type=content_type,
+            storage_key=blob_storage_key(workspace_id, checksum),
+            status="ready",
+            created_by_user_id=actor_user_id,
+        )
+        try:
+            with begin_savepoint(db):
+                db.add(candidate)
+                db.flush()
+            blob_by_checksum[checksum] = candidate
+        except IntegrityError as exc:
+            concurrent = (
+                db.query(ArtifactBlob)
+                .filter(
+                    ArtifactBlob.workspace_id == workspace_id,
+                    ArtifactBlob.checksum_sha256 == checksum,
+                )
+                .populate_existing()
+                .first()
+            )
+            if concurrent is None:
+                raise ConflictError("Content-addressed blob publication conflicted") from exc
+            blob_by_checksum[checksum] = _reactivate_existing_blob(
+                db, concurrent, checksum=checksum, size_bytes=size_bytes
+            )
+    return blob_by_checksum
+
+
+def _cleanup_failed_three_phase_publication(
+    db: Session,
+    *,
+    temp_reservation_id: int | None,
+    uploaded_keys: Sequence[str],
+    error: BaseException,
+) -> None:
+    db.rollback()
+    if temp_reservation_id is not None:
+        try:
+            artifact_quota.release_artifact_reservation(
+                db,
+                reservation_id=temp_reservation_id,
+                reason="Artifact package publication failed",
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Failed to release temporary publication reservation %s",
+                temp_reservation_id,
+            )
+    for key in dict.fromkeys(uploaded_keys):
+        try:
+            if not storage_reclaim_service.storage_key_is_referenced(db, key):
+                storage_reclaim_service.record_orphaned_object(
+                    db,
+                    key,
+                    origin="model_artifacts.publish_rollback",
+                    error=error,
+                    commit=True,
+                )
+            else:
+                db.rollback()
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to queue orphaned artifact object %s", key)
+
+
+def _publish_artifact_package_three_phase(
+    db: Session,
+    storage: ObjectStorage,
+    *,
+    project_id: int,
+    workspace_id: int,
+    data: ArtifactPackageCreate,
+    prepared: Sequence[_PreparedFile],
+    references: Sequence[tuple[Any, ArtifactPackage]],
+    upstream_ids: Sequence[int],
+    manifest: dict,
+    manifest_bytes: bytes,
+    manifest_digest: str,
+    task_contract_hash: str,
+    actor_user_id: int | None,
+    verify_reused_blobs: bool,
+    reservation_id: int | None,
+    keep_reservation_open: bool,
+) -> ArtifactPackage:
+    candidates = [
+        *((item.checksum_sha256, item.size_bytes) for item in prepared),
+        (manifest_digest, len(manifest_bytes)),
+    ]
+    sizes = artifact_quota._candidate_sizes(candidates)
+    prepared_by_checksum = {item.checksum_sha256: item for item in prepared}
+    reference_target_ids = sorted({target.id for _ref, target in references})
+    needs_project_lock = _needs_project_lineage_lock(project_id, references, upstream_ids)
+    temp_reservation_id: int | None = None
+    uploaded_keys: list[str] = []
+    uploaded_checksums: set[str] = set()
+
+    try:
+        # Phase 1: lock quota & references briefly, reserve capacity, and commit
+        # so WorkspaceArtifactQuota is free during Phase 2 object storage I/O.
+        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+        _lock_and_verify_references(db, reference_target_ids)
+        existing_package = _existing_package_by_digest(
+            db, project_id=project_id, manifest_digest=manifest_digest
+        )
+        if existing_package is not None:
+            return _reuse_existing_package_three_phase(
                 db,
                 storage,
-                workspace_id=project.workspace_id,
-                checksum_sha256=manifest_digest,
-                size_bytes=len(manifest_bytes),
-                content_type="application/json",
-                source=_BytesReader(manifest_bytes),
-                actor_user_id=actor_user_id,
-                verify_reused=verify_reused_blobs,
-            )
-            lineage = register_stored_artifact(
-                db,
+                existing_package=existing_package,
+                workspace_id=workspace_id,
                 project_id=project_id,
-                artifact_type="model_package",
-                stored=_stored_object(manifest_blob, content_type="application/json"),
-                manifest=manifest,
-                created_by_user_id=actor_user_id,
-                schema_version=data.schema_version,
-            )
-            package = ArtifactPackage(
-                project_id=project_id,
-                workspace_id=project.workspace_id,
-                lineage_artifact_id=lineage.id,
-                manifest_blob_id=manifest_blob.id,
+                candidates=candidates,
                 package_kind=data.package_kind,
-                package_format=data.package_format,
-                schema_version=data.schema_version,
-                display_name=data.display_name,
-                model_family=data.model_family,
-                model_type=data.model_type,
-                readiness=data.readiness,
-                deployable=data.deployable,
-                loader_policy=data.loader_policy,
-                manifest_digest=manifest_digest,
-                task_contract_hash=task_contract_hash,
-                logical_size_bytes=sum(item.size_bytes for item in prepared),
-                file_count=len(prepared),
-                sensitivity=data.sensitivity,
-                task_contract=data.task_contract,
-                license_info=data.license_info,
-                runtime=data.runtime,
-                manifest=manifest,
-                metadata_=data.metadata,
-                created_by_user_id=actor_user_id,
+                actor_user_id=actor_user_id,
+                verify_reused_blobs=verify_reused_blobs,
+                reservation_id=reservation_id,
+                keep_reservation_open=keep_reservation_open,
             )
-            db.add(package)
-            db.flush()
-            for item, blob in file_rows:
-                db.add(
-                    ArtifactPackageFile(
-                        package_id=package.id,
-                        blob_id=blob.id,
-                        relative_path=item.relative_path,
-                        role=item.role,
-                        content_type=item.content_type,
-                        checksum_sha256=item.checksum_sha256,
-                        size_bytes=item.size_bytes,
-                        metadata_=item.metadata,
-                    )
-                )
-            for reference_data, target in references:
-                db.add(
-                    ArtifactPackageReference(
-                        source_package_id=package.id,
-                        target_package_id=target.id,
-                        relationship_type=reference_data.relationship_type,
-                        metadata_=reference_data.metadata,
-                    )
-                )
-                if target.project_id == project_id:
-                    add_lineage_edge(
+
+        missing_or_purged, ready_existing, physical_delta = _collect_phase1_blob_plan(
+            db, workspace_id=workspace_id, sizes=sizes
+        )
+        pending_temp_reservation = artifact_quota.prepare_artifact_publication(
+            db,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            physical_delta=physical_delta,
+            reservation_id=reservation_id,
+            actor_user_id=actor_user_id,
+        )
+        db.commit()
+        temp_reservation_id = (
+            pending_temp_reservation.id if pending_temp_reservation is not None else None
+        )
+
+        # Phase 2: stream uploads and verify reused blobs outside DB locks.
+        _upload_blobs_phase2(
+            db,
+            storage,
+            sizes=sizes,
+            missing_or_purged=missing_or_purged,
+            ready_existing=ready_existing,
+            prepared_by_checksum=prepared_by_checksum,
+            manifest_digest=manifest_digest,
+            manifest_bytes=manifest_bytes,
+            verify_reused_blobs=verify_reused_blobs,
+            uploaded_keys=uploaded_keys,
+            uploaded_checksums=uploaded_checksums,
+        )
+
+        # Phase 3: re-lock quota -> Project (if lineage) -> retentions/blobs -> commit.
+        max_phase3_attempts = 3
+        for attempt in range(max_phase3_attempts):
+            artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+            if needs_project_lock:
+                _lock_project_for_lineage(db, project_id)
+            _lock_and_verify_references(db, reference_target_ids)
+            existing_package = _existing_package_by_digest(
+                db, project_id=project_id, manifest_digest=manifest_digest
+            )
+            if existing_package is not None:
+                _require_reusable_existing_package(db, existing_package)
+                if temp_reservation_id is not None:
+                    artifact_quota.release_artifact_reservation(
                         db,
-                        upstream_artifact_id=target.lineage_artifact_id,
-                        downstream_artifact_id=lineage.id,
-                        relationship_type=reference_data.relationship_type,
+                        reservation_id=temp_reservation_id,
+                        reason="Artifact package published concurrently",
                     )
-            retention_class = data.retention_class
-            expires_at = None
-            if retention_class == "resume_14d":
-                expires_at = datetime.now(UTC) + timedelta(days=14)
-            retained_at = datetime.now(UTC)
-            db.add(
-                ArtifactPackageRetention(
-                    package_id=package.id,
-                    retention_class=retention_class,
-                    pinned=data.pinned or retention_class == "candidate",
-                    expires_at=expires_at,
-                    updated_by_user_id=actor_user_id,
-                    created_at=retained_at,
-                    updated_at=retained_at,
-                )
+                    temp_reservation_id = None
+                if reservation_id is not None:
+                    _admit_existing_package_reservation(
+                        db,
+                        workspace_id=workspace_id,
+                        project_id=project_id,
+                        candidates=candidates,
+                        package_kind=data.package_kind,
+                        existing_package_id=existing_package.id,
+                        reservation_id=reservation_id,
+                        keep_reservation_open=keep_reservation_open,
+                    )
+                db.commit()
+                db.refresh(existing_package)
+                return existing_package
+
+            existing_by_checksum = _existing_blobs_by_checksum(
+                db, workspace_id=workspace_id, checksums=sizes
             )
-            if reservation_id is not None and (
-                not keep_reservation_open or data.package_kind == "model_candidate"
-            ):
-                artifact_quota.link_reservation_artifact_package(
+            race_missing: dict[str, str] = {}
+            for checksum, size_bytes in sizes.items():
+                blob = existing_by_checksum.get(checksum)
+                if blob is not None:
+                    _validate_existing_blob(blob, checksum, size_bytes)
+                if (blob is None or blob.status == "purged") and checksum not in uploaded_checksums:
+                    if blob is not None and _blob_has_live_package_reference(db, blob.id):
+                        raise ConflictError(
+                            "A live package references a purged artifact blob"
+                        )
+                    race_missing[checksum] = (
+                        blob.storage_key
+                        if blob is not None
+                        else blob_storage_key(workspace_id, checksum)
+                    )
+            if race_missing:
+                if attempt == max_phase3_attempts - 1:
+                    raise ConflictError(
+                        "Artifact blobs were concurrently purged during publication"
+                    )
+                db.rollback()
+                _upload_blobs_phase2(
                     db,
-                    reservation_id=reservation_id,
-                    artifact_package_id=package.id,
+                    storage,
+                    sizes=sizes,
+                    missing_or_purged=race_missing,
+                    ready_existing={},
+                    prepared_by_checksum=prepared_by_checksum,
+                    manifest_digest=manifest_digest,
+                    manifest_bytes=manifest_bytes,
+                    verify_reused_blobs=False,
+                    uploaded_keys=uploaded_keys,
+                    uploaded_checksums=uploaded_checksums,
                 )
-            for upstream in upstream_artifacts:
-                add_lineage_edge(
+                continue
+
+            effective_reservation_id = (
+                reservation_id if reservation_id is not None else temp_reservation_id
+            )
+            effective_keep_open = keep_reservation_open if reservation_id is not None else False
+            phase3_project = db.get(Project, project_id)
+            if phase3_project is None:
+                raise NotFoundError("Project not found")
+            upstream_artifacts = _validate_upstream_artifacts(db, project_id, upstream_ids)
+            resolved_references = _resolve_references(
+                db, phase3_project, data, lock_retention=True
+            )
+
+            with begin_savepoint(db):
+                artifact_quota.admit_artifact_publication(
                     db,
-                    upstream_artifact_id=upstream.id,
-                    downstream_artifact_id=lineage.id,
-                    relationship_type="packaged_from",
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    candidates=candidates,
+                    reservation_id=effective_reservation_id,
+                    keep_reservation_open=effective_keep_open,
                 )
-            db.flush()
-        db.refresh(package)
-        return package
-    finally:
-        for item in prepared:
-            item.close()
+                blob_by_checksum = _persist_phase3_blobs(
+                    db,
+                    workspace_id=workspace_id,
+                    sizes=sizes,
+                    existing_by_checksum=existing_by_checksum,
+                    prepared_by_checksum=prepared_by_checksum,
+                    manifest_digest=manifest_digest,
+                    actor_user_id=actor_user_id,
+                )
+                package = _persist_package_records(
+                    db,
+                    project_id=project_id,
+                    workspace_id=workspace_id,
+                    data=data,
+                    prepared=prepared,
+                    references=resolved_references,
+                    upstream_artifacts=upstream_artifacts,
+                    blob_by_checksum=blob_by_checksum,
+                    manifest_blob=blob_by_checksum[manifest_digest],
+                    manifest=manifest,
+                    manifest_digest=manifest_digest,
+                    task_contract_hash=task_contract_hash,
+                    actor_user_id=actor_user_id,
+                    reservation_id=effective_reservation_id,
+                    keep_reservation_open=effective_keep_open,
+                )
+            db.commit()
+            db.refresh(package)
+            return package
+        raise ConflictError("Artifact publication exceeded retry attempts")
+    except Exception as exc:
+        _cleanup_failed_three_phase_publication(
+            db,
+            temp_reservation_id=temp_reservation_id,
+            uploaded_keys=uploaded_keys,
+            error=exc,
+        )
+        raise
 
 
 def get_artifact_package(
@@ -1281,6 +1999,13 @@ def garbage_collect_artifact_blobs(
             .all()
         )
         candidate_ids = [blob_id for blob_id, _workspace_id in candidate_rows]
+        if not candidate_ids:
+            return ArtifactGarbageCollectionResult(
+                scanned_blob_count=0,
+                deleted_blob_count=0,
+                reclaimed_bytes=0,
+                last_scanned_blob_id=None,
+            )
         for candidate_workspace_id in sorted(
             {row_workspace_id for _blob_id, row_workspace_id in candidate_rows}
         ):
@@ -1873,14 +2598,27 @@ def _legacy_model_family(model_type: str) -> str | None:
     return "deep_learning"
 
 
-def _prepare_files(files: Sequence[PackageFileUpload]) -> list[_PreparedFile]:
+def _prepare_files(
+    files: Sequence[PackageFileUpload],
+    *,
+    staging_dir: Path | None = None,
+) -> list[_PreparedFile]:
     if not files or len(files) > MAX_PACKAGE_FILES:
         raise ValidationError(f"A package must contain 1 to {MAX_PACKAGE_FILES} files")
+    owned_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if staging_dir is None:
+        owned_temp_dir = tempfile.TemporaryDirectory(prefix="al-medlit-artifact-stage-")
+        stage_root = Path(owned_temp_dir.name)
+        cleanup_tracker = _StagingDirCleanup(owned_temp_dir, len(files))
+    else:
+        stage_root = staging_dir
+        cleanup_tracker = None
+
     paths: set[str] = set()
     prepared: list[_PreparedFile] = []
     total_size = 0
     try:
-        for upload in files:
+        for index, upload in enumerate(files):
             relative_path = validate_relative_path(upload.relative_path)
             if relative_path in paths:
                 raise ValidationError(f"Duplicate package file path: {relative_path!r}")
@@ -1905,52 +2643,46 @@ def _prepare_files(files: Sequence[PackageFileUpload]) -> list[_PreparedFile]:
                     f"Expected size must be between 0 and {MAX_PACKAGE_FILE_BYTES} bytes"
                 )
             _ensure_no_sensitive_keys(upload.metadata)
-            spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024, mode="w+b")
+            staged_path = stage_root / f"{index:06d}.bin"
             digest = hashlib.sha256()
             size = 0
+            source, should_close = _open_source(upload.source)
             try:
-                source, should_close = _open_source(upload.source)
-                try:
-                    while chunk := source.read(DEFAULT_COPY_CHUNK_SIZE):
+                with staged_path.open("wb") as staged_file:
+                    while True:
+                        chunk = source.read(_STAGING_COPY_CHUNK_SIZE)
+                        if not chunk:
+                            break
                         if not isinstance(chunk, bytes):
                             raise ValidationError("Package file sources must yield bytes")
-                        spool.write(chunk)
+                        staged_file.write(chunk)
                         digest.update(chunk)
                         size += len(chunk)
+                        del chunk
                         if size > MAX_PACKAGE_FILE_BYTES:
                             raise ValidationError(
                                 f"Package file {relative_path!r} exceeds the byte limit"
                             )
-                finally:
-                    if should_close:
-                        source.close()
-            except Exception:
-                spool.close()
-                raise
+            finally:
+                if should_close:
+                    source.close()
             checksum = digest.hexdigest()
             if upload.expected_checksum_sha256 not in {None, checksum}:
-                spool.close()
                 raise ConflictError(f"Checksum mismatch for package file {relative_path!r}")
             if upload.expected_size_bytes not in {None, size}:
-                spool.close()
                 raise ConflictError(f"Size mismatch for package file {relative_path!r}")
             total_size += size
             if total_size > MAX_PACKAGE_TOTAL_BYTES:
-                spool.close()
                 raise ValidationError("Package exceeds the total byte limit")
-            spool.seek(0)
             json_value = None
             if relative_path.endswith(".json") and size <= MAX_JSON_INSPECTION_BYTES:
                 try:
-                    json_value = json.load(spool)
+                    with staged_path.open("rb") as json_stream:
+                        json_value = json.load(json_stream)
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    spool.close()
                     raise ValidationError(
                         f"JSON package file {relative_path!r} is invalid"
                     ) from exc
-                finally:
-                    if not spool.closed:
-                        spool.seek(0)
             prepared.append(
                 _PreparedFile(
                     relative_path=relative_path,
@@ -1959,19 +2691,24 @@ def _prepare_files(files: Sequence[PackageFileUpload]) -> list[_PreparedFile]:
                     checksum_sha256=checksum,
                     size_bytes=size,
                     metadata=upload.metadata,
-                    spool=spool,
+                    staged_path=staged_path,
                     json_value=json_value,
+                    _cleanup=(
+                        cleanup_tracker.release if cleanup_tracker is not None else None
+                    ),
                 )
             )
     except Exception:
-        for item in prepared:
-            item.close()
+        if owned_temp_dir is not None:
+            owned_temp_dir.cleanup()
         raise
     return sorted(prepared, key=lambda item: item.relative_path)
 
 
 def _open_source(source: bytes | bytearray | BinaryIO | str | Path) -> tuple[BinaryIO, bool]:
-    if isinstance(source, (bytes, bytearray)):
+    if isinstance(source, bytes):
+        return _BytesReader(source), False
+    if isinstance(source, bytearray):
         return _BytesReader(bytes(source)), False
     if isinstance(source, (str, Path)):
         path = Path(source)
@@ -2120,9 +2857,7 @@ def _validate_uploaded_base_model(
 def _validate_safetensors_file(item: _PreparedFile) -> _SafetensorsFile:
     """Validate a safetensors header and its exact relationship to the data buffer."""
 
-    stream = item.spool
-    try:
-        stream.seek(0)
+    with item.open_stream() as stream:
         prefix = stream.read(8)
         if len(prefix) != 8:
             raise ValidationError(
@@ -2243,8 +2978,6 @@ def _validate_safetensors_file(item: _PreparedFile) -> _SafetensorsFile:
             tensor_names=frozenset(header),
             data_size_bytes=data_size,
         )
-    finally:
-        stream.seek(0)
 
 
 def _validate_safetensors_index_contents(
@@ -2422,12 +3155,10 @@ def _validate_text_vocabulary(item: _PreparedFile) -> None:
     if item.size_bytes == 0 or item.size_bytes > MAX_MODEL_METADATA_JSON_BYTES:
         raise ValidationError("vocab.txt is empty or exceeds the validation limit")
     try:
-        item.spool.seek(0)
-        text = item.spool.read().decode("utf-8")
+        with item.open_stream() as stream:
+            text = stream.read().decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValidationError("vocab.txt must be UTF-8 text") from exc
-    finally:
-        item.spool.seek(0)
     if not any(line.strip() for line in text.splitlines()):
         raise ValidationError("vocab.txt contains no tokens")
 
@@ -2441,12 +3172,10 @@ def _load_strict_json(
     if item.size_bytes > max_bytes:
         raise ValidationError(f"{label} exceeds the safe validation byte limit")
     try:
-        item.spool.seek(0)
-        return json.load(item.spool, object_pairs_hook=_unique_json_object)
+        with item.open_stream() as stream:
+            return json.load(stream, object_pairs_hook=_unique_json_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValidationError(f"{label} is not valid JSON") from exc
-    finally:
-        item.spool.seek(0)
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2462,6 +3191,8 @@ def _resolve_references(
     db: Session,
     project: Project,
     data: ArtifactPackageCreate,
+    *,
+    lock_retention: bool = True,
 ) -> list[tuple[Any, ArtifactPackage]]:
     resolved = []
     for reference in data.references:
@@ -2470,7 +3201,17 @@ def _resolve_references(
             raise NotFoundError(f"Referenced package {reference.target_package_id} not found")
         if target.workspace_id != project.workspace_id:
             raise ValidationError("Package references cannot cross workspaces")
-        retention = _locked_package_retention(db, target.id)
+        if lock_retention:
+            retention = _locked_package_retention(db, target.id)
+        else:
+            retention = (
+                db.query(ArtifactPackageRetention)
+                .filter(ArtifactPackageRetention.package_id == target.id)
+                .populate_existing()
+                .one_or_none()
+            )
+            if retention is None:
+                raise ConflictError("Artifact package is missing its retention record")
         if (
             retention.archived_at is not None
             or retention.purged_at is not None
@@ -2478,6 +3219,16 @@ def _resolve_references(
             raise ConflictError("Package references require an active target package")
         resolved.append((reference, target))
     return resolved
+
+
+def _lock_and_verify_references(
+    db: Session,
+    target_ids: Sequence[int],
+) -> None:
+    for target_id in sorted(set(target_ids)):
+        retention = _locked_package_retention(db, target_id)
+        if retention.archived_at is not None or retention.purged_at is not None:
+            raise ConflictError("Package references require an active target package")
 
 
 def _validate_upstream_artifacts(

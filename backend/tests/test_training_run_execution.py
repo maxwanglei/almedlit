@@ -1947,3 +1947,247 @@ def test_completed_feedback_scoring_requires_a_consistent_output_pointer(db):
             feedback_run_id=feedback_run.id,
             actor=scope.actor,
         )
+
+
+def test_heartbeat_does_not_block_on_quota_during_artifact_upload(tmp_path, monkeypatch):
+    import threading
+
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from al_medlit.core.database import Base, register_models
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.training.run_execution import _claim_training_run
+
+    db_path = tmp_path / "heartbeat_race.db"
+    register_models()
+    engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 5},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.close()
+
+    Base.metadata.create_all(bind=engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    class _QuotaLockTracker:
+        def __init__(self, lock_timeout_seconds: float = 5.0) -> None:
+            self._cond = threading.Condition()
+            self._holders: dict[int, int] = {}
+            self._timeout = lock_timeout_seconds
+
+        def acquire(self, session: Session, workspace_id: int) -> None:
+            session_key = id(session)
+            with self._cond:
+                deadline = threading.Event()
+                del deadline
+                if self._holders.get(workspace_id) == session_key:
+                    return
+                if not self._cond.wait_for(
+                    lambda: workspace_id not in self._holders,
+                    timeout=self._timeout,
+                ):
+                    raise TimeoutError(
+                        f"Timed out after {self._timeout}s waiting for "
+                        f"WorkspaceArtifactQuota {workspace_id}"
+                    )
+                self._holders[workspace_id] = session_key
+
+        def release_session(self, session: Session) -> None:
+            session_key = id(session)
+            with self._cond:
+                released = [
+                    ws_id for ws_id, holder in self._holders.items() if holder == session_key
+                ]
+                for ws_id in released:
+                    del self._holders[ws_id]
+                if released:
+                    self._cond.notify_all()
+
+        def is_locked(self, workspace_id: int) -> bool:
+            with self._cond:
+                return workspace_id in self._holders
+
+    tracker = _QuotaLockTracker(lock_timeout_seconds=5.0)
+    original_locked_quota = artifact_quota._locked_quota
+
+    def tracked_locked_quota(session: Session, workspace_id: int):
+        if session.info.get("quota_lock_tracker") is tracker:
+            tracker.acquire(session, workspace_id)
+        return original_locked_quota(session, workspace_id)
+
+    def release_on_tx_end(session: Session, transaction) -> None:
+        if transaction.parent is None and session.info.get("quota_lock_tracker") is tracker:
+            tracker.release_session(session)
+
+    monkeypatch.setattr(artifact_quota, "_locked_quota", tracked_locked_quota)
+    event.listen(Session, "after_transaction_end", release_on_tx_end)
+
+    class _PausedUploadStorage(MemoryObjectStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.upload_started = threading.Event()
+            self.resume_upload = threading.Event()
+
+        def put_stream(
+            self,
+            key: str,
+            stream,
+            *,
+            length: int | None = None,
+            content_type: str = "application/octet-stream",
+            chunk_size: int = 1024 * 1024,
+        ) -> StoredObject:
+            if not self.upload_started.is_set():
+                self.upload_started.set()
+                assert self.resume_upload.wait(timeout=6.0), (
+                    "Test coordinator did not release paused upload"
+                )
+            return super().put_stream(
+                key,
+                stream,
+                length=length,
+                content_type=content_type,
+                chunk_size=chunk_size,
+            )
+
+    try:
+        storage = MemoryObjectStorage()
+        with session_factory() as setup_db:
+            scope = _training_run_fixture(
+                setup_db,
+                storage=storage,
+                suffix="concurrent-heartbeat",
+            )
+            _claim_training_run(setup_db, scope.run.id)
+            project_id = scope.project.id
+            workspace_id = scope.workspace.id
+            run_id = scope.run.id
+            actor_id = scope.actor.id
+            reservation_id = scope.run.artifact_reservation_id
+
+        paused_storage = _PausedUploadStorage()
+        pub_result: list[tuple[str, object]] = []
+        hb_result: list[tuple[str, object]] = []
+
+        def run_publish() -> None:
+            with session_factory() as pub_db:
+                pub_db.info["quota_lock_tracker"] = tracker
+                try:
+                    pkg = artifact_service.publish_artifact_package(
+                        pub_db,
+                        paused_storage,
+                        project_id=project_id,
+                        data=ArtifactPackageCreate(
+                            package_kind="trained_model",
+                            package_format="skops",
+                            display_name="Streamed checkpoint",
+                            model_family="conventional_ml",
+                            model_type="tfidf_logistic_regression",
+                            readiness="ready",
+                            deployable=True,
+                            loader_policy="safe",
+                            task_contract={"task": "classification"},
+                        ),
+                        files=[
+                            artifact_service.PackageFileUpload(
+                                relative_path="model.skops",
+                                source=b"trained-model-payload",
+                                role="model_weights",
+                            )
+                        ],
+                        actor_user_id=actor_id,
+                        reservation_id=reservation_id,
+                    )
+                    pub_result.append(("ok", pkg.id))
+                except Exception as exc:  # noqa: BLE001
+                    pub_db.rollback()
+                    pub_result.append(("error", exc))
+
+        def run_heartbeat() -> None:
+            with session_factory() as hb_db:
+                hb_db.info["quota_lock_tracker"] = tracker
+                try:
+                    hb_result.append(("ok", heartbeat_training_run(hb_db, run_id)))
+                except Exception as exc:  # noqa: BLE001
+                    hb_db.rollback()
+                    hb_result.append(("error", exc))
+
+        publisher = threading.Thread(target=run_publish, daemon=True)
+        heartbeat = threading.Thread(target=run_heartbeat, daemon=True)
+        publisher.start()
+        try:
+            assert paused_storage.upload_started.wait(timeout=5.0), pub_result
+            assert tracker.is_locked(workspace_id) is False, (
+                "WorkspaceArtifactQuota lock must be released before Phase 2 storage.put_stream"
+            )
+            heartbeat.start()
+            heartbeat.join(timeout=5.0)
+            assert not heartbeat.is_alive(), (
+                "heartbeat_training_run blocked while storage.put_stream was in flight"
+            )
+            assert hb_result == [("ok", True)], hb_result
+        finally:
+            paused_storage.resume_upload.set()
+            publisher.join(timeout=5.0)
+
+        assert not publisher.is_alive()
+        assert pub_result and pub_result[0][0] == "ok", pub_result
+
+        # Verify commit=False preserves the single-transaction lock path.
+        single_tx_storage = _PausedUploadStorage()
+        single_tx_result: list[tuple[str, object]] = []
+
+        def run_single_tx() -> None:
+            with session_factory() as single_db:
+                single_db.info["quota_lock_tracker"] = tracker
+                try:
+                    pkg = artifact_service.publish_artifact_package(
+                        single_db,
+                        single_tx_storage,
+                        project_id=project_id,
+                        data=ArtifactPackageCreate(
+                            package_kind="label_set",
+                            package_format="json",
+                            display_name="Small label set",
+                            readiness="ready",
+                            deployable=False,
+                            loader_policy="safe",
+                            task_contract={"task": "classification"},
+                        ),
+                        files=[
+                            artifact_service.PackageFileUpload(
+                                relative_path="labels.json",
+                                source=b'{"item-1":"positive"}',
+                                role="label_set",
+                                content_type="application/json",
+                            )
+                        ],
+                        actor_user_id=actor_id,
+                        commit=False,
+                    )
+                    assert single_db.in_transaction()
+                    single_db.commit()
+                    single_tx_result.append(("ok", pkg.id))
+                except Exception as exc:  # noqa: BLE001
+                    single_db.rollback()
+                    single_tx_result.append(("error", exc))
+
+        single_thread = threading.Thread(target=run_single_tx, daemon=True)
+        single_thread.start()
+        try:
+            assert single_tx_storage.upload_started.wait(timeout=5.0), single_tx_result
+            assert tracker.is_locked(workspace_id) is True
+        finally:
+            single_tx_storage.resume_upload.set()
+            single_thread.join(timeout=5.0)
+        assert single_tx_result and single_tx_result[0][0] == "ok", single_tx_result
+    finally:
+        event.remove(Session, "after_transaction_end", release_on_tx_end)
+        engine.dispose()

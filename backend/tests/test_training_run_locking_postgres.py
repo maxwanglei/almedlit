@@ -20,7 +20,6 @@ from test_system_administration_postgres_contention import (
 from test_system_administration_postgres_contention import (
     postgres_session_factory as _shared_postgres_session_factory,
 )
-from test_training_publication_postgres_contention import PausedPublicationStorage
 from test_training_run_execution import (
     FakeEvaluator,
     FakeTrainer,
@@ -64,7 +63,7 @@ def test_publication_refreshes_waiting_run_mutations(
     mutation: str,
 ) -> None:
     monkeypatch.setenv("AL_MEDLIT_WORKER_IMAGE_DIGEST", "a" * 64)
-    storage = PausedPublicationStorage()
+    storage = MemoryObjectStorage()
     with postgres_session_factory() as db:
         scope = _training_run_fixture(
             db,
@@ -84,14 +83,30 @@ def test_publication_refreshes_waiting_run_mutations(
     )
     trainers = TrainerPluginRegistry()
     trainers.register(trainer)
+    completion_holding_quota = threading.Event()
+    resume_completion = threading.Event()
     mutation_at_quota = threading.Event()
+    original_complete_reservation = artifact_quota.complete_owner_artifact_reservation
     original_locked_quota = artifact_quota._locked_quota
+
+    def paused_complete_reservation(db: Session, **kwargs: Any):
+        if db.info.get("publication_race_role") == "publisher":
+            completion_holding_quota.set()
+            assert resume_completion.wait(timeout=_THREAD_TIMEOUT_SECONDS), (
+                "The coordinator did not release completion"
+            )
+        return original_complete_reservation(db, **kwargs)
 
     def observed_locked_quota(db: Session, workspace_id: int) -> WorkspaceArtifactQuota:
         if db.info.get("publication_race_role") == "mutation":
             mutation_at_quota.set()
         return original_locked_quota(db, workspace_id)
 
+    monkeypatch.setattr(
+        artifact_quota,
+        "complete_owner_artifact_reservation",
+        paused_complete_reservation,
+    )
     monkeypatch.setattr(artifact_quota, "_locked_quota", observed_locked_quota)
     results: dict[str, tuple[str, Any]] = {}
 
@@ -140,15 +155,15 @@ def test_publication_refreshes_waiting_run_mutations(
     mutator = threading.Thread(target=worker, args=("mutation", mutate), daemon=True)
     publisher.start()
     try:
-        assert storage.upload_started.wait(timeout=_LOCK_TIMEOUT_SECONDS), (
-            f"The publisher did not reach storage upload: {results!r}"
+        assert completion_holding_quota.wait(timeout=_LOCK_TIMEOUT_SECONDS), (
+            f"The publisher did not reach completion under quota lock: {results!r}"
         )
         mutator.start()
         assert mutation_at_quota.wait(timeout=_LOCK_TIMEOUT_SECONDS), (
             f"The mutation did not reach its quota lock: {results!r}"
         )
     finally:
-        storage.resume_upload.set()
+        resume_completion.set()
         deadline = time.monotonic() + _THREAD_TIMEOUT_SECONDS
         publisher.join(max(0, deadline - time.monotonic()))
         if mutator.ident is not None:
