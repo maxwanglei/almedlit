@@ -11,6 +11,7 @@ from al_medlit.core.exceptions import (
     ValidationError,
 )
 from al_medlit.core.storage import ObjectStorage
+from al_medlit.model_artifacts import quota as artifact_quota
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
 
@@ -205,8 +206,11 @@ def compose_training_dataset_version(
     storage: ObjectStorage,
 ) -> dict:
     # Preparation acquires the project before source label snapshots. Keep the
-    # legacy composer in the same order when both APIs run for different users.
-    _project(db, data.project_id)
+    # legacy composer in the same order when both APIs run for different users,
+    # and lock WorkspaceArtifactQuota before Project when publishing a label set.
+    project = _project(db, data.project_id)
+    if data.label_field is not None and storage is not None:
+        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=project.workspace_id)
     db.query(Project).filter(Project.id == data.project_id).with_for_update().one()
     dataset_version = _scoped(
         db,

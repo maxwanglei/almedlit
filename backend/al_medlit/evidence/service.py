@@ -40,6 +40,7 @@ from al_medlit.evidence.schemas import (
 from al_medlit.guideline.models import GuidelineVersion
 from al_medlit.project.models import Project, ProjectTask, TaskAssignment
 from al_medlit.project.schemas import EvidenceBlockTaskSettingsV1
+from al_medlit.workspace.models import Workspace
 
 MUTABLE_ASSIGNMENT_STATUSES = ("assigned", "in_progress", "blocked")
 
@@ -189,6 +190,20 @@ def _locked_target_and_task(
     target_id: int,
 ) -> tuple[EvidenceTarget, ProjectTask]:
     candidate = _required_target(db, project_id, target_id)
+    workspace_kind = (
+        db.query(Workspace.kind)
+        .join(Project, Project.workspace_id == Workspace.id)
+        .filter(Project.id == project_id)
+        .scalar()
+    )
+    if workspace_kind == "individual":
+        (
+            db.query(Project)
+            .filter(Project.id == project_id)
+            .populate_existing()
+            .with_for_update()
+            .one()
+        )
     task = (
         db.query(ProjectTask)
         .filter(

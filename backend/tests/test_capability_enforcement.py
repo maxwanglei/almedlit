@@ -65,9 +65,10 @@ def test_set_capability_revalidates_admin_after_workspace_lock(db, monkeypatch):
     import pytest
     from sqlalchemy.orm import Query
 
+    from al_medlit.auth.models import User
     from al_medlit.core.exceptions import ForbiddenError
     from al_medlit.workspace import capability_service, service
-    from al_medlit.workspace.models import WorkspaceMember
+    from al_medlit.workspace.models import Workspace, WorkspaceMember
 
     owner = _make_user(db, "cap-fresh-owner")
     manager = _make_user(db, "cap-fresh-admin")
@@ -95,7 +96,10 @@ def test_set_capability_revalidates_admin_after_workspace_lock(db, monkeypatch):
             preset="full",
             actor_user_id=manager.id,
         )
-    assert len(lock_calls) == 1
+    assert [query.column_descriptions[0]["entity"] for query in lock_calls] == [
+        User,
+        Workspace,
+    ]
 
 
 def test_enforce_capability_allows_enabled(db):

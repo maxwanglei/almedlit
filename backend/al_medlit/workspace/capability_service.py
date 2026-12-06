@@ -30,7 +30,11 @@ def set_capability(
     # Capability updates are workspace mutations too. Serialize them with
     # membership changes and re-check the administrator after the lock, rather than
     # trusting a potentially stale FastAPI dependency result.
-    ws = workspace_service.lock_workspace_for_update(db, workspace_id)
+    ws = workspace_service.lock_actor_and_workspace_for_update(
+        db,
+        workspace_id,
+        actor_user_id=actor_user_id,
+    )
     workspace_service.require_actor_role_after_workspace_lock(
         db,
         workspace_id,

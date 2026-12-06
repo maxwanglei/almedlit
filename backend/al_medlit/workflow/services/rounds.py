@@ -1,6 +1,7 @@
 """Domain operations for the canonical learning workflow."""
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -17,6 +18,7 @@ from al_medlit.core.exceptions import (
 from al_medlit.corpus.models import Document
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
+from al_medlit.workspace import service as workspace_service
 from al_medlit.workspace.models import WorkspaceMember
 
 from .common import (
@@ -77,6 +79,10 @@ class _RoundContextReferences:
     guideline: models.Guideline | None
 
 
+class RoundAssigneesChangedError(ConflictError):
+    """Raised when round assignees expand before the round row lock is acquired."""
+
+
 def _lock_and_validate_active_round_annotators(
     db: Session,
     annotator_user_ids: list[int],
@@ -85,7 +91,7 @@ def _lock_and_validate_active_round_annotators(
         return
     annotators = (
         db.query(User)
-        .filter(User.id.in_(annotator_user_ids))
+        .filter(User.id.in_(sorted(set(annotator_user_ids))))
         .order_by(User.id)
         .populate_existing()
         .with_for_update()
@@ -95,6 +101,63 @@ def _lock_and_validate_active_round_annotators(
     inactive_or_missing = sorted(set(annotator_user_ids) - active_annotator_ids)
     if inactive_or_missing:
         raise ValidationError("All round annotators must be active users")
+
+
+def _validate_locked_round_annotators(
+    db: Session,
+    workspace_id: int,
+    annotator_user_ids: list[int],
+) -> None:
+    if not annotator_user_ids:
+        return
+    unique_ids = sorted(set(annotator_user_ids))
+    active_annotator_ids = {
+        user.id
+        for user in db.query(User)
+        .filter(User.id.in_(unique_ids))
+        .populate_existing()
+        .all()
+        if user.is_active
+    }
+    if set(unique_ids) - active_annotator_ids:
+        raise ValidationError("All round annotators must be active users")
+    member_user_ids = {
+        user_id
+        for (user_id,) in db.query(WorkspaceMember.user_id)
+        .filter(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.user_id.in_(unique_ids),
+        )
+        .populate_existing()
+        .all()
+    }
+    if set(unique_ids) - member_user_ids:
+        raise ValidationError("All round annotators must be project workspace members")
+
+
+def _lock_round_annotators_and_workspace(
+    db: Session,
+    workspace_id: int,
+    annotator_user_ids: list[int],
+) -> None:
+    if annotator_user_ids:
+        _lock_and_validate_active_round_annotators(db, annotator_user_ids)
+    workspace_service.lock_workspace_for_share(db, workspace_id)
+    if annotator_user_ids:
+        unique_ids = sorted(set(annotator_user_ids))
+        member_user_ids = {
+            user_id
+            for (user_id,) in db.query(WorkspaceMember.user_id)
+            .filter(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.user_id.in_(unique_ids),
+            )
+            .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
+            .with_for_update()
+            .all()
+        }
+        if set(unique_ids) - member_user_ids:
+            raise ValidationError("All round annotators must be project workspace members")
 
 
 def _share_lock_round(db: Session, annotation_round_id: int) -> models.AnnotationRound:
@@ -229,7 +292,11 @@ def _round_creation_replay(
 
 
 def create_annotation_round(
-    db: Session, data: schemas.AnnotationRoundCreate, actor: User
+    db: Session,
+    data: schemas.AnnotationRoundCreate,
+    actor: User,
+    *,
+    annotators_locked: bool = False,
 ) -> models.AnnotationRound:
     request_hash = _canonical_hash({
         **data.model_dump(exclude={"request_key"}),
@@ -238,11 +305,23 @@ def create_annotation_round(
     existing = _round_creation_replay(db, data, actor, request_hash)
     if existing is not None:
         return existing
+    if len(data.annotator_user_ids) != len(set(data.annotator_user_ids)):
+        raise ValidationError("annotator_user_ids must be unique")
+    if data.annotator_user_ids and data.open_to_all_annotators:
+        raise ValidationError("Choose explicit annotators or an open round, not both")
+    if not data.annotator_user_ids and not data.open_to_all_annotators:
+        raise ValidationError(
+            "Annotation rounds require explicit annotators or open_to_all_annotators"
+        )
     project = _project(db, data.project_id)
-    if data.annotator_user_ids:
-        db.query(User.id).filter(User.id.in_(data.annotator_user_ids)).order_by(
-            User.id
-        ).with_for_update().all()
+    if annotators_locked:
+        _validate_locked_round_annotators(
+            db, project.workspace_id, data.annotator_user_ids
+        )
+    else:
+        _lock_round_annotators_and_workspace(
+            db, project.workspace_id, data.annotator_user_ids
+        )
     db.query(Project.id).filter(Project.id == data.project_id).with_for_update().one()
     existing = _round_creation_replay(db, data, actor, request_hash)
     if existing is not None:
@@ -255,33 +334,6 @@ def create_annotation_round(
         "Dataset version",
     )
     task = _scoped(db, models.TaskVersion, data.task_version_id, data.project_id, "Task version")
-    if len(data.annotator_user_ids) != len(set(data.annotator_user_ids)):
-        raise ValidationError("annotator_user_ids must be unique")
-    if data.annotator_user_ids and data.open_to_all_annotators:
-        raise ValidationError("Choose explicit annotators or an open round, not both")
-    if not data.annotator_user_ids and not data.open_to_all_annotators:
-        raise ValidationError(
-            "Annotation rounds require explicit annotators or open_to_all_annotators"
-        )
-    if data.annotator_user_ids:
-        # Account deactivation locks the User row before withdrawing mutable
-        # work. Use the same boundary here so a new explicit round assignment
-        # cannot race in after offboarding has completed.
-        _lock_and_validate_active_round_annotators(db, data.annotator_user_ids)
-        member_user_ids = {
-            user_id
-            for (user_id,) in db.query(WorkspaceMember.user_id)
-            .filter(
-                WorkspaceMember.workspace_id == project.workspace_id,
-                WorkspaceMember.user_id.in_(data.annotator_user_ids),
-            )
-            .order_by(WorkspaceMember.id)
-            .with_for_update()
-            .all()
-        }
-        missing = sorted(set(data.annotator_user_ids) - member_user_ids)
-        if missing:
-            raise ValidationError("All round annotators must be project workspace members")
     if data.parent_round_id is not None:
         parent = _scoped(
             db,
@@ -419,7 +471,6 @@ def create_annotation_round(
             else "Annotation rounds require at least one source item"
         )
 
-    db.query(Project.id).filter(Project.id == data.project_id).with_for_update().one()
     sequence = _next_sequence(
         db,
         models.AnnotationRound,
@@ -878,20 +929,19 @@ def update_annotation_round_assignees(
     project_id: int,
     annotation_round_id: int,
     data: schemas.AnnotationRoundAssigneesUpdate,
+    *,
+    annotators_locked: bool = False,
 ) -> models.AnnotationRound:
     user_ids = data.annotator_user_ids
     if len(user_ids) != len(set(user_ids)):
         raise ValidationError("annotator_user_ids must be unique")
     if bool(user_ids) == data.open_to_all_annotators:
         raise ValidationError("Choose explicit annotators or an open round")
-    _lock_and_validate_active_round_annotators(db, user_ids)
     project = _project(db, project_id)
-    member_ids = {user_id for (user_id,) in db.query(WorkspaceMember.user_id).filter(
-        WorkspaceMember.workspace_id == project.workspace_id,
-        WorkspaceMember.user_id.in_(user_ids),
-    ).order_by(WorkspaceMember.id).with_for_update()}
-    if set(user_ids) - member_ids:
-        raise ValidationError("All round annotators must be project workspace members")
+    if annotators_locked:
+        _validate_locked_round_annotators(db, project.workspace_id, user_ids)
+    else:
+        _lock_round_annotators_and_workspace(db, project.workspace_id, user_ids)
     annotation_round = db.query(models.AnnotationRound).filter(
         models.AnnotationRound.id == annotation_round_id,
         models.AnnotationRound.project_id == project_id,
@@ -907,51 +957,142 @@ def update_annotation_round_assignees(
     return annotation_round
 
 
-def transition_annotation_round(
-    db: Session, project_id: int, annotation_round_id: int, status: str
-) -> models.AnnotationRound:
-    candidate = _scoped(
-        db,
-        models.AnnotationRound,
-        annotation_round_id,
-        project_id,
-        "Annotation round",
-    )
-    candidate_annotator_ids = list(candidate.annotator_user_ids or [])
-    if status == "open":
-        # Deactivation and round creation also lock users before mutable work.
-        # Acquire the explicit assignees in canonical order, then refresh and
-        # lock the round so an offboarding transaction cannot race this open.
-        _lock_and_validate_active_round_annotators(db, candidate_annotator_ids)
-        project = _project(db, project_id)
-        member_ids = {user_id for (user_id,) in db.query(WorkspaceMember.user_id).filter(
-            WorkspaceMember.workspace_id == project.workspace_id,
-            WorkspaceMember.user_id.in_(candidate_annotator_ids),
-        ).order_by(WorkspaceMember.id).with_for_update().all()}
-        if set(candidate_annotator_ids) - member_ids:
-            raise ValidationError("All round annotators must be project workspace members")
-        if candidate.assistance_policy != "blind":
-            lock_holdout_policy(db, project_id)
-    annotation_round = (
-        db.query(models.AnnotationRound)
-        .filter(
-            models.AnnotationRound.id == annotation_round_id,
-            models.AnnotationRound.project_id == project_id,
+def _lock_round_for_open_transition(
+    db: Session,
+    project_id: int,
+    annotation_round_id: int,
+    *,
+    locked_user_ids: Iterable[int] | None,
+) -> tuple[Project, models.AnnotationRound, list[int]]:
+    if locked_user_ids is not None:
+        project = (
+            db.query(Project)
+            .filter(Project.id == project_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
         )
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
-    if annotation_round is None:
-        raise NotFoundError("Annotation round not found")
+        if project is None:
+            raise NotFoundError("Project not found")
+        annotation_round = (
+            db.query(models.AnnotationRound)
+            .filter(
+                models.AnnotationRound.id == annotation_round_id,
+                models.AnnotationRound.project_id == project_id,
+            )
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if annotation_round is None:
+            raise NotFoundError("Annotation round not found")
+        actual_ids = list(annotation_round.annotator_user_ids or [])
+        if set(actual_ids) - set(locked_user_ids):
+            raise RoundAssigneesChangedError(
+                "Annotation round assignments changed; retry the transition"
+            )
+        return project, annotation_round, actual_ids
+
+    for _attempt in range(3):
+        candidate = (
+            db.query(models.AnnotationRound)
+            .filter(
+                models.AnnotationRound.id == annotation_round_id,
+                models.AnnotationRound.project_id == project_id,
+            )
+            .populate_existing()
+            .first()
+        )
+        if candidate is None:
+            raise NotFoundError("Annotation round not found")
+        candidate_ids = sorted(set(candidate.annotator_user_ids or []))
+        project = _project(db, project_id)
+        if candidate_ids:
+            (
+                db.query(User)
+                .filter(User.id.in_(candidate_ids))
+                .order_by(User.id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+        workspace_service.lock_workspace_for_share(db, project.workspace_id)
+        if candidate_ids:
+            (
+                db.query(WorkspaceMember)
+                .filter(
+                    WorkspaceMember.workspace_id == project.workspace_id,
+                    WorkspaceMember.user_id.in_(candidate_ids),
+                )
+                .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+        locked_project = (
+            db.query(Project)
+            .filter(Project.id == project_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if locked_project is None:
+            raise NotFoundError("Project not found")
+        annotation_round = (
+            db.query(models.AnnotationRound)
+            .filter(
+                models.AnnotationRound.id == annotation_round_id,
+                models.AnnotationRound.project_id == project_id,
+            )
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if annotation_round is None:
+            raise NotFoundError("Annotation round not found")
+        actual_ids = list(annotation_round.annotator_user_ids or [])
+        if set(actual_ids) - set(candidate_ids):
+            db.rollback()
+            continue
+        return locked_project, annotation_round, actual_ids
+
+    raise ConflictError("Annotation round assignments changed; retry the transition")
+
+
+def transition_annotation_round(
+    db: Session,
+    project_id: int,
+    annotation_round_id: int,
+    status: str,
+    *,
+    locked_user_ids: Iterable[int] | None = None,
+) -> models.AnnotationRound:
     if status == "open":
-        if list(annotation_round.annotator_user_ids or []) != candidate_annotator_ids:
-            raise ConflictError("Annotation round assignments changed; retry the transition")
-        if not annotation_round.open_to_all_annotators and not candidate_annotator_ids:
+        project, annotation_round, actual_ids = _lock_round_for_open_transition(
+            db,
+            project_id,
+            annotation_round_id,
+            locked_user_ids=locked_user_ids,
+        )
+        _validate_locked_round_annotators(db, project.workspace_id, actual_ids)
+        if not annotation_round.open_to_all_annotators and not actual_ids:
             raise ValidationError(
                 "Annotation rounds require explicit active annotators or "
                 "open_to_all_annotators"
             )
+    else:
+        annotation_round = (
+            db.query(models.AnnotationRound)
+            .filter(
+                models.AnnotationRound.id == annotation_round_id,
+                models.AnnotationRound.project_id == project_id,
+            )
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if annotation_round is None:
+            raise NotFoundError("Annotation round not found")
     allowed = {
         "draft": {"open", "cancelled"},
         "open": {"closed", "cancelled"},

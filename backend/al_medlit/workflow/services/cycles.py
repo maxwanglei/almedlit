@@ -12,6 +12,7 @@ from al_medlit.core.exceptions import (
     ForbiddenError,
     ValidationError,
 )
+from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
 from al_medlit.workspace.models import WorkspaceMember
 
@@ -63,6 +64,14 @@ _SENSITIVE_TRAINING_CONFIG_FRAGMENTS = {
 def create_learning_cycle(
     db: Session, data: schemas.LearningCycleCreate, actor: User
 ) -> models.LearningCycle:
+    _project(db, data.project_id)
+    (
+        db.query(Project)
+        .filter(Project.id == data.project_id)
+        .populate_existing()
+        .with_for_update()
+        .one()
+    )
     task = _scoped(db, models.TaskVersion, data.task_version_id, data.project_id, "Task version")
     dataset = _scoped(
         db,

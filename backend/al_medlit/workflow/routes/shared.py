@@ -1,6 +1,7 @@
 """HTTP routes for the canonical learning workflow."""
 
 from collections.abc import Iterable
+from typing import Literal
 
 from sqlalchemy.orm import Session
 
@@ -34,6 +35,7 @@ def _write(
     min_role: str | None = "manager",
     module: str | tuple[str, ...],
     related_user_ids: Iterable[int] = (),
+    lock_workspace: bool | Literal["share"] = False,
 ) -> WorkspaceMember:
     return access.authorize_project_write(
         db,
@@ -42,6 +44,7 @@ def _write(
         min_role=min_role,
         module=module,
         related_user_ids=related_user_ids,
+        lock_workspace=lock_workspace,
     )
 
 

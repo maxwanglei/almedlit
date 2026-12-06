@@ -92,6 +92,42 @@ def lock_workspace_for_update(db: Session, workspace_id: int) -> Workspace:
     return workspace
 
 
+def lock_workspace_for_share(db: Session, workspace_id: int) -> Workspace:
+    """Lock and refresh the workspace row in shared mode to serialize with offboarding."""
+
+    workspace = (
+        db.query(Workspace)
+        .filter(Workspace.id == workspace_id)
+        .populate_existing()
+        .with_for_update(read=True)
+        .first()
+    )
+    if workspace is None:
+        raise NotFoundError("Workspace not found")
+    return workspace
+
+
+def lock_actor_and_workspace_for_update(
+    db: Session,
+    workspace_id: int,
+    *,
+    actor_user_id: int | None,
+) -> Workspace:
+    """Lock the actor user in shared mode before locking the workspace exclusively."""
+
+    if actor_user_id is not None:
+        actor = (
+            db.query(User)
+            .filter(User.id == actor_user_id)
+            .populate_existing()
+            .with_for_update(read=True)
+            .first()
+        )
+        if actor is None or not actor.is_active:
+            raise ForbiddenError("Workspace mutation actor is not active")
+    return lock_workspace_for_update(db, workspace_id)
+
+
 def require_actor_role_after_workspace_lock(
     db: Session,
     workspace_id: int,
@@ -176,14 +212,23 @@ def create_personal_workspace(db: Session, user: User) -> Workspace:
 
 
 def create_team_workspace(db: Session, user: User, name: str) -> Workspace:
+    actor = (
+        db.query(User)
+        .filter(User.id == user.id)
+        .populate_existing()
+        .with_for_update(read=True)
+        .first()
+    )
+    if actor is None or not actor.is_active:
+        raise ForbiddenError("An inactive user cannot create a team workspace")
     workspace_name = name.strip()
     if not workspace_name:
-        label = user.display_name or user.username
+        label = actor.display_name or actor.username
         workspace_name = f"{label}'s Team"
     ws = Workspace(
         name=workspace_name,
         kind="team",
-        created_by=user.id,
+        created_by=actor.id,
         join_code=_new_join_code(),
     )
     try:
@@ -194,7 +239,7 @@ def create_team_workspace(db: Session, user: User, name: str) -> Workspace:
         raise ConflictError(
             f"You already have a team workspace named {workspace_name!r}"
         ) from exc
-    add_member(db, ws.id, user.id, role="admin")
+    add_member(db, ws.id, actor.id, role="admin")
     return ws
 
 
@@ -312,7 +357,11 @@ def change_role(
     # concurrent admin demotions cannot both observe the same stale count. The
     # actor check must happen after this lock; the dependency's earlier role
     # read may have waited behind another request and become stale.
-    workspace = lock_workspace_for_update(db, workspace_id)
+    workspace = lock_actor_and_workspace_for_update(
+        db,
+        workspace_id,
+        actor_user_id=actor_user_id,
+    )
     _require_team_workspace(workspace)
     require_actor_role_after_workspace_lock(
         db,
@@ -356,7 +405,11 @@ def remove_member(
     # invariant across concurrent removals and demotions. Assignment creation
     # also takes this lock before validating assignee membership, preventing a
     # removal and a new assignment from both succeeding on stale observations.
-    workspace = lock_workspace_for_update(db, workspace_id)
+    workspace = lock_actor_and_workspace_for_update(
+        db,
+        workspace_id,
+        actor_user_id=actor_user_id,
+    )
     _require_team_workspace(workspace)
     require_actor_role_after_workspace_lock(
         db,
@@ -506,7 +559,11 @@ def create_invite(
     # Serialize the inviter-role check with membership changes. After waiting
     # for the workspace lock, populate_existing ensures this request cannot use
     # a role cached by FastAPI's earlier authorization dependency.
-    workspace = lock_workspace_for_update(db, workspace_id)
+    workspace = lock_actor_and_workspace_for_update(
+        db,
+        workspace_id,
+        actor_user_id=created_by,
+    )
     _require_team_workspace(workspace)
     creator_member = require_actor_role_after_workspace_lock(
         db,
@@ -577,7 +634,11 @@ def revoke_invite(
     *,
     actor_user_id: int,
 ) -> WorkspaceInvite:
-    workspace = lock_workspace_for_update(db, workspace_id)
+    workspace = lock_actor_and_workspace_for_update(
+        db,
+        workspace_id,
+        actor_user_id=actor_user_id,
+    )
     _require_team_workspace(workspace)
     require_actor_role_after_workspace_lock(
         db,
@@ -670,16 +731,24 @@ def accept_invite(
     invite: WorkspaceInvite,
     user: User,
 ) -> WorkspaceMember:
-    # Lock the accepting account before any workspace row. Account deactivation
-    # uses the same User -> Workspace ordering, so an invite cannot commit for
-    # an account that was already inactive without introducing a lock cycle.
-    accepting_user = (
-        db.query(User)
-        .filter(User.id == user.id)
-        .populate_existing()
-        .with_for_update()
-        .first()
+    # Lock the accepting user and inviter together in ascending User.id order
+    # before locking the workspace. Deactivation uses the same User -> Workspace
+    # order, closing non-member superuser inviter races without lock cycles.
+    lock_user_ids = sorted(
+        {user.id, *([invite.created_by] if invite.created_by is not None else [])}
     )
+    locked_users = {
+        locked_user.id: locked_user
+        for locked_user in (
+            db.query(User)
+            .filter(User.id.in_(lock_user_ids))
+            .order_by(User.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+    }
+    accepting_user = locked_users.get(user.id)
     if accepting_user is None or not accepting_user.is_active:
         raise ForbiddenError("An inactive user cannot accept a workspace invite")
 
@@ -759,7 +828,11 @@ def rotate_join_code(
     *,
     actor_user_id: int,
 ) -> Workspace:
-    workspace = lock_workspace_for_update(db, workspace_id)
+    workspace = lock_actor_and_workspace_for_update(
+        db,
+        workspace_id,
+        actor_user_id=actor_user_id,
+    )
     _require_team_workspace(workspace)
     require_actor_role_after_workspace_lock(
         db,

@@ -109,3 +109,117 @@ def test_training_preparation_combines_consensus_with_finalized_adjudication(
     assert label_set.source_decision_ids == expected_decisions
     db.expire_all()
     assert db.get(models.AnnotationRound, annotation_round["id"]).status == state
+
+
+def test_compose_training_dataset_with_label_field_locks_quota_before_project(
+    client, db, scope, tmp_path, monkeypatch,
+):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.core.storage import LocalObjectStorage
+    from al_medlit.model_artifacts.models import WorkspaceArtifactQuota
+    from al_medlit.project.models import Project
+    from al_medlit.workflow import schemas
+    from al_medlit.workflow.services import composition
+
+    client.headers.update(_headers(scope.manager))
+    external = _source(
+        client,
+        {"id": scope.project.id},
+        "Compose lock source",
+        [
+            {"key": f"doc-{idx}", "text": f"Medical abstract {idx}", "label": "relevant"}
+            for idx in range(5)
+        ],
+    )
+    storage = LocalObjectStorage(tmp_path / "compose-lock-storage")
+
+    locked_entities: list[object] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        locked_entities.append(query.column_descriptions[0].get("entity"))
+        return real_with_for_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+
+    result = composition.compose_training_dataset_version(
+        db,
+        schemas.TrainingDatasetComposeCreate(
+            project_id=scope.project.id,
+            name="Compose canonical lock order",
+            dataset_version_id=external["id"],
+            task_version_id=scope.task.id,
+            input_field="text",
+            label_field="label",
+            train_percent=60,
+            validation_percent=20,
+            seed=42,
+        ),
+        scope.manager,
+        storage=storage,
+    )
+    assert result["training_dataset_version"].id is not None
+    assert WorkspaceArtifactQuota in locked_entities
+    assert Project in locked_entities
+    assert locked_entities.index(WorkspaceArtifactQuota) < locked_entities.index(Project)
+
+
+def test_create_learning_cycle_locks_project_before_next_sequence(db, scope, monkeypatch):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.project.models import Project
+    from al_medlit.workflow import schemas
+    from al_medlit.workflow.services import cycles
+
+    locked_before_next_sequence: list[object] = []
+    locked_entities: list[object] = []
+    real_with_for_update = Query.with_for_update
+    real_next_sequence = cycles._next_sequence
+
+    def track_with_for_update(query, *args, **kwargs):
+        locked_entities.append(query.column_descriptions[0].get("entity"))
+        return real_with_for_update(query, *args, **kwargs)
+
+    def track_next_sequence(*args, **kwargs):
+        locked_before_next_sequence.extend(locked_entities)
+        return real_next_sequence(*args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+    monkeypatch.setattr(cycles, "_next_sequence", track_next_sequence)
+
+    first = cycles.create_learning_cycle(
+        db,
+        schemas.LearningCycleCreate(
+            project_id=scope.project.id,
+            name="Cycle one",
+            task_version_id=scope.task.id,
+            source_dataset_version_id=scope.source.id,
+            feedback_sources=[
+                schemas.LearningFeedbackSource(
+                    producer_type="human_disagreement",
+                    name="Annotator disagreement",
+                )
+            ],
+        ),
+        scope.manager,
+    )
+    second = cycles.create_learning_cycle(
+        db,
+        schemas.LearningCycleCreate(
+            project_id=scope.project.id,
+            name="Cycle two",
+            task_version_id=scope.task.id,
+            source_dataset_version_id=scope.source.id,
+            feedback_sources=[
+                schemas.LearningFeedbackSource(
+                    producer_type="human_disagreement",
+                    name="Annotator disagreement",
+                )
+            ],
+        ),
+        scope.manager,
+    )
+
+    assert Project in locked_before_next_sequence
+    assert (first.sequence, second.sequence) == (1, 2)

@@ -1009,8 +1009,8 @@ def materialize_selection_run(
 def create_selection_set(
     db: Session, data: schemas.SelectionSetCreate, actor: User
 ) -> models.SelectionSetVersion:
-    run = _scoped(db, models.SelectionRun, data.selection_run_id, data.project_id, "Selection run")
     lock_holdout_policy(db, data.project_id)
+    run = _scoped(db, models.SelectionRun, data.selection_run_id, data.project_id, "Selection run")
     run = (
         db.query(models.SelectionRun)
         .filter(models.SelectionRun.id == run.id)

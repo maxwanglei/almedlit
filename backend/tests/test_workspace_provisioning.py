@@ -810,6 +810,7 @@ def test_shared_workspace_transitions_request_database_row_locks(db, monkeypatch
         Workspace,
         WorkspaceInvite,
         WorkspaceJoinRequest,
+        WorkspaceMember,
     )
 
     lock_calls = []
@@ -875,8 +876,12 @@ def test_shared_workspace_transitions_request_database_row_locks(db, monkeypatch
         role="manager",
         actor_user_id=owner.id,
     )
-    # The workspace lock is followed by a refreshed target membership lock.
-    assert len(lock_calls) == 2
+    # The actor user lock precedes the workspace lock and refreshed target membership lock.
+    assert [query.column_descriptions[0]["entity"] for query in lock_calls] == [
+        User,
+        Workspace,
+        WorkspaceMember,
+    ]
 
 
 def test_workspace_mutations_revalidate_actor_and_stale_target(db):
@@ -1060,6 +1065,7 @@ def test_active_superuser_invite_does_not_require_workspace_membership(db):
 def test_remove_member_withdraws_mutable_assignments_and_preserves_history(db):
     from sqlalchemy.orm import Query
 
+    from al_medlit.auth.models import User
     from al_medlit.core.exceptions import ConflictError, ValidationError
     from al_medlit.corpus.models import Document
     from al_medlit.project import service as project_service
@@ -1147,7 +1153,7 @@ def test_remove_member_withdraws_mutable_assignments_and_preserves_history(db):
             departing.id,
             actor_user_id=owner.id,
         )
-    assert locked_entities[:3] == [Workspace, WorkspaceMember, TaskAssignment]
+    assert locked_entities[:4] == [User, Workspace, WorkspaceMember, TaskAssignment]
     assert service.get_member(db, workspace.id, departing.id) is None
 
     for assignment, prior_status in zip(assignments, statuses, strict=True):
@@ -2341,3 +2347,270 @@ def test_workspace_invite_token_is_hashed_at_rest_and_transient_on_creation(auth
         ).status_code
         == 404
     )
+
+
+def test_personal_structure_and_evidence_mutations_lock_project_before_task_and_document(
+    auth_client, auth_user, db, monkeypatch,
+):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.auth.models import User
+    from al_medlit.corpus import service as corpus_service
+    from al_medlit.corpus.models import Document
+    from al_medlit.corpus.schemas import DocumentCreate
+    from al_medlit.evidence import service as evidence_service
+    from al_medlit.evidence.models import EvidenceTarget
+    from al_medlit.evidence.schemas import EvidenceTargetCreate, EvidenceTargetVersionCreate
+    from al_medlit.project.models import Project, ProjectTask
+    from al_medlit.workspace.models import Workspace, WorkspaceMember
+
+    project_resp = auth_client.post(
+        "/api/projects",
+        json={
+            "name": "personal-lock-order",
+            "workspace_id": auth_user["workspace_id"],
+            "tasks": [
+                {
+                    "annotation_type": "evidence_block",
+                    "display_name": "Evidence",
+                    "labels": [{"name": "Benefit", "color": "#2563eb"}],
+                }
+            ],
+            "settings": {},
+        },
+    )
+    assert project_resp.status_code == 200, project_resp.text
+    project_id = project_resp.json()["id"]
+    task_id = project_resp.json()["tasks"][0]["id"]
+    document = corpus_service.create_document(
+        db,
+        DocumentCreate(project_id=project_id, title="Personal doc", text="First. Second."),
+    )
+    target = evidence_service.create_target(
+        db,
+        project_id,
+        EvidenceTargetCreate(
+            task_id=task_id,
+            key="benefit",
+            name="Benefit",
+            initial_version=EvidenceTargetVersionCreate(text="Does it benefit?"),
+        ),
+        actor_user_id=auth_user["id"],
+    )
+    version = target.versions[0]
+    db.commit()
+
+    recorded: list[tuple[object, bool]] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        recorded.append((
+            query.column_descriptions[0].get("entity"),
+            bool(kwargs.get("read", False)),
+        ))
+        return real_with_for_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+
+    # Service calls in an individual workspace lock Project before Document / ProjectTask
+    recorded.clear()
+    candidate = corpus_service.rebuild_document_structure(db, document.id, activate=False)
+    assert (Project, False) in recorded and (Document, False) in recorded
+    assert recorded.index((Project, False)) < recorded.index((Document, False))
+
+    recorded.clear()
+    corpus_service.activate_document_structure(db, document.id, candidate.id)
+    assert (Project, False) in recorded and (Document, False) in recorded
+    assert recorded.index((Project, False)) < recorded.index((Document, False))
+
+    recorded.clear()
+    evidence_service.activate_target(db, project_id, target.id, version.id)
+    assert (Project, False) in recorded and (ProjectTask, False) in recorded
+    assert recorded.index((Project, False)) < recorded.index((ProjectTask, False))
+    assert recorded.index((ProjectTask, False)) < recorded.index((EvidenceTarget, False))
+
+    recorded.clear()
+    evidence_service.deactivate_target(db, project_id, target.id)
+    assert (Project, False) in recorded and (ProjectTask, False) in recorded
+    assert recorded.index((Project, False)) < recorded.index((ProjectTask, False))
+    assert recorded.index((ProjectTask, False)) < recorded.index((EvidenceTarget, False))
+
+    # Router endpoints preserve User -> Workspace -> WorkspaceMember -> Project -> Task/Document
+    recorded.clear()
+    resp = auth_client.post(f"/api/documents/{document.id}/structure/rebuild")
+    assert resp.status_code == 200, resp.text
+    assert recorded.index((User, False)) < recorded.index((Workspace, False))
+    assert recorded.index((Workspace, False)) < recorded.index((WorkspaceMember, False))
+    assert recorded.index((WorkspaceMember, False)) < recorded.index((Project, False))
+    assert recorded.index((Project, False)) < recorded.index((ProjectTask, False))
+    assert recorded.index((Project, False)) < recorded.index((Document, False))
+
+    rebuilt_id = resp.json()["structure_version"]["id"]
+    recorded.clear()
+    resp = auth_client.post(f"/api/documents/{document.id}/structure/{rebuilt_id}/activate")
+    assert resp.status_code == 200, resp.text
+    assert recorded.index((Project, False)) < recorded.index((ProjectTask, False))
+    assert recorded.index((Project, False)) < recorded.index((Document, False))
+
+    recorded.clear()
+    resp = auth_client.post(
+        f"/api/projects/{project_id}/evidence-targets/{target.id}/activate",
+        json={"version_id": version.id},
+    )
+    assert resp.status_code == 200, resp.text
+    assert recorded.index((Project, False)) < recorded.index((ProjectTask, False))
+    assert recorded.index((ProjectTask, False)) < recorded.index((EvidenceTarget, False))
+
+    recorded.clear()
+    resp = auth_client.post(
+        f"/api/projects/{project_id}/evidence-targets/{target.id}/deactivate",
+    )
+    assert resp.status_code == 200, resp.text
+    assert recorded.index((Project, False)) < recorded.index((ProjectTask, False))
+    assert recorded.index((ProjectTask, False)) < recorded.index((EvidenceTarget, False))
+
+
+def test_create_team_workspace_locks_user_for_share_and_rejects_inactive(db, monkeypatch):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.auth.models import User
+    from al_medlit.core.exceptions import ForbiddenError
+    from al_medlit.workspace import service
+
+    user = _make_user(db, "team-share-user")
+    stale_inactive = _make_user(db, "team-stale-inactive")
+    db.commit()
+
+    recorded: list[tuple[object, bool]] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        recorded.append((
+            query.column_descriptions[0].get("entity"),
+            bool(kwargs.get("read", False)),
+        ))
+        return real_with_for_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+    ws = service.create_team_workspace(db, user, "Shared Lock Team")
+    assert ws.id is not None
+    assert recorded == [(User, True)]
+
+    db.query(User).filter(User.id == stale_inactive.id).update(
+        {User.is_active: False},
+        synchronize_session=False,
+    )
+    with pytest.raises(ForbiddenError, match="inactive"):
+        service.create_team_workspace(db, stale_inactive, "Should Fail")
+
+
+def test_accept_invite_locks_accepting_user_and_inviter_in_ascending_id_order(db, monkeypatch):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.auth.models import User
+    from al_medlit.core.exceptions import ForbiddenError
+    from al_medlit.workspace import service
+    from al_medlit.workspace.models import Workspace, WorkspaceInvite
+
+    owner = _make_user(db, "invite-order-owner")
+    lower_user = _make_user(db, "invite-order-lower")
+    higher_superuser = _make_user(db, "invite-order-higher-su")
+    higher_superuser.is_superuser = True
+    assert lower_user.id < higher_superuser.id
+    workspace = service.create_team_workspace(db, owner, name="Invite Order Team")
+    invite = service.create_invite(
+        db,
+        workspace.id,
+        created_by=higher_superuser.id,
+        role="annotator",
+        expires_minutes=None,
+    )
+    db.commit()
+
+    user_queries: list[str] = []
+    locked_entities: list[object] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        locked = real_with_for_update(query, *args, **kwargs)
+        entity = query.column_descriptions[0].get("entity")
+        locked_entities.append(entity)
+        if entity is User:
+            user_queries.append(str(locked.statement))
+        return locked
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+    # Test invitee.id < inviter.id (non-member superuser inviter)
+    member = service.accept_invite(db, invite, lower_user)
+    assert member.user_id == lower_user.id
+    assert locked_entities == [User, Workspace, WorkspaceInvite]
+    assert len(user_queries) == 1
+    assert "ORDER BY users.id" in user_queries[0]
+
+    # Also verify deactivated non-member superuser inviter is rejected under lock
+    second_invite = service.create_invite(
+        db,
+        workspace.id,
+        created_by=higher_superuser.id,
+        role="trainer",
+        expires_minutes=None,
+    )
+    second_invitee = _make_user(db, "invite-order-second")
+    db.query(User).filter(User.id == higher_superuser.id).update(
+        {User.is_active: False},
+        synchronize_session=False,
+    )
+    with pytest.raises(ForbiddenError, match="no longer authorized"):
+        service.accept_invite(db, second_invite, second_invitee)
+
+
+def test_workspace_governance_operations_lock_actor_for_share_before_workspace(db, monkeypatch):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.auth.models import User
+    from al_medlit.workspace import capability_service, service
+    from al_medlit.workspace.models import Workspace
+
+    owner = _make_user(db, "gov-actor-owner")
+    target = _make_user(db, "gov-actor-target")
+    workspace = service.create_team_workspace(db, owner, name="Governance Actor Lock Team")
+    service.add_member(db, workspace.id, target.id, role="annotator")
+    db.commit()
+
+    recorded: list[tuple[object, bool]] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        recorded.append((
+            query.column_descriptions[0].get("entity"),
+            bool(kwargs.get("read", False)),
+        ))
+        return real_with_for_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+
+    recorded.clear()
+    invite = service.create_invite(
+        db, workspace.id, created_by=owner.id, role="annotator", expires_minutes=120
+    )
+    assert recorded[:2] == [(User, True), (Workspace, False)]
+
+    recorded.clear()
+    service.revoke_invite(db, workspace.id, invite.id, actor_user_id=owner.id)
+    assert recorded[:2] == [(User, True), (Workspace, False)]
+
+    recorded.clear()
+    service.rotate_join_code(db, workspace.id, actor_user_id=owner.id)
+    assert recorded[:2] == [(User, True), (Workspace, False)]
+
+    recorded.clear()
+    service.change_role(db, workspace.id, target.id, role="trainer", actor_user_id=owner.id)
+    assert recorded[:2] == [(User, True), (Workspace, False)]
+
+    recorded.clear()
+    capability_service.set_capability(db, workspace.id, preset="full", actor_user_id=owner.id)
+    assert recorded[:2] == [(User, True), (Workspace, False)]
+
+    recorded.clear()
+    service.remove_member(db, workspace.id, target.id, actor_user_id=owner.id)
+    assert recorded[:2] == [(User, True), (Workspace, False)]

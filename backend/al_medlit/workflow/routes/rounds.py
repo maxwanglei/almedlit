@@ -1,12 +1,14 @@
 """HTTP routes for the canonical learning workflow."""
 
+import inspect
+
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.core.database import get_db
-from al_medlit.core.exceptions import NotFoundError
+from al_medlit.core.exceptions import ConflictError, NotFoundError
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas, service
 from al_medlit.workflow.services.common import _canonical_hash
@@ -20,6 +22,13 @@ from .shared import (
 router = APIRouter(tags=["workflow"])
 
 
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 @router.post(
@@ -38,7 +47,15 @@ def create_round(
         payload.project_id,
         module="annotate",
         related_user_ids=payload.annotator_user_ids,
+        lock_workspace="share",
     )
+    if _accepts_kwarg(service.create_annotation_round, "annotators_locked"):
+        return service.create_annotation_round(
+            db,
+            payload,
+            current_user,
+            annotators_locked=True,
+        )
     return service.create_annotation_round(db, payload, current_user)
 
 
@@ -264,9 +281,21 @@ def update_round_annotators(
     db: Session = Depends(get_db),
 ):
     _write(
-        db, current_user, project_id, module="annotate",
+        db,
+        current_user,
+        project_id,
+        module="annotate",
         related_user_ids=payload.annotator_user_ids,
+        lock_workspace="share",
     )
+    if _accepts_kwarg(service.update_annotation_round_assignees, "annotators_locked"):
+        return service.update_annotation_round_assignees(
+            db,
+            project_id,
+            round_id,
+            payload,
+            annotators_locked=True,
+        )
     return service.update_annotation_round_assignees(db, project_id, round_id, payload)
 
 
@@ -278,26 +307,51 @@ def transition_round(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    related_user_ids: list[int] = []
-    if payload.status == "open":
+    if payload.status != "open":
+        _write(
+            db,
+            current_user,
+            project_id,
+            module="annotate",
+        )
+        return service.transition_annotation_round(db, project_id, round_id, payload.status)
+
+    for _attempt in range(3):
+        related_user_ids: list[int] = []
         candidate = (
             db.query(models.AnnotationRound.annotator_user_ids)
             .filter(
                 models.AnnotationRound.id == round_id,
                 models.AnnotationRound.project_id == project_id,
             )
+            .populate_existing()
             .first()
         )
         if candidate is not None:
             related_user_ids = list(candidate[0] or [])
-    _write(
-        db,
-        current_user,
-        project_id,
-        module="annotate",
-        related_user_ids=related_user_ids,
-    )
-    return service.transition_annotation_round(db, project_id, round_id, payload.status)
+        _write(
+            db,
+            current_user,
+            project_id,
+            module="annotate",
+            related_user_ids=related_user_ids,
+            lock_workspace="share",
+        )
+        if not _accepts_kwarg(service.transition_annotation_round, "locked_user_ids"):
+            return service.transition_annotation_round(
+                db, project_id, round_id, payload.status
+            )
+        try:
+            return service.transition_annotation_round(
+                db,
+                project_id,
+                round_id,
+                payload.status,
+                locked_user_ids={current_user.id, *related_user_ids},
+            )
+        except service.RoundAssigneesChangedError:
+            db.rollback()
+    raise ConflictError("Annotation round assignments changed; retry the transition")
 
 
 @router.post(
@@ -459,17 +513,19 @@ def create_review_case(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    has_assignee = payload.assigned_to_user_id is not None
     _write(
         db,
         current_user,
         payload.project_id,
         module="learning",
         related_user_ids=(
-            [payload.assigned_to_user_id]
-            if payload.assigned_to_user_id is not None
-            else ()
+            [payload.assigned_to_user_id] if has_assignee else ()
         ),
+        lock_workspace="share" if has_assignee else False,
     )
+    if has_assignee and _accepts_kwarg(service.create_review_case, "assignee_locked"):
+        return service.create_review_case(db, payload, assignee_locked=True)
     return service.create_review_case(db, payload)
 
 

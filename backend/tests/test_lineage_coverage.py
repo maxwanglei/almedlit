@@ -342,3 +342,107 @@ def test_equivalent_coverage_has_identical_manifest_and_hash(frozen_scope):
         (region.start_sentence_ordinal, region.end_sentence_ordinal)
         for region in second.reviewed_regions
     ] == [(0, 2)]
+
+
+def test_add_lineage_edge_locks_project_and_handles_duplicate_integrity_error(
+    frozen_scope, test_engine, monkeypatch,
+):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.lineage.models import LineageArtifact, LineageEdge
+    from al_medlit.lineage.service import add_lineage_edge
+
+    scope = frozen_scope
+    upstream = LineageArtifact(
+        project_id=scope.project.id,
+        artifact_type="corpus_snapshot",
+        schema_version="1.0",
+        content_hash="a" * 64,
+        storage_key="projects/lineage/upstream.json",
+        content_type="application/json",
+        size_bytes=12,
+        manifest={},
+    )
+    downstream = LineageArtifact(
+        project_id=scope.project.id,
+        artifact_type="annotation_set",
+        schema_version="1.0",
+        content_hash="b" * 64,
+        storage_key="projects/lineage/downstream.json",
+        content_type="application/json",
+        size_bytes=12,
+        manifest={},
+    )
+    second_downstream = LineageArtifact(
+        project_id=scope.project.id,
+        artifact_type="export",
+        schema_version="1.0",
+        content_hash="c" * 64,
+        storage_key="projects/lineage/downstream2.json",
+        content_type="application/json",
+        size_bytes=12,
+        manifest={},
+    )
+    scope.db.add_all([upstream, downstream, second_downstream])
+    scope.db.commit()
+
+    locked_entities: list[object] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        locked_entities.append(query.column_descriptions[0].get("entity"))
+        return real_with_for_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+    edge = add_lineage_edge(
+        scope.db,
+        upstream_artifact_id=upstream.id,
+        downstream_artifact_id=downstream.id,
+        relationship_type="derived_from",
+    )
+    scope.db.commit()
+    assert Project in locked_entities
+    assert edge.id is not None
+
+    # Idempotent repeat returns the existing edge.
+    repeated = add_lineage_edge(
+        scope.db,
+        upstream_artifact_id=upstream.id,
+        downstream_artifact_id=downstream.id,
+        relationship_type="derived_from",
+    )
+    assert repeated.id == edge.id
+
+    # Simulate a concurrent writer inserting the exact same edge right after the
+    # pre-insert existence check so flush hits IntegrityError.
+    real_add = scope.db.add
+    injected = False
+
+    def inject_duplicate_before_add(instance):
+        nonlocal injected
+        if isinstance(instance, LineageEdge) and not injected:
+            injected = True
+            with Session(test_engine) as concurrent_db:
+                concurrent_db.add(
+                    LineageEdge(
+                        upstream_artifact_id=upstream.id,
+                        downstream_artifact_id=second_downstream.id,
+                        relationship_type="exported_as",
+                        metadata_={},
+                    )
+                )
+                concurrent_db.commit()
+        return real_add(instance)
+
+    monkeypatch.setattr(scope.db, "add", inject_duplicate_before_add)
+    recovered = add_lineage_edge(
+        scope.db,
+        upstream_artifact_id=upstream.id,
+        downstream_artifact_id=second_downstream.id,
+        relationship_type="exported_as",
+    )
+    assert injected is True
+    assert recovered.upstream_artifact_id == upstream.id
+    assert recovered.downstream_artifact_id == second_downstream.id
+    assert recovered.relationship_type == "exported_as"
+    scope.db.commit()

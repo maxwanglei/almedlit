@@ -12,6 +12,7 @@ from al_medlit.core.exceptions import (
     ValidationError,
 )
 from al_medlit.workflow import models, schemas
+from al_medlit.workspace import service as workspace_service
 from al_medlit.workspace.models import WorkspaceMember
 
 from .common import (
@@ -525,7 +526,12 @@ def list_feedback_events(
     ).all()
 
 
-def create_review_case(db: Session, data: schemas.ReviewCaseCreate) -> models.ReviewCase:
+def create_review_case(
+    db: Session,
+    data: schemas.ReviewCaseCreate,
+    *,
+    assignee_locked: bool = False,
+) -> models.ReviewCase:
     event_record = _scoped(
         db,
         models.FeedbackEvent,
@@ -548,22 +554,31 @@ def create_review_case(db: Session, data: schemas.ReviewCaseCreate) -> models.Re
             "Protected evaluation items or their groups cannot support review cases"
         )
     if data.assigned_to_user_id is not None:
+        project = _project(db, data.project_id)
+        if not assignee_locked:
+            (
+                db.query(User)
+                .filter(User.id == data.assigned_to_user_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            workspace_service.lock_workspace_for_share(db, project.workspace_id)
         assignee = (
             db.query(User)
             .filter(User.id == data.assigned_to_user_id)
             .populate_existing()
-            .with_for_update()
             .first()
         )
         if assignee is None or not assignee.is_active:
             raise ValidationError("Review-case assignee must be an active user")
-        project = _project(db, data.project_id)
         member = (
             db.query(WorkspaceMember.id)
             .filter(
                 WorkspaceMember.workspace_id == project.workspace_id,
                 WorkspaceMember.user_id == data.assigned_to_user_id,
             )
+            .populate_existing()
             .first()
         )
         if member is None:

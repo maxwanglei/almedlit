@@ -785,3 +785,346 @@ def test_audit_events_are_append_only(db):
     event.details = {"safe": False}
     with pytest.raises(ValueError, match="append-only"):
         db.flush()
+
+
+def _workflow_lock_scope(db):
+    from uuid import uuid4
+
+    from al_medlit.project.models import Project
+    from al_medlit.workflow import models as workflow_models
+    from al_medlit.workspace import capability_service
+    from al_medlit.workspace import service as workspace_service
+
+    manager = _make_user(db, f"wf-manager-{uuid4().hex[:6]}")
+    first = _make_user(db, f"wf-ann-1-{uuid4().hex[:6]}")
+    second = _make_user(db, f"wf-ann-2-{uuid4().hex[:6]}")
+    third = _make_user(db, f"wf-ann-3-{uuid4().hex[:6]}")
+    workspace = workspace_service.create_team_workspace(db, manager, f"WF Lock {uuid4().hex[:6]}")
+    capability_service.set_capability(db, workspace.id, preset="full", actor_user_id=manager.id)
+    for user, role in ((first, "annotator"), (second, "annotator"), (third, "annotator")):
+        workspace_service.add_member(db, workspace.id, user.id, role=role)
+    project = Project(name=f"wf-lock-{uuid4().hex[:6]}", workspace_id=workspace.id)
+    db.add(project)
+    db.flush()
+    task_def = workflow_models.TaskDefinition(
+        project_id=project.id, key="cls", name="Classification",
+    )
+    dataset = workflow_models.Dataset(
+        project_id=project.id, name="DS", source_type="upload",
+    )
+    db.add_all([task_def, dataset])
+    db.flush()
+    task_ver = workflow_models.TaskVersion(
+        project_id=project.id,
+        task_definition_id=task_def.id,
+        version_number=1,
+        task_kind="classification",
+        input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+        output_schema={"type": "string"},
+        content_hash=uuid4().hex,
+    )
+    dataset_ver = workflow_models.DatasetVersion(
+        project_id=project.id,
+        dataset_id=dataset.id,
+        version_number=1,
+        source_revision="v1",
+        source_format="jsonl",
+        content_hash=uuid4().hex,
+        item_count=1,
+    )
+    db.add_all([task_ver, dataset_ver])
+    db.flush()
+    item = workflow_models.DatasetItem(
+        project_id=project.id,
+        dataset_version_id=dataset_ver.id,
+        stable_key="k1",
+        payload={"text": "Sample clinical sentence"},
+        content_hash=uuid4().hex,
+    )
+    event = workflow_models.FeedbackEvent(
+        project_id=project.id,
+        event_type="manual_review",
+        payload={},
+    )
+    db.add_all([item, event])
+    db.commit()
+    return {
+        "manager": manager,
+        "annotators": [first, second, third],
+        "workspace": workspace,
+        "project": project,
+        "task_version": task_ver,
+        "dataset_version": dataset_ver,
+        "item": item,
+        "feedback_event": event,
+    }
+
+
+def test_create_review_case_locks_user_then_workspace_share_and_rejects_concurrent_removal(
+    client, db, testing_session_factory, monkeypatch,
+):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.auth.models import User
+    from al_medlit.core.exceptions import ValidationError
+    from al_medlit.workflow import models as workflow_models
+    from al_medlit.workflow import schemas as workflow_schemas
+    from al_medlit.workflow.services import feedback as feedback_service
+    from al_medlit.workspace import service as workspace_service
+    from al_medlit.workspace.models import Workspace, WorkspaceMember
+
+    scope = _workflow_lock_scope(db)
+    manager = scope["manager"]
+    assignee = scope["annotators"][0]
+    second_assignee = scope["annotators"][1]
+
+    recorded: list[tuple[object, bool]] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        if not query.session.info.get("ignore_lock_trace"):
+            recorded.append((
+                query.column_descriptions[0].get("entity"),
+                bool(kwargs.get("read", False)),
+            ))
+        return real_with_for_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+
+    # 1) HTTP route path: User (FOR UPDATE) -> Workspace (FOR SHARE) -> WorkspaceMember (FOR UPDATE)
+    recorded.clear()
+    response = client.post(
+        "/api/feedback-runs/review-cases",
+        json={
+            "project_id": scope["project"].id,
+            "feedback_event_id": scope["feedback_event"].id,
+            "assigned_to_user_id": assignee.id,
+            "case_type": "quality",
+        },
+        headers=_headers(manager),
+    )
+    assert response.status_code == 201, response.text
+    assert (Workspace, True) in recorded
+    assert recorded.index((User, False)) < recorded.index((Workspace, True))
+    assert recorded.index((Workspace, True)) < recorded.index((WorkspaceMember, False))
+
+    # 2) Direct service call: User -> Workspace (FOR SHARE), and concurrent remove_member
+    #    before lock acquisition must prevent creating an open case on a removed member.
+    recorded.clear()
+    real_lock_share = workspace_service.lock_workspace_for_share
+    injected = False
+
+    def remove_member_before_share_lock(session, workspace_id):
+        nonlocal injected
+        if not injected:
+            injected = True
+            with testing_session_factory() as other_db:
+                other_db.info["ignore_lock_trace"] = True
+                workspace_service.remove_member(
+                    other_db,
+                    workspace_id,
+                    second_assignee.id,
+                    actor_user_id=manager.id,
+                )
+                other_db.commit()
+        return real_lock_share(session, workspace_id)
+
+    monkeypatch.setattr(
+        workspace_service, "lock_workspace_for_share", remove_member_before_share_lock
+    )
+    with pytest.raises(ValidationError, match="workspace member"):
+        feedback_service.create_review_case(
+            db,
+            workflow_schemas.ReviewCaseCreate(
+                project_id=scope["project"].id,
+                feedback_event_id=scope["feedback_event"].id,
+                assigned_to_user_id=second_assignee.id,
+                case_type="quality",
+            ),
+        )
+    assert injected is True
+    assert recorded[:2] == [(User, False), (Workspace, True)]
+    assert (
+        db.query(workflow_models.ReviewCase)
+        .filter_by(project_id=scope["project"].id, assigned_to_user_id=second_assignee.id)
+        .count()
+        == 0
+    )
+
+
+def test_round_mutations_follow_canonical_lock_order_and_retry_transition_on_expansion(
+    client, db, testing_session_factory, monkeypatch,
+):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.auth.models import User
+    from al_medlit.core.exceptions import ConflictError
+    from al_medlit.project.models import Project
+    from al_medlit.workflow import models as workflow_models
+    from al_medlit.workflow import schemas as workflow_schemas
+    from al_medlit.workflow.services import rounds as round_service
+    from al_medlit.workspace.models import Workspace, WorkspaceMember
+
+    scope = _workflow_lock_scope(db)
+    manager = scope["manager"]
+    ann1, ann2, ann3 = scope["annotators"]
+
+    recorded: list[tuple[object, bool, str]] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        locked = real_with_for_update(query, *args, **kwargs)
+        if not query.session.info.get("ignore_lock_trace"):
+            recorded.append((
+                query.column_descriptions[0].get("entity"),
+                bool(kwargs.get("read", False)),
+                str(locked.statement),
+            ))
+        return locked
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+
+    # 1) POST /api/rounds locks User -> Workspace (FOR SHARE) -> WorkspaceMember -> Project
+    recorded.clear()
+    create_resp = client.post(
+        "/api/rounds",
+        json={
+            "project_id": scope["project"].id,
+            "name": "Canonical round",
+            "dataset_version_id": scope["dataset_version"].id,
+            "task_version_id": scope["task_version"].id,
+            "assistance_policy": "blind",
+            "reannotation_mode": "full_dataset",
+            "annotator_user_ids": [ann1.id],
+        },
+        headers=_headers(manager),
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    round_id = create_resp.json()["id"]
+    entities = [(e, r) for e, r, _ in recorded]
+    assert entities == [
+        (User, False),
+        (Workspace, True),
+        (WorkspaceMember, False),
+        (Project, False),
+    ]
+
+    # 2) PATCH /api/rounds/{id}/annotators locks
+    #    User -> Workspace (FOR SHARE) -> WorkspaceMember -> AnnotationRound
+    recorded.clear()
+    patch_resp = client.patch(
+        f"/api/rounds/{round_id}/annotators",
+        params={"project_id": scope["project"].id},
+        json={"annotator_user_ids": [ann2.id, ann1.id]},
+        headers=_headers(manager),
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    entities = [(e, r) for e, r, _ in recorded]
+    assert entities == [
+        (User, False),
+        (Workspace, True),
+        (WorkspaceMember, False),
+        (workflow_models.AnnotationRound, False),
+    ]
+    user_sql = next(sql for e, _, sql in recorded if e is User)
+    member_sql = next(sql for e, _, sql in recorded if e is WorkspaceMember)
+    assert "ORDER BY users.id" in user_sql
+    assert "workspace_members.workspace_id" in member_sql
+    assert "workspace_members.user_id" in member_sql
+
+    # 3) POST /api/rounds/{id}/transition (status="open") retries when assignees expand
+    #    concurrently between read and AnnotationRound FOR UPDATE, locking all refreshed users.
+    expansion_attempts = 0
+    original_first = Query.first
+
+    def expand_assignees_once(query):
+        nonlocal expansion_attempts
+        if (
+            not query.session.info.get("ignore_lock_trace")
+            and query.column_descriptions[0].get("entity") is workflow_models.AnnotationRound
+            and getattr(query, "_for_update_arg", None) is not None
+            and expansion_attempts == 0
+        ):
+            expansion_attempts += 1
+            with testing_session_factory() as other_db:
+                other_db.info["ignore_lock_trace"] = True
+                round_service.update_annotation_round_assignees(
+                    other_db,
+                    scope["project"].id,
+                    round_id,
+                    workflow_schemas.AnnotationRoundAssigneesUpdate(
+                        annotator_user_ids=[ann2.id, ann1.id, ann3.id]
+                    ),
+                )
+        return original_first(query)
+
+    monkeypatch.setattr(Query, "first", expand_assignees_once)
+    recorded.clear()
+    open_resp = client.post(
+        f"/api/rounds/{round_id}/transition",
+        params={"project_id": scope["project"].id},
+        json={"status": "open"},
+        headers=_headers(manager),
+    )
+    assert open_resp.status_code == 200, open_resp.text
+    assert open_resp.json()["status"] == "open"
+    assert expansion_attempts == 1
+    # Last attempt must follow:
+    # User -> Workspace (FOR SHARE) -> WorkspaceMember -> Project -> AnnotationRound
+    tail_entities = [(e, r) for e, r, _ in recorded[-5:]]
+    assert tail_entities == [
+        (User, False),
+        (Workspace, True),
+        (WorkspaceMember, False),
+        (Project, False),
+        (workflow_models.AnnotationRound, False),
+    ]
+
+    # 4) Direct service call raises ConflictError after 3 expansion retries
+    second_round = round_service.create_annotation_round(
+        db,
+        workflow_schemas.AnnotationRoundCreate(
+            project_id=scope["project"].id,
+            name="Retry limit round",
+            dataset_version_id=scope["dataset_version"].id,
+            task_version_id=scope["task_version"].id,
+            assistance_policy="blind",
+            reannotation_mode="full_dataset",
+            annotator_user_ids=[ann1.id],
+        ),
+        manager,
+    )
+
+    always_expand_count = 0
+    extra_users = [_make_user(db, f"wf-extra-{i}") for i in range(4)]
+    from al_medlit.workspace import service as workspace_service
+    for extra_user in extra_users:
+        workspace_service.add_member(db, scope["workspace"].id, extra_user.id, role="annotator")
+    db.commit()
+
+    def expand_every_attempt(query):
+        nonlocal always_expand_count
+        if (
+            not query.session.info.get("ignore_lock_trace")
+            and query.column_descriptions[0].get("entity") is workflow_models.AnnotationRound
+            and getattr(query, "_for_update_arg", None) is not None
+        ):
+            extra_user = extra_users[always_expand_count]
+            always_expand_count += 1
+            with testing_session_factory() as other_db:
+                other_db.info["ignore_lock_trace"] = True
+                current = other_db.get(workflow_models.AnnotationRound, second_round.id)
+                round_service.update_annotation_round_assignees(
+                    other_db,
+                    scope["project"].id,
+                    second_round.id,
+                    workflow_schemas.AnnotationRoundAssigneesUpdate(
+                        annotator_user_ids=[*current.annotator_user_ids, extra_user.id]
+                    ),
+                )
+        return original_first(query)
+
+    monkeypatch.setattr(Query, "first", expand_every_attempt)
+    with pytest.raises(ConflictError, match="assignments changed"):
+        round_service.transition_annotation_round(db, scope["project"].id, second_round.id, "open")
+    assert always_expand_count == 3

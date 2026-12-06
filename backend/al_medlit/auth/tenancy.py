@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterable
+from typing import Literal
 
 from fastapi import Depends, Request
 from sqlalchemy import and_, exists, or_, select, true
@@ -317,7 +318,7 @@ def lock_project_member_for_mutation(
     *,
     min_role: str | None = None,
     related_user_ids: Iterable[int] = (),
-    lock_workspace: bool = False,
+    lock_workspace: bool | Literal["share"] = False,
 ) -> WorkspaceMember:
     """Lock and refresh the actor's project membership before a mutation.
 
@@ -379,8 +380,29 @@ def lock_project_member_for_mutation(
     actor = next((locked_user for locked_user in locked_users if locked_user.id == user.id), None)
     if actor is None or not actor.is_active:
         raise ForbiddenError("Workspace mutation actor is not active")
-    if lock_workspace:
+    if lock_workspace == "share":
+        workspace_service.lock_workspace_for_share(db, workspace_id)
+    elif lock_workspace:
         workspace_service.lock_workspace_for_update(db, workspace_id)
+    member_lock_ids = set(related_user_ids)
+    if not actor.is_superuser:
+        member_lock_ids.add(actor.id)
+    members_by_user_id: dict[int, WorkspaceMember] = {}
+    if member_lock_ids:
+        locked_members = (
+            db.query(WorkspaceMember)
+            .filter(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.user_id.in_(sorted(member_lock_ids)),
+            )
+            .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        members_by_user_id = {
+            locked_member.user_id: locked_member for locked_member in locked_members
+        }
     if actor.is_superuser:
         member = WorkspaceMember(
             workspace_id=workspace_id,
@@ -388,16 +410,7 @@ def lock_project_member_for_mutation(
             role="admin",
         )
     else:
-        member = (
-            db.query(WorkspaceMember)
-            .filter(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id == actor.id,
-            )
-            .populate_existing()
-            .with_for_update()
-            .first()
-        )
+        member = members_by_user_id.get(actor.id)
         if member is None:
             raise ForbiddenError("You are not a member of this workspace")
         if not _role_satisfies(member.role, min_role):

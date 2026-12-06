@@ -3,9 +3,11 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from al_medlit.annotation.models import Annotation
+from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
 from al_medlit.core.storage import ObjectStorage, StoredObject
 from al_medlit.corpus.models import Document, DocumentSentence, DocumentStructureVersion
@@ -747,6 +749,13 @@ def add_lineage_edge(
         raise NotFoundError("Lineage artifact not found")
     if upstream.project_id != downstream.project_id:
         raise ValidationError("Lineage edges may not cross projects")
+    (
+        db.query(Project)
+        .filter(Project.id == upstream.project_id)
+        .populate_existing()
+        .with_for_update()
+        .one()
+    )
     if _is_reachable(db, start_id=downstream_artifact_id, target_id=upstream_artifact_id):
         raise ConflictError("Lineage edge would create a cycle")
     existing = (
@@ -766,9 +775,24 @@ def add_lineage_edge(
         relationship_type=relationship_type,
         metadata_=metadata or {},
     )
-    db.add(edge)
-    db.flush()
-    return edge
+    try:
+        with begin_savepoint(db):
+            db.add(edge)
+            db.flush()
+        return edge
+    except IntegrityError as exc:
+        existing = (
+            db.query(LineageEdge)
+            .filter(
+                LineageEdge.upstream_artifact_id == upstream_artifact_id,
+                LineageEdge.downstream_artifact_id == downstream_artifact_id,
+                LineageEdge.relationship_type == relationship_type,
+            )
+            .first()
+        )
+        if existing is not None:
+            return existing
+        raise ConflictError("Lineage edge could not be recorded") from exc
 
 
 def _is_reachable(db: Session, *, start_id: int, target_id: int) -> bool:

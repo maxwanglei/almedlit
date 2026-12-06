@@ -34,6 +34,7 @@ from al_medlit.corpus.segmentation import (
     text_sha256,
 )
 from al_medlit.project.models import Project, ProjectTask, TaskAssignment
+from al_medlit.workspace.models import Workspace
 
 OPEN_ASSIGNMENT_STATUSES = ("assigned", "in_progress", "blocked")
 
@@ -348,6 +349,23 @@ def _has_open_evidence_assignments(
     )
 
 
+def _lock_project_if_individual_workspace(db: Session, project_id: int) -> None:
+    workspace_kind = (
+        db.query(Workspace.kind)
+        .join(Project, Project.workspace_id == Workspace.id)
+        .filter(Project.id == project_id)
+        .scalar()
+    )
+    if workspace_kind == "individual":
+        (
+            db.query(Project)
+            .filter(Project.id == project_id)
+            .populate_existing()
+            .with_for_update()
+            .one()
+        )
+
+
 def activate_document_structure(
     db: Session,
     document_id: int,
@@ -355,6 +373,14 @@ def activate_document_structure(
     *,
     commit: bool = True,
 ) -> DocumentStructureVersion:
+    doc_project_id = (
+        db.query(Document.project_id)
+        .filter(Document.id == document_id)
+        .scalar()
+    )
+    if doc_project_id is None:
+        raise NotFoundError("Document not found")
+    _lock_project_if_individual_workspace(db, doc_project_id)
     document = (
         db.query(Document)
         .filter(Document.id == document_id)
@@ -382,6 +408,14 @@ def rebuild_document_structure(
     activate: bool = True,
     commit: bool = True,
 ) -> DocumentStructureVersion:
+    doc_project_id = (
+        db.query(Document.project_id)
+        .filter(Document.id == document_id)
+        .scalar()
+    )
+    if doc_project_id is None:
+        raise NotFoundError("Document not found")
+    _lock_project_if_individual_workspace(db, doc_project_id)
     document = (
         db.query(Document)
         .filter(Document.id == document_id)

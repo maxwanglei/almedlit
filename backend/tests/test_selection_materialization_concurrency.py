@@ -227,3 +227,73 @@ def test_completed_run_returns_existing_selection_after_eligibility_is_exhausted
 
     assert retry.status_code == 201, retry.text
     assert retry.json() == initial.json()
+
+
+def test_create_selection_set_materialize_and_round_open_serialize_with_project_for_update(
+    client, db, monkeypatch
+):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.workflow.services import rounds
+
+    context = _selection_context(client, "selection-round-open-project-for-update")
+    draft_round = _round_for_items(client, context, ["a"])
+    run_direct = _create_run(client, context)
+    run_materialize = _create_run(client, context)
+    project_id = context["project"]["id"]
+    actor = db.get(User, run_direct["created_by_user_id"])
+
+    recorded: list[tuple[object, bool]] = []
+    real_with_for_update = Query.with_for_update
+
+    def track_with_for_update(query, *args, **kwargs):
+        locked = real_with_for_update(query, *args, **kwargs)
+        entity = query.column_descriptions[0].get("entity")
+        read_flag = bool(kwargs.get("read", False))
+        recorded.append((entity, read_flag))
+        return locked
+
+    monkeypatch.setattr(Query, "with_for_update", track_with_for_update)
+
+    # Opening a blind round must lock Project FOR UPDATE before AnnotationRound FOR UPDATE
+    recorded.clear()
+    opened = rounds.transition_annotation_round(db, project_id, draft_round["id"], "open")
+    assert opened.status == "open"
+    assert (Project, False) in recorded
+    assert recorded.index((Project, False)) < recorded.index((models.AnnotationRound, False))
+
+    # create_selection_set must lock Project FOR SHARE via lock_holdout_policy before
+    # SelectionRun FOR UPDATE and reject items already reserved by the opened round.
+    recorded.clear()
+    with pytest.raises(Exception, match="reserved in open annotation rounds"):
+        selection.create_selection_set(
+            db,
+            schemas.SelectionSetCreate(
+                project_id=project_id,
+                selection_run_id=run_direct["id"],
+                items=[
+                    schemas.SelectionItem(
+                        dataset_item_id=context["item_by_key"]["a"]["id"],
+                        rank=1,
+                    )
+                ],
+            ),
+            actor,
+        )
+    assert (Project, True) in recorded
+    assert (Project, False) not in recorded
+    assert recorded.index((Project, True)) < recorded.index((models.SelectionRun, False))
+
+    # materialize_selection_run must also lock Project FOR SHARE via lock_holdout_policy
+    # before SelectionRun FOR UPDATE, preventing FOR SHARE -> FOR UPDATE upgrade deadlocks.
+    recorded.clear()
+    materialized = selection.materialize_selection_run(
+        db,
+        project_id=project_id,
+        selection_run_id=run_materialize["id"],
+        actor=actor,
+    )
+    assert materialized.id is not None
+    assert (Project, True) in recorded
+    assert (Project, False) not in recorded
+    assert recorded.index((Project, True)) < recorded.index((models.SelectionRun, False))

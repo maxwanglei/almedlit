@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Literal
 
 from sqlalchemy.orm import Session
 
@@ -180,6 +181,7 @@ def authorize_project_write(
     min_role: str | None = "manager",
     module: str | tuple[str, ...],
     related_user_ids: Iterable[int] = (),
+    lock_workspace: bool | Literal["share"] = False,
 ) -> WorkspaceMember:
     """Authorize a mutation while holding the actor's membership lock."""
 
@@ -189,6 +191,7 @@ def authorize_project_write(
         project_id,
         min_role=min_role,
         related_user_ids=related_user_ids,
+        lock_workspace=lock_workspace,
     )
     enforce_project_module(db, project_id, module)
     return member
