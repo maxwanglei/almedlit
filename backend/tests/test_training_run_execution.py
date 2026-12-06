@@ -2191,3 +2191,146 @@ def test_heartbeat_does_not_block_on_quota_during_artifact_upload(tmp_path, monk
     finally:
         event.remove(Session, "after_transaction_end", release_on_tx_end)
         engine.dispose()
+
+
+def test_executor_keeps_reservation_active_until_finish_and_releases_on_post_publish_failure(
+    db, monkeypatch
+):
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.training import run_execution as run_execution_module
+
+    # 1) Non-evaluation run keeps reservation "active" after package publish until
+    # _finish_training_run completes.
+    storage = MemoryObjectStorage()
+    scope = _training_run_fixture(db, storage=storage, suffix="keep-open-non-eval")
+    trainer = FakeTrainer(
+        key="sklearn_tfidf",
+        recipe_key="tfidf_logistic_regression",
+        runtime_class="classical-cpu",
+        output_name="model.skops",
+    )
+    registry = TrainerPluginRegistry()
+    registry.register(trainer)
+
+    observed_after_publish: list[tuple[str, str, int | None]] = []
+
+    def observing_publisher(session, pub_storage, **kwargs):
+        package = artifact_service.publish_artifact_package(
+            session, pub_storage, **kwargs
+        )
+        res = session.get(ArtifactStorageReservation, scope.run.artifact_reservation_id)
+        observed_after_publish.append(
+            (package.package_kind, res.status, res.artifact_package_id)
+        )
+        return package
+
+    completed = execute_training_run(
+        db,
+        storage,
+        training_run_id=scope.run.id,
+        trainer_registry=registry,
+        artifact_publisher=observing_publisher,
+    )
+    assert completed.status == "succeeded"
+    assert observed_after_publish == [("trained_model", "active", None)]
+    version = db.get(models.ModelVersion, completed.output_model_version_id)
+    reservation = db.get(ArtifactStorageReservation, scope.run.artifact_reservation_id)
+    assert reservation.status == "committed"
+    assert reservation.artifact_package_id == version.checkpoint_package_id
+
+    # 2) Promoted protected-evaluation run also keeps reservation "active" through
+    # promotion until _finish_training_run completes.
+    eval_storage = MemoryObjectStorage()
+    eval_scope = _training_run_fixture(
+        db,
+        storage=eval_storage,
+        suffix="keep-open-promoted",
+        evaluation_plan={"splits": ["test"], "metrics": ["accuracy"]},
+    )
+    eval_trainer = FakeTrainer(
+        key="sklearn_tfidf",
+        recipe_key="tfidf_logistic_regression",
+        runtime_class="classical-cpu",
+        output_name="model.skops",
+    )
+    eval_trainers = TrainerPluginRegistry()
+    eval_trainers.register(eval_trainer)
+    evaluators = EvaluatorPluginRegistry()
+    evaluators.register(
+        FakeEvaluator(
+            recipe_key="tfidf_logistic_regression",
+            trainer=eval_trainer,
+        )
+    )
+    promoted_observed: list[tuple[str, str, int | None]] = []
+
+    def promoted_observing_publisher(session, pub_storage, **kwargs):
+        package = artifact_service.publish_artifact_package(
+            session, pub_storage, **kwargs
+        )
+        res = session.get(
+            ArtifactStorageReservation, eval_scope.run.artifact_reservation_id
+        )
+        promoted_observed.append(
+            (package.package_kind, res.status, res.artifact_package_id)
+        )
+        return package
+
+    promoted_completed = execute_training_run(
+        db,
+        eval_storage,
+        training_run_id=eval_scope.run.id,
+        trainer_registry=eval_trainers,
+        evaluator_registry=evaluators,
+        artifact_publisher=promoted_observing_publisher,
+    )
+    assert promoted_completed.status == "succeeded"
+    assert [kind for kind, _status, _pkg_id in promoted_observed] == [
+        "model_candidate",
+        "evaluation_report",
+        "trained_model",
+    ]
+    assert all(status == "active" for _kind, status, _pkg_id in promoted_observed)
+    eval_res = db.get(
+        ArtifactStorageReservation, eval_scope.run.artifact_reservation_id
+    )
+    assert eval_res.status == "committed"
+    assert eval_res.artifact_package_id == promoted_observed[0][2]
+
+    # 3) Failure in _ensure_model_version after package publish marks the run failed
+    # and releases its active reservation.
+    fail_storage = MemoryObjectStorage()
+    fail_scope = _training_run_fixture(db, storage=fail_storage, suffix="post-pub-fail")
+    fail_trainer = FakeTrainer(
+        key="sklearn_tfidf",
+        recipe_key="tfidf_logistic_regression",
+        runtime_class="classical-cpu",
+        output_name="model.skops",
+    )
+    fail_registry = TrainerPluginRegistry()
+    fail_registry.register(fail_trainer)
+
+    def broken_ensure_model_version(*_args, **_kwargs):
+        raise RuntimeError("model version persistence failed")
+
+    monkeypatch.setattr(
+        run_execution_module, "_ensure_model_version", broken_ensure_model_version
+    )
+    with pytest.raises(RuntimeError, match="model version persistence failed"):
+        execute_training_run(
+            db,
+            fail_storage,
+            training_run_id=fail_scope.run.id,
+            trainer_registry=fail_registry,
+        )
+
+    failed_run = db.get(models.TrainingRun, fail_scope.run.id)
+    assert failed_run.status == "failed"
+    failed_res = db.get(
+        ArtifactStorageReservation, failed_run.artifact_reservation_id
+    )
+    assert failed_res.status == "released"
+    quota = artifact_quota.workspace_artifact_quota_snapshot(
+        db, workspace_id=fail_scope.project.workspace_id
+    )
+    assert quota.reserved_bytes == 0

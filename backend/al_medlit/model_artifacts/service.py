@@ -399,22 +399,14 @@ def _lock_project_for_lineage(db: Session, project_id: int) -> None:
 
 def _require_reusable_existing_package(
     db: Session,
-    existing_package: ArtifactPackage,
-) -> None:
-    retention = (
-        db.query(ArtifactPackageRetention)
-        .filter(ArtifactPackageRetention.package_id == existing_package.id)
-        .populate_existing()
-        .one_or_none()
-    )
-    if (
-        retention is None
-        or retention.archived_at is not None
-        or retention.purged_at is not None
-    ):
+    package_id: int,
+) -> ArtifactPackageRetention:
+    retention = _locked_package_retention(db, package_id)
+    if retention.archived_at is not None or retention.purged_at is not None:
         raise ConflictError(
             "An archived or purged package identity cannot be republished in place"
         )
+    return retention
 
 
 def _admit_existing_package_reservation(
@@ -604,7 +596,7 @@ def _publish_artifact_package_single_tx(
         .first()
     )
     if existing_package is not None:
-        _require_reusable_existing_package(db, existing_package)
+        _require_reusable_existing_package(db, existing_package.id)
         if verify_reused_blobs:
             verify_artifact_package(
                 db,
@@ -804,7 +796,7 @@ def _reuse_existing_package_three_phase(
     reservation_id: int | None,
     keep_reservation_open: bool,
 ) -> ArtifactPackage:
-    _require_reusable_existing_package(db, existing_package)
+    _require_reusable_existing_package(db, existing_package.id)
     if not verify_reused_blobs:
         if reservation_id is not None:
             _admit_existing_package_reservation(
@@ -850,13 +842,9 @@ def _reuse_existing_package_three_phase(
             checksum_sha256=expected_digest,
             size_bytes=expected_size,
         )
+    artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+    _require_reusable_existing_package(db, existing_package_id)
     if reservation_id is not None:
-        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
-        retention = _locked_package_retention(db, existing_package_id)
-        if retention.archived_at is not None or retention.purged_at is not None:
-            raise ConflictError(
-                "An archived or purged package identity cannot be republished in place"
-            )
         _admit_existing_package_reservation(
             db,
             workspace_id=workspace_id,
@@ -867,7 +855,7 @@ def _reuse_existing_package_three_phase(
             reservation_id=reservation_id,
             keep_reservation_open=keep_reservation_open,
         )
-        db.commit()
+    db.commit()
     reloaded = db.get(ArtifactPackage, existing_package_id)
     assert reloaded is not None
     return reloaded
@@ -983,7 +971,15 @@ def _cleanup_failed_three_phase_publication(
             )
     for key in dict.fromkeys(uploaded_keys):
         try:
-            if not storage_reclaim_service.storage_key_is_referenced(db, key):
+            referenced = storage_reclaim_service.storage_key_is_referenced(
+                db,
+                key,
+                include_purged_blobs=False,
+            )
+            # Release ArtifactBlob FOR UPDATE locks before locking OrphanedStorageObject
+            # to match reclaim_orphaned_objects (OrphanedStorageObject -> ArtifactBlob).
+            db.rollback()
+            if not referenced:
                 storage_reclaim_service.record_orphaned_object(
                     db,
                     key,
@@ -991,8 +987,6 @@ def _cleanup_failed_three_phase_publication(
                     error=error,
                     commit=True,
                 )
-            else:
-                db.rollback()
         except Exception:
             db.rollback()
             logger.exception("Failed to queue orphaned artifact object %s", key)
@@ -1063,10 +1057,10 @@ def _publish_artifact_package_three_phase(
             reservation_id=reservation_id,
             actor_user_id=actor_user_id,
         )
-        db.commit()
         temp_reservation_id = (
             pending_temp_reservation.id if pending_temp_reservation is not None else None
         )
+        db.commit()
 
         # Phase 2: stream uploads and verify reused blobs outside DB locks.
         _upload_blobs_phase2(
@@ -1094,7 +1088,7 @@ def _publish_artifact_package_three_phase(
                 db, project_id=project_id, manifest_digest=manifest_digest
             )
             if existing_package is not None:
-                _require_reusable_existing_package(db, existing_package)
+                _require_reusable_existing_package(db, existing_package.id)
                 if temp_reservation_id is not None:
                     artifact_quota.release_artifact_reservation(
                         db,
@@ -2451,15 +2445,21 @@ def migrate_legacy_checkpoints(
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
+            db.rollback()
             raise ConflictError("Legacy checkpoint was concurrently migrated")
         db.expire(checkpoint)
+        migrated_checkpoint_id = checkpoint.id
+        migrated_package_id = package.id
         package_file = package.files[0]
+        checksum_sha256 = package_file.checksum_sha256
+        size_bytes = package_file.size_bytes
+        db.commit()
         items.append(
             LegacyCheckpointMigrationItemRead(
-                checkpoint_id=checkpoint.id,
-                package_id=package.id,
-                checksum_sha256=package_file.checksum_sha256,
-                size_bytes=package_file.size_bytes,
+                checkpoint_id=migrated_checkpoint_id,
+                package_id=migrated_package_id,
+                checksum_sha256=checksum_sha256,
+                size_bytes=size_bytes,
                 migrated=True,
             )
         )

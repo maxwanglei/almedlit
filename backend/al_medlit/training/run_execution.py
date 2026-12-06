@@ -1731,11 +1731,20 @@ def _finish_training_run(
     run.failure_code = None
     run.failure_reason = None
     run.completed_at = datetime.now(UTC)
-    artifact_quota.complete_owner_artifact_reservation(
+    completed_reservation = artifact_quota.complete_owner_artifact_reservation(
         db,
         owner_type="training_run",
         owner_id=run.id,
     )
+    if (
+        completed_reservation is not None
+        and completed_reservation.artifact_package_id is None
+    ):
+        artifact_quota.link_reservation_artifact_package(
+            db,
+            reservation_id=completed_reservation.id,
+            artifact_package_id=package.id,
+        )
     db.commit()
     return db.get(workflow_models.TrainingRun, run.id)
 
@@ -2006,6 +2015,7 @@ def execute_training_run(
                             }
                         ),
                         reservation_id=run.artifact_reservation_id,
+                        keep_reservation_open=True,
                     )
                     candidate_package.retention.pinned = False
                     candidate_package.retention.retention_class = retention
@@ -2040,6 +2050,7 @@ def execute_training_run(
                     actor_user_id=run.created_by_user_id,
                     upstream_lineage_artifact_ids=upstream_ids,
                     reservation_id=run.artifact_reservation_id,
+                    keep_reservation_open=True,
                 )
             payload = _model_version_payload(
                 pinned,

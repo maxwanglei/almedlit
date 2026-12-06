@@ -3546,3 +3546,104 @@ def test_feedback_event_lineage_is_normalized_and_protected_groups_are_blocked(
             ),
             workflow_scope.manager,
         )
+
+
+def test_label_set_publication_locks_quota_before_dataset_version(
+    db, workflow_scope, workflow_data, object_storage
+):
+    from sqlalchemy import event
+
+    project_id = workflow_scope.project.id
+    workspace_id = workflow_scope.project.workspace_id
+    actor = workflow_scope.manager
+
+    # Ensure the workspace quota row already exists so FOR UPDATE selects fire cleanly.
+    artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+    db.commit()
+
+    locks: list[str] = []
+
+    def _record_locks(execute_state) -> None:
+        stmt = execute_state.statement
+        if getattr(stmt, "_for_update_arg", None) is not None:
+            locks.extend(
+                table.name
+                for table in stmt.get_final_froms()
+                if getattr(table, "name", None)
+            )
+
+    event.listen(db, "do_orm_execute", _record_locks)
+    try:
+        imported = service.create_label_set_version(
+            db,
+            schemas.LabelSetVersionCreate(
+                project_id=project_id,
+                dataset_version_id=workflow_data.dataset_version.id,
+                task_version_id=workflow_data.task_version.id,
+                name="Quota lock order imported",
+                source_kind="imported",
+                composition_policy="replace",
+                labels={"train-1": {"label": "positive"}},
+            ),
+            actor,
+            storage=object_storage,
+        )
+        assert imported.artifact_package_id is not None
+        assert "workspace_artifact_quotas" in locks
+        assert "dataset_versions" in locks
+        assert locks.index("workspace_artifact_quotas") < locks.index("dataset_versions")
+
+        annotation_round = service.create_annotation_round(
+            db,
+            schemas.AnnotationRoundCreate(
+                project_id=project_id,
+                name="Lock order round",
+                dataset_version_id=workflow_data.dataset_version.id,
+                task_version_id=workflow_data.task_version.id,
+                assistance_policy="blind",
+                reannotation_mode="full_dataset",
+                annotator_user_ids=[workflow_scope.annotator.id],
+            ),
+            actor,
+        )
+        service.transition_annotation_round(db, project_id, annotation_round.id, "open")
+        item = service.list_round_items(db, project_id, annotation_round.id)[0]
+        decision = service.create_annotation_decision(
+            db,
+            schemas.AnnotationDecisionCreate(
+                project_id=project_id,
+                round_item_id=item.id,
+                output={"label": "positive"},
+            ),
+            workflow_scope.annotator,
+        )
+        submission = service.create_round_submission(
+            db,
+            schemas.RoundSubmissionCreate(
+                project_id=project_id,
+                annotation_round_id=annotation_round.id,
+                decision_ids=[decision.id],
+            ),
+            workflow_scope.annotator,
+        )
+
+        locks.clear()
+        round_label_set = service.create_round_label_set(
+            db,
+            annotation_round.id,
+            schemas.RoundLabelSetCreate(
+                project_id=project_id,
+                name="Quota lock order round",
+                source_kind="human",
+                submission_ids=[submission.id],
+                publication_mode="submitted_snapshot",
+            ),
+            actor,
+            storage=object_storage,
+        )
+        assert round_label_set.artifact_package_id is not None
+        assert "workspace_artifact_quotas" in locks
+        assert "dataset_versions" in locks
+        assert locks.index("workspace_artifact_quotas") < locks.index("dataset_versions")
+    finally:
+        event.remove(db, "do_orm_execute", _record_locks)

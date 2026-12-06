@@ -129,7 +129,9 @@ def reclaim_orphaned_objects(
     for entry in candidates:
         if should_stop is not None and should_stop():
             break
-        if storage_key_is_referenced(db, entry.storage_key):
+        if storage_key_is_referenced(
+            db, entry.storage_key, include_purged_blobs=False
+        ):
             db.delete(entry)
             continue
         try:

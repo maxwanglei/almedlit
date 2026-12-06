@@ -14,6 +14,7 @@ from al_medlit.core.exceptions import (
     ValidationError,
 )
 from al_medlit.core.storage import ObjectStorage
+from al_medlit.model_artifacts import quota as artifact_quota
 from al_medlit.model_artifacts import service as artifact_service
 from al_medlit.model_artifacts.schemas import ArtifactPackageCreate
 from al_medlit.project.models import Project
@@ -23,6 +24,7 @@ from .common import (
     _canonical_hash,
     _optional_package,
     _persist,
+    _project,
     _scoped,
     _scoped_many,
     _task_output_hash,
@@ -138,6 +140,12 @@ def create_label_set_version(
                 output,
                 label=f"Label for dataset item {stable_key!r}",
             )
+
+    if storage is not None and data.artifact_package_id is None:
+        artifact_quota.lock_workspace_artifact_quota(
+            db,
+            workspace_id=_project(db, data.project_id).workspace_id,
+        )
 
     db.query(models.DatasetVersion).filter(
         models.DatasetVersion.id == dataset_version.id
@@ -394,6 +402,11 @@ def create_round_label_set(
 ) -> models.LabelSetVersion:
     resolved = resolve_round_labels(db, annotation_round_id, data)
     resolved_source_kind = resolved["source_kind"]
+    if storage is not None:
+        artifact_quota.lock_workspace_artifact_quota(
+            db,
+            workspace_id=_project(db, data.project_id).workspace_id,
+        )
     db.query(models.DatasetVersion).filter(
         models.DatasetVersion.id == resolved["dataset_version_id"]
     ).with_for_update().one()

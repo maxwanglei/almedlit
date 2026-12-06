@@ -848,3 +848,31 @@ def test_base_model_api_enforces_manager_mutation_and_license_visibility(
     )
     assert uploaded.status_code == 201, uploaded.text
     assert uploaded.json()["exact_revision"] == "upload-revision-1"
+
+
+def test_legacy_checkpoint_migration_commits_checkpoint_link_per_checkpoint(
+    db, object_storage, testing_session_factory
+):
+    user, project = _project(db, "legacy-per-checkpoint-commit")
+    checkpoint = _legacy_checkpoint(
+        db,
+        object_storage,
+        user,
+        project,
+        b"PK\x03\x04legacy checkpoint commit boundary",
+    )
+
+    result = migrate_legacy_checkpoints(
+        db,
+        object_storage,
+        project_id=project.id,
+        checkpoint_id=checkpoint.id,
+        actor_user_id=user.id,
+    )
+    assert result.migrated_count == 1
+    assert not db.in_transaction()
+
+    with testing_session_factory() as verifier_db:
+        persisted = verifier_db.get(ModelCheckpoint, checkpoint.id)
+        assert persisted is not None
+        assert persisted.package_id == result.items[0].package_id

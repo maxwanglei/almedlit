@@ -950,3 +950,255 @@ def test_garbage_collect_task_real_db_continues_past_partial_batch_and_caps_iter
     capped = training_tasks.garbage_collect_artifact_blobs_task(limit=10)
     assert calls == 5
     assert capped["scanned_blob_count"] == 5
+
+
+class _StorageAdapter:
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def test_three_phase_publish_commits_temp_reservation_before_phase2_storage_io(
+    db, object_storage
+):
+    user, workspace, project = _workspace_project(db, suffix="phase2-no-tx")
+    observed_in_tx: list[tuple[str, bool]] = []
+
+    class _TxCheckingStorage(_StorageAdapter):
+        def put_stream(
+            self,
+            key: str,
+            stream,
+            *,
+            length: int | None = None,
+            content_type: str = "application/octet-stream",
+            chunk_size: int = 1024 * 1024,
+        ):
+            observed_in_tx.append((key, db.in_transaction()))
+            return self._inner.put_stream(
+                key,
+                stream,
+                length=length,
+                content_type=content_type,
+                chunk_size=chunk_size,
+            )
+
+    payload = b"three-phase-payload-no-open-tx"
+    package = publish_artifact_package(
+        db,
+        _TxCheckingStorage(object_storage),
+        project_id=project.id,
+        data=ArtifactPackageCreate(
+            package_kind="trained_model",
+            package_format="skops",
+            display_name="Phase2 clean session",
+            readiness="ready",
+            deployable=True,
+            loader_policy="safe",
+            task_contract={"task": "classification"},
+        ),
+        files=[
+            PackageFileUpload(
+                relative_path="model.skops",
+                source=payload,
+                role="model_weights",
+                content_type="application/octet-stream",
+            )
+        ],
+        actor_user_id=user.id,
+    )
+    assert package.id is not None
+    assert len(observed_in_tx) >= 2
+    assert all(in_tx is False for _key, in_tx in observed_in_tx), observed_in_tx
+
+
+def test_failed_three_phase_rehydration_of_purged_blob_is_queued_and_reclaimed(
+    db, object_storage
+):
+    from al_medlit.storage_reclaim.models import OrphanedStorageObject
+    from al_medlit.storage_reclaim.service import reclaim_orphaned_objects
+
+    user, workspace, project = _workspace_project(db, suffix="rehydrate-purged")
+    reused_payload = b"rehydrate-after-purge-bytes"
+
+    first = publish_artifact_package(
+        db,
+        object_storage,
+        project_id=project.id,
+        data=ArtifactPackageCreate(
+            package_kind="trained_model",
+            package_format="skops",
+            display_name="Original purged package",
+            readiness="ready",
+            deployable=True,
+            loader_policy="safe",
+            task_contract={"task": "classification"},
+        ),
+        files=[
+            PackageFileUpload(
+                relative_path="model.skops",
+                source=reused_payload,
+                role="model_weights",
+                content_type="application/octet-stream",
+            )
+        ],
+        actor_user_id=user.id,
+    )
+    blob_id = first.files[0].blob_id
+    blob_key = first.files[0].blob.storage_key
+    archive_time = datetime.now(UTC) - timedelta(days=8)
+    request_artifact_package_archive(
+        db,
+        package=first,
+        actor_user_id=user.id,
+        reason="retire original",
+        now=archive_time,
+    )
+    db.commit()
+    approve_artifact_package_purge(
+        db,
+        package=first,
+        actor_user_id=user.id,
+        reason="purge original blob",
+    )
+    db.commit()
+    garbage_collect_artifact_blobs(db, object_storage, workspace_id=workspace.id)
+    db.commit()
+
+    purged_blob = db.get(ArtifactBlob, blob_id)
+    assert purged_blob is not None
+    assert purged_blob.status == "purged"
+    with pytest.raises(ObjectNotFoundError):
+        object_storage.get_bytes(blob_key)
+
+    class _FailManifestAfterRehydrateStorage(_StorageAdapter):
+        def put_stream(
+            self,
+            key: str,
+            stream,
+            *,
+            length: int | None = None,
+            content_type: str = "application/octet-stream",
+            chunk_size: int = 1024 * 1024,
+        ):
+            if "manifests/" in key or key != blob_key:
+                raise RuntimeError("manifest upload failed")
+            return self._inner.put_stream(
+                key,
+                stream,
+                length=length,
+                content_type=content_type,
+                chunk_size=chunk_size,
+            )
+
+    with pytest.raises(RuntimeError, match="manifest upload failed"):
+        publish_artifact_package(
+            db,
+            _FailManifestAfterRehydrateStorage(object_storage),
+            project_id=project.id,
+            data=ArtifactPackageCreate(
+                package_kind="trained_model",
+                package_format="skops",
+                display_name="Republished package failing at manifest",
+                readiness="ready",
+                deployable=True,
+                loader_policy="safe",
+                task_contract={"task": "classification"},
+            ),
+            files=[
+                PackageFileUpload(
+                    relative_path="model.skops",
+                    source=reused_payload,
+                    role="model_weights",
+                    content_type="application/octet-stream",
+                )
+            ],
+            actor_user_id=user.id,
+        )
+
+    assert object_storage.get_bytes(blob_key) == reused_payload
+    orphans = db.query(OrphanedStorageObject).all()
+    assert [entry.storage_key for entry in orphans] == [blob_key]
+
+    reclaimed = reclaim_orphaned_objects(
+        db,
+        object_storage,
+        now=datetime.now(UTC) + timedelta(hours=1),
+    )
+    db.commit()
+    assert reclaimed.reclaimed_count == 1
+    assert db.query(OrphanedStorageObject).count() == 0
+    with pytest.raises(ObjectNotFoundError):
+        object_storage.get_bytes(blob_key)
+
+
+def test_three_phase_reuse_blocks_concurrent_archive_during_phase2_verification(
+    db, object_storage, testing_session_factory
+):
+    user, _workspace, project = _workspace_project(db, suffix="reuse-archive-race")
+    package_data = ArtifactPackageCreate(
+        package_kind="trained_model",
+        package_format="skops",
+        display_name="Reusable package",
+        readiness="ready",
+        deployable=True,
+        loader_policy="safe",
+        task_contract={"task": "classification"},
+    )
+    payload = b"immutable-reusable-weights"
+    published = publish_artifact_package(
+        db,
+        object_storage,
+        project_id=project.id,
+        data=package_data,
+        files=[
+            PackageFileUpload(
+                relative_path="model.skops",
+                source=payload,
+                role="model_weights",
+                content_type="application/octet-stream",
+            )
+        ],
+        actor_user_id=user.id,
+    )
+
+    archived_during_verify = False
+
+    class _ArchiveDuringVerifyStorage(_StorageAdapter):
+        def iter_bytes(self, key: str, *, chunk_size: int = 1024 * 1024):
+            nonlocal archived_during_verify
+            if not archived_during_verify:
+                archived_during_verify = True
+                with testing_session_factory() as other_db:
+                    other_pkg = other_db.get(ArtifactPackage, published.id)
+                    assert other_pkg is not None
+                    request_artifact_package_archive(
+                        other_db,
+                        package=other_pkg,
+                        actor_user_id=user.id,
+                        reason="archived concurrently during Phase 2 verify",
+                    )
+                    other_db.commit()
+            return self._inner.iter_bytes(key, chunk_size=chunk_size)
+
+    with pytest.raises(ConflictError, match="archived or purged"):
+        publish_artifact_package(
+            db,
+            _ArchiveDuringVerifyStorage(object_storage),
+            project_id=project.id,
+            data=package_data,
+            files=[
+                PackageFileUpload(
+                    relative_path="model.skops",
+                    source=payload,
+                    role="model_weights",
+                    content_type="application/octet-stream",
+                )
+            ],
+            actor_user_id=user.id,
+            verify_reused_blobs=True,
+            reservation_id=None,
+        )
+    assert archived_during_verify is True
