@@ -281,14 +281,14 @@ def create_feedback_set(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _write(
+    member = _write(
         db,
         current_user,
         payload.project_id,
         min_role="trainer",
         module="learning",
     )
-    return service.create_feedback_set(db, payload, current_user)
+    return service.create_feedback_set(db, payload, current_user, member=member)
 
 
 @router.get("/feedback-runs/sets", response_model=list[schemas.FeedbackSetRead])

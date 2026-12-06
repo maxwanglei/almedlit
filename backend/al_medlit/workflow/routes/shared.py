@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
 from al_medlit.workflow import access
+from al_medlit.workspace.models import WorkspaceMember
 
 
 def _read(
@@ -33,8 +34,8 @@ def _write(
     min_role: str | None = "manager",
     module: str | tuple[str, ...],
     related_user_ids: Iterable[int] = (),
-) -> None:
-    access.authorize_project_write(
+) -> WorkspaceMember:
+    return access.authorize_project_write(
         db,
         user,
         project_id,

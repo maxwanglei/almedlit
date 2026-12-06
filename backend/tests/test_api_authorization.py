@@ -1049,3 +1049,229 @@ def test_dataset_items_pagination_and_bounds(client, db):
             headers=trainer_headers,
         )
         assert bad.status_code == 422
+
+
+def test_feedback_set_enforces_role_and_run_state_guards(client, db):
+    from al_medlit.project import service as project_service
+    from al_medlit.project.schemas import ProjectCreate
+    from al_medlit.workflow import models, schemas, service
+    from al_medlit.workspace import capability_service
+    from al_medlit.workspace import service as workspace_service
+
+    manager = _make_user(db, "fb-guard-manager")
+    trainer = _make_user(db, "fb-guard-trainer")
+    workspace = workspace_service.create_team_workspace(db, manager, name="FB Guard WS")
+    capability_service.set_capability(
+        db,
+        workspace.id,
+        preset="full",
+        actor_user_id=manager.id,
+    )
+    workspace_service.add_member(db, workspace.id, trainer.id, role="trainer")
+    project = project_service.create_project(
+        db,
+        ProjectCreate(name="fb-guard-project", workspace_id=workspace.id),
+    )
+    db.commit()
+
+    manager_headers = _headers_for(manager)
+    trainer_headers = _headers_for(trainer)
+
+    task_def = client.post(
+        "/api/tasks",
+        json={"project_id": project.id, "key": "fb-guard", "name": "Classify"},
+        headers=manager_headers,
+    ).json()
+    task_ver = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": project.id,
+            "task_definition_id": task_def["id"],
+            "task_kind": "classification",
+            "input_schema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {"text": {"type": "string", "minLength": 1}},
+                "additionalProperties": False,
+            },
+            "output_schema": {"type": "string", "enum": ["yes", "no"]},
+        },
+        headers=manager_headers,
+    ).json()
+    dataset = client.post(
+        "/api/datasets",
+        json={"project_id": project.id, "name": "FB Guard DS", "source_type": "upload"},
+        headers=manager_headers,
+    ).json()
+    dataset_ver = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": project.id,
+            "dataset_id": dataset["id"],
+            "source_revision": "fb-guard-1",
+            "source_format": "jsonl",
+            "items": [{"stable_key": "k1", "payload": {"text": "Alpha"}}],
+        },
+        headers=manager_headers,
+    ).json()
+    item_id = client.get(
+        "/api/datasets/items",
+        params={"project_id": project.id, "dataset_version_id": dataset_ver["id"]},
+        headers=manager_headers,
+    ).json()[0]["id"]
+
+    candidate_payload = [{"dataset_item_id": item_id, "output": "yes", "score": 0.9}]
+
+    # (a) Trainer receives 403 calling POST /api/feedback-runs/sets for an external_llm run.
+    llm_run_resp = client.post(
+        "/api/feedback-runs",
+        json={
+            "project_id": project.id,
+            "dataset_version_id": dataset_ver["id"],
+            "task_version_id": task_ver["id"],
+            "producer_type": "external_llm",
+            "provider": "approved-local",
+            "external_model_id": "reviewer",
+            "exact_revision": "r1",
+            "prompt_template_hash": "a" * 64,
+            "configuration": {"temperature": 0},
+            "data_egress_policy": {"mode": "local_only"},
+        },
+        headers=manager_headers,
+    )
+    assert llm_run_resp.status_code == 201, llm_run_resp.text
+    llm_run_id = llm_run_resp.json()["id"]
+
+    trainer_llm_set = client.post(
+        "/api/feedback-runs/sets",
+        json={
+            "project_id": project.id,
+            "feedback_run_id": llm_run_id,
+            "candidates": candidate_payload,
+        },
+        headers=trainer_headers,
+    )
+    assert trainer_llm_set.status_code == 403, trainer_llm_set.text
+    db.expire_all()
+    assert db.get(models.FeedbackRun, llm_run_id).status == "planned"
+    assert db.get(models.FeedbackRun, llm_run_id).output_feedback_set_version_id is None
+
+    # Manager succeeds on the planned external_llm run.
+    manager_llm_set = client.post(
+        "/api/feedback-runs/sets",
+        json={
+            "project_id": project.id,
+            "feedback_run_id": llm_run_id,
+            "candidates": candidate_payload,
+        },
+        headers=manager_headers,
+    )
+    assert manager_llm_set.status_code == 201, manager_llm_set.text
+    original_set_id = manager_llm_set.json()["id"]
+
+    # (c-1) Posting a second feedback set for an already "completed" run is rejected with 409
+    # without mutating output_feedback_set_version_id.
+    second_set = client.post(
+        "/api/feedback-runs/sets",
+        json={
+            "project_id": project.id,
+            "feedback_run_id": llm_run_id,
+            "candidates": [{"dataset_item_id": item_id, "output": "no", "score": 0.2}],
+        },
+        headers=manager_headers,
+    )
+    assert second_set.status_code == 409, second_set.text
+    db.expire_all()
+    assert db.get(models.FeedbackRun, llm_run_id).output_feedback_set_version_id == original_set_id
+    assert (
+        db.query(models.FeedbackSetVersion)
+        .filter(models.FeedbackSetVersion.feedback_run_id == llm_run_id)
+        .count()
+        == 1
+    )
+
+    # (b) Posting a feedback set for a registered_model run is rejected with 409.
+    registered_model = service.create_registered_model(
+        db,
+        schemas.RegisteredModelCreate(project_id=project.id, name="fb-guard-model"),
+        manager,
+    )
+    model_version = service.create_model_version(
+        db,
+        schemas.ModelVersionCreate(
+            project_id=project.id,
+            registered_model_id=registered_model.id,
+            task_version_id=task_ver["id"],
+            family="linear",
+            framework="scikit-learn",
+            base_model={"name": "tfidf"},
+            training_method="tfidf",
+            recipe_key="tfidf_logistic_regression",
+            recipe_version="1",
+            runtime_digest="b" * 64,
+            code_digest="c" * 64,
+        ),
+        manager,
+    )
+    reg_run_resp = client.post(
+        "/api/feedback-runs",
+        json={
+            "project_id": project.id,
+            "dataset_version_id": dataset_ver["id"],
+            "task_version_id": task_ver["id"],
+            "producer_type": "registered_model",
+            "model_version_id": model_version.id,
+        },
+        headers=manager_headers,
+    )
+    assert reg_run_resp.status_code == 201, reg_run_resp.text
+    reg_run_id = reg_run_resp.json()["id"]
+
+    reg_set_resp = client.post(
+        "/api/feedback-runs/sets",
+        json={
+            "project_id": project.id,
+            "feedback_run_id": reg_run_id,
+            "candidates": candidate_payload,
+        },
+        headers=manager_headers,
+    )
+    assert reg_set_resp.status_code == 409, reg_set_resp.text
+    db.expire_all()
+    assert db.get(models.FeedbackRun, reg_run_id).status == "planned"
+    assert db.get(models.FeedbackRun, reg_run_id).output_feedback_set_version_id is None
+
+    # (c-2) Non-planned terminal/active statuses ("failed", "cancelled", "queued", "running")
+    # are rejected with 409 without mutating output_feedback_set_version_id.
+    for blocked_status in ("failed", "cancelled", "queued", "running"):
+        rule_run_resp = client.post(
+            "/api/feedback-runs",
+            json={
+                "project_id": project.id,
+                "dataset_version_id": dataset_ver["id"],
+                "task_version_id": task_ver["id"],
+                "producer_type": "rule",
+            },
+            headers=trainer_headers,
+        )
+        assert rule_run_resp.status_code == 201, rule_run_resp.text
+        rule_run_id = rule_run_resp.json()["id"]
+        db.query(models.FeedbackRun).filter(models.FeedbackRun.id == rule_run_id).update(
+            {models.FeedbackRun.status: blocked_status}
+        )
+        db.commit()
+
+        blocked_resp = client.post(
+            "/api/feedback-runs/sets",
+            json={
+                "project_id": project.id,
+                "feedback_run_id": rule_run_id,
+                "candidates": candidate_payload,
+            },
+            headers=trainer_headers,
+        )
+        assert blocked_resp.status_code == 409, (blocked_status, blocked_resp.text)
+        db.expire_all()
+        run_after = db.get(models.FeedbackRun, rule_run_id)
+        assert run_after.status == blocked_status
+        assert run_after.output_feedback_set_version_id is None

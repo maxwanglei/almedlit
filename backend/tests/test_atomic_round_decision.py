@@ -29,7 +29,7 @@ def assisted_item(db, workflow_scope, workflow_data):
             dataset_item_id=workflow_data.items["pool-1"].id,
             output={"label": "positive"}, score=0.9,
         )],
-    ), scope.trainer)
+    ), scope.manager)
     candidate = service.list_feedback_candidates(db, project_id, feedback_set.id)[0]
     annotation_round = models.AnnotationRound(
         project_id=project_id, name="Atomic assisted save", sequence=1,

@@ -1044,20 +1044,23 @@ def test_same_item_can_be_reannotated_with_feedback_without_mixing_rounds(
     with pytest.raises(ForbiddenError, match="Manager role"):
         service.create_feedback_run(db, llm_feedback, workflow_scope.trainer)
     feedback_run = service.create_feedback_run(db, llm_feedback, workflow_scope.manager)
+    llm_set_payload = schemas.FeedbackSetCreate(
+        project_id=project_id,
+        feedback_run_id=feedback_run.id,
+        candidates=[
+            schemas.FeedbackCandidateCreate(
+                dataset_item_id=workflow_data.items["pool-1"].id,
+                output={"label": "positive"},
+                score=0.91,
+            )
+        ],
+    )
+    with pytest.raises(ForbiddenError, match="Manager role"):
+        service.create_feedback_set(db, llm_set_payload, workflow_scope.trainer)
     feedback_set = service.create_feedback_set(
         db,
-        schemas.FeedbackSetCreate(
-            project_id=project_id,
-            feedback_run_id=feedback_run.id,
-            candidates=[
-                schemas.FeedbackCandidateCreate(
-                    dataset_item_id=workflow_data.items["pool-1"].id,
-                    output={"label": "positive"},
-                    score=0.91,
-                )
-            ],
-        ),
-        workflow_scope.trainer,
+        llm_set_payload,
+        workflow_scope.manager,
     )
     candidate = service.list_feedback_candidates(db, project_id, feedback_set.id)[0]
     hidden = client.get(
@@ -3407,11 +3410,22 @@ def test_feedback_event_lineage_is_normalized_and_protected_groups_are_blocked(
             feedback_set.id,
         )
     }
+    other_feedback_run = service.create_feedback_run(
+        db,
+        schemas.FeedbackRunCreate(
+            project_id=project_id,
+            dataset_version_id=dataset_version.id,
+            task_version_id=workflow_data.task_version.id,
+            producer_type="human_disagreement",
+            cycle_id=cycle.id,
+        ),
+        workflow_scope.manager,
+    )
     other_feedback_set = service.create_feedback_set(
         db,
         schemas.FeedbackSetCreate(
             project_id=project_id,
-            feedback_run_id=feedback_run.id,
+            feedback_run_id=other_feedback_run.id,
             candidates=[
                 schemas.FeedbackCandidateCreate(
                     dataset_item_id=items["shared-pool"].id,

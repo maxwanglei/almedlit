@@ -6,11 +6,14 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
+from al_medlit.auth.tenancy import has_assignment_bypass
 from al_medlit.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     ValidationError,
 )
 from al_medlit.workflow import models, schemas
+from al_medlit.workspace.models import WorkspaceMember
 
 from .common import (
     _canonical_hash,
@@ -327,7 +330,11 @@ def list_feedback_runs(db: Session, project_id: int) -> list[models.FeedbackRun]
 
 
 def create_feedback_set(
-    db: Session, data: schemas.FeedbackSetCreate, actor: User
+    db: Session,
+    data: schemas.FeedbackSetCreate,
+    actor: User,
+    *,
+    member: WorkspaceMember | None = None,
 ) -> models.FeedbackSetVersion:
     run = _scoped(db, models.FeedbackRun, data.feedback_run_id, data.project_id, "Feedback run")
     run = (
@@ -337,8 +344,21 @@ def create_feedback_set(
         .with_for_update()
         .one()
     )
-    if run.status in {"queued", "running"}:
-        raise ConflictError("A queued or running feedback run cannot accept manual results")
+    if run.producer_type == "external_llm":
+        if member is not None:
+            if not has_assignment_bypass(actor, member):
+                raise ForbiddenError("Manager role is required")
+        else:
+            _require_actor_role(
+                db,
+                project_id=data.project_id,
+                actor=actor,
+                minimum_role="manager",
+            )
+    if run.producer_type == "registered_model":
+        raise ConflictError("Registered-model feedback runs cannot accept manual results")
+    if run.status != "planned":
+        raise ConflictError("Only planned feedback runs can accept manual results")
     if "server_scoring" in (run.configuration or {}):
         raise ConflictError("A server-materialized feedback run cannot be rewritten manually")
     task_version = _scoped(
