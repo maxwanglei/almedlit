@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # metrics, and recovery state. Compose mounts this path into every Python
     # service that can submit or reconcile work.
     local_attempt_root: str = str(Path(tempfile.gettempdir()) / "al-medlit-attempts")
+    # Root directory holding operator-provisioned SSH known_hosts and identity
+    # files for ssh_slurm compute profiles.
+    ssh_config_root: str = ""
 
     # Auth / JWT. jwt_secret MUST be overridden in production via
     # AL_MEDLIT_JWT_SECRET. Public registration requires explicit opt-in.

@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from al_medlit.training.compute.base import ComputeBackendError
 from al_medlit.training.compute.slurm import SlurmResources, SSHSlurmConfig
 from al_medlit.training.runtime_profiles import (
     RUNTIME_PROFILES,
@@ -71,6 +72,10 @@ class SSHSlurmProfileConfig(BaseModel):
         if self.site_profile == "osc_ascend" and self.host != "ascend.osc.edu":
             raise ValueError("The osc_ascend profile must use ascend.osc.edu")
         _validate_capability_attestation(self)
+        try:
+            self.to_runtime_config()
+        except ComputeBackendError as exc:
+            raise ValueError(str(exc)) from exc
         return self
 
     def to_runtime_config(self) -> SSHSlurmConfig:

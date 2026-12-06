@@ -347,7 +347,7 @@ def test_quantization_capability_attestation_is_image_bound():
         "remote_root": "/remote/jobs",
         "resources": {"account": "test"},
         "apptainer_image": "/images/runtime.sif",
-        "apptainer_module": "apptainer",
+        "apptainer_module": "apptainer/1.3",
     }
     validated = SSHSlurmProfileConfig.model_validate(
         {
@@ -511,3 +511,208 @@ def test_slurm_remote_cleanup_is_scoped_to_validated_attempt_directory(tmp_path)
     ]
     with pytest.raises(RuntimeError, match="Invalid job key"):
         backend.cleanup_job_directory("../other-job")
+
+
+def _valid_slurm_profile_payload(tmp_path: Path) -> dict:
+    return {
+        "host": "cluster.example.org",
+        "username": "alice",
+        "known_hosts_file": str(tmp_path / "known_hosts"),
+        "remote_root": "/remote/jobs",
+        "resources": {"account": "test"},
+        "apptainer_image": "/images/runtime.sif",
+        "apptainer_module": "apptainer/1.3",
+    }
+
+
+def test_slurm_rejects_injection_and_traversal_payloads(tmp_path, monkeypatch):
+    from al_medlit.core.config import settings
+
+    with pytest.raises(ComputeBackendError, match="module_prelude|module"):
+        replace(_slurm_config(tmp_path), module_prelude=("; id",))
+
+    with pytest.raises(ComputeBackendError, match="module"):
+        replace(_slurm_config(tmp_path), module_prelude=("module load foo",))
+
+    with pytest.raises(ComputeBackendError, match="module"):
+        replace(_slurm_config(tmp_path), module_prelude=("module load ../evil",))
+
+    with pytest.raises(ComputeBackendError, match="module"):
+        replace(_slurm_config(tmp_path), module_prelude=("module load -bad/1.0",))
+
+    with pytest.raises(ComputeBackendError, match="memory"):
+        SlurmResources(account="project-1", memory="32G --prolog=/evil")
+
+    with pytest.raises(ComputeBackendError, match="memory"):
+        SlurmResources(account="project-1", memory="0G")
+
+    with pytest.raises(ComputeBackendError, match="memory"):
+        SlurmResources(account="project-1", memory="32G\n#SBATCH --wrap=id")
+
+    with pytest.raises(ComputeBackendError, match="gres"):
+        SlurmResources(account="project-1", gres="gpu:1 --epilog=/evil")
+
+    with pytest.raises(ComputeBackendError, match="gres"):
+        SlurmResources(account="project-1", gres="--epilog=/evil")
+
+    with pytest.raises(ComputeBackendError, match="Apptainer"):
+        replace(_slurm_config(tmp_path), apptainer_args=("--bind", "/:/host"))
+
+    with pytest.raises(ComputeBackendError, match="Invalid SSH username"):
+        replace(_slurm_config(tmp_path), username="-oProxyCommand=id")
+
+    with pytest.raises(ComputeBackendError, match="Invalid SSH host"):
+        replace(_slurm_config(tmp_path), host="-oProxyCommand=id")
+
+    with pytest.raises(ComputeBackendError, match="Invalid Slurm account"):
+        SlurmResources(account="-oEvil")
+
+    with pytest.raises(ComputeBackendError, match="Invalid Slurm partition"):
+        SlurmResources(account="project-1", partition="..")
+
+    with pytest.raises(ComputeBackendError, match="Remote root"):
+        replace(_slurm_config(tmp_path), remote_root=PurePosixPath("/remote/../etc"))
+
+    with pytest.raises(ComputeBackendError, match="Remote root"):
+        replace(_slurm_config(tmp_path), remote_root=PurePosixPath("/remote/-evil"))
+
+    backend = SSHSlurmComputeBackend(_slurm_config(tmp_path), FakeRunner([]))
+    for bad_key in ("..", ".", "-rf"):
+        with pytest.raises(ComputeBackendError, match="Invalid job key"):
+            backend.remote_job_directory(bad_key)
+
+    for bad_path in (Path("/dev/null"), Path("relative/known_hosts"), Path("/etc/../known_hosts")):
+        with pytest.raises(ComputeBackendError, match="known_hosts_file"):
+            replace(_slurm_config(tmp_path), known_hosts_file=bad_path)
+
+    real_kh = tmp_path / "real_known_hosts"
+    real_kh.write_text("cluster.example.org ssh-ed25519 AAAA\n", encoding="utf-8")
+    symlink_kh = tmp_path / "symlink_known_hosts"
+    symlink_kh.symlink_to(real_kh)
+    with pytest.raises(ComputeBackendError, match="symbolic link"):
+        replace(_slurm_config(tmp_path), known_hosts_file=symlink_kh)
+
+    dangling_key = tmp_path / "dangling_key"
+    dangling_key.symlink_to(tmp_path / "missing_target")
+    with pytest.raises(ComputeBackendError, match="symbolic link"):
+        replace(_slurm_config(tmp_path), ssh_identity_file=dangling_key)
+
+    ssh_root = tmp_path / "ssh_root"
+    ssh_root.mkdir()
+    outside_key = tmp_path / "outside_id"
+    outside_key.write_text("secret-key\n", encoding="utf-8")
+    inside_kh = ssh_root / "known_hosts"
+    inside_kh.write_text("cluster.example.org ssh-ed25519 AAAA\n", encoding="utf-8")
+    inside_key = ssh_root / "id_ed25519"
+    inside_key.write_text("key-material\n", encoding="utf-8")
+
+    monkeypatch.setattr(settings, "ssh_config_root", str(ssh_root))
+    with pytest.raises(ComputeBackendError, match="ssh_identity_file"):
+        replace(
+            _slurm_config(ssh_root),
+            known_hosts_file=inside_kh,
+            ssh_identity_file=outside_key,
+        )
+
+    sub_link = ssh_root / "sub_link"
+    sub_link.symlink_to(ssh_root)
+    with pytest.raises(ComputeBackendError, match="symbolic link"):
+        replace(
+            _slurm_config(ssh_root),
+            known_hosts_file=sub_link / "known_hosts",
+        )
+
+    valid_in_root = replace(
+        _slurm_config(ssh_root),
+        known_hosts_file=inside_kh,
+        ssh_identity_file=inside_key,
+    )
+    assert valid_in_root.ssh_identity_file == inside_key
+
+    # SSHSlurmProfileConfig must validate runtime config eagerly at model validation time.
+    base_profile = _valid_slurm_profile_payload(ssh_root)
+    assert SSHSlurmProfileConfig.model_validate(base_profile).host == "cluster.example.org"
+    for invalid_override in (
+        {"module_prelude": ["; id"]},
+        {"resources": {"account": "test", "memory": "32G --prolog=/evil"}},
+        {"resources": {"account": "test", "gres": "gpu:1 --epilog=/evil"}},
+        {"apptainer_args": ["--bind", "/:/host"]},
+        {"username": "-oProxyCommand=id"},
+        {"remote_root": "/remote/../etc"},
+        {"known_hosts_file": "/dev/null"},
+        {"ssh_identity_file": str(outside_key)},
+        {"apptainer_module": "apptainer"},
+    ):
+        with pytest.raises(ValueError):
+            SSHSlurmProfileConfig.model_validate({**base_profile, **invalid_override})
+
+
+def test_slurm_module_prelude_and_allowed_apptainer_args_render_safely(tmp_path):
+    config = replace(
+        _slurm_config(tmp_path),
+        apptainer_args=("--nv", "--cleanenv", "--containall", "--no-home"),
+        module_prelude=("module purge", "module load cuda/12.3.0"),
+        resources=SlurmResources(
+            account="project-1",
+            partition="gpu",
+            memory="64G",
+            gres="gpu:a100:2",
+        ),
+    )
+    backend = SSHSlurmComputeBackend(config, FakeRunner([]))
+    script = backend.render_sbatch_script(
+        JobBundle(job_key="job-1", command=("python", "-m", "trainer"), local_bundle_path=tmp_path)
+    )
+    assert "module purge\nmodule load cuda/12.3.0\n" in script
+    assert "apptainer exec --nv --cleanenv --containall --no-home /images/al-medlit.sif" in script
+
+
+def test_slurm_ssh_and_scp_commands_insert_end_of_options_separator(tmp_path):
+    backend = SSHSlurmComputeBackend(_slurm_config(tmp_path), FakeRunner([]))
+    bundle = JobBundle(
+        job_key="job-1",
+        command=("python", "-m", "trainer"),
+        local_bundle_path=tmp_path,
+    )
+
+    ssh_cmd = backend.ssh_argv(("squeue",))
+    target_idx = ssh_cmd.index("researcher@cluster.example.org")
+    assert ssh_cmd[target_idx - 1] == "--"
+
+    mkdir_cmd, scp_upload_cmd = backend.upload_commands(bundle)
+    assert mkdir_cmd[mkdir_cmd.index("researcher@cluster.example.org") - 1] == "--"
+    assert scp_upload_cmd[scp_upload_cmd.index(f"{tmp_path}/.") - 1] == "--"
+
+    scp_download_cmd = backend.artifact_download_command(
+        job_key="job-1",
+        remote_relative_path="outputs/model.bin",
+        local_destination=tmp_path / "model.bin",
+    )
+    remote_src = "researcher@cluster.example.org:/scratch/al-medlit/job-1/outputs/model.bin"
+    assert scp_download_cmd[scp_download_cmd.index(remote_src) - 1] == "--"
+
+    # Also verify _upload_verified_bundle uses '--' before local_path in scp.
+    dataset = tmp_path / "training.jsonl"
+    dataset.write_bytes(b"data")
+    (tmp_path / "job.sbatch").write_text("#!/bin/bash\n", encoding="utf-8")
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "al-medlit-job-v1",
+                "kind": "training",
+                "workspace_id": 1,
+                "dataset": {
+                    "path": dataset.name,
+                    "checksum_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
+                    "size_bytes": dataset.stat().st_size,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = VirtualRemoteRunner()
+    SSHSlurmComputeBackend(_slurm_config(tmp_path), runner)._upload_verified_bundle(bundle)
+    scp_commands = [cmd for cmd in runner.commands if cmd[0] == "scp"]
+    assert scp_commands
+    for cmd in scp_commands:
+        assert cmd[-3] == "--"

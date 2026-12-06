@@ -89,17 +89,40 @@ def create_inference_compute_profile(
 ) -> ComputeProfile:
     from pydantic import ValidationError as SchemaValidationError
 
+    from al_medlit.core.config import settings
     from al_medlit.training.compute.config import SSHSlurmProfileConfig
+    from al_medlit.training.compute.slurm import validate_ssh_config_path
 
     if data.backend == "local":
         if data.config:
             raise ValidationError("Local inference profiles do not accept infrastructure config")
         config = {}
     else:
+        actor = db.get(User, actor_user_id)
+        if actor is None or not actor.is_active or not actor.is_superuser:
+            raise ForbiddenError(
+                "Only active superusers can register SSH/Slurm compute profiles"
+            )
+        if not settings.ssh_config_root.strip():
+            raise ValidationError(
+                "AL_MEDLIT_SSH_CONFIG_ROOT must be configured for SSH/Slurm compute profiles"
+            )
         try:
-            config = SSHSlurmProfileConfig.model_validate(data.config).model_dump(mode="json")
-        except SchemaValidationError as exc:
+            validated_profile = SSHSlurmProfileConfig.model_validate(data.config)
+            validate_ssh_config_path(
+                validated_profile.known_hosts_file,
+                "known_hosts_file",
+                require_existing_regular_file=True,
+            )
+            if validated_profile.ssh_identity_file is not None:
+                validate_ssh_config_path(
+                    validated_profile.ssh_identity_file,
+                    "ssh_identity_file",
+                    require_existing_regular_file=True,
+                )
+        except (SchemaValidationError, ComputeBackendError) as exc:
             raise ValidationError("Invalid SSH/Slurm inference profile configuration") from exc
+        config = validated_profile.model_dump(mode="json")
     existing = db.query(ComputeProfile).filter(
         ComputeProfile.project_id == project_id,
         ComputeProfile.name == data.name,

@@ -51,6 +51,10 @@ def create_inference_compute_profile(
     lock_project_member_for_mutation(db, current_user, project_id, min_role="manager")
     enforce_capability(db, project_id=project_id, key="inference")
     if payload.backend == "ssh_slurm":
+        if not current_user.is_active or not current_user.is_superuser:
+            raise ForbiddenError(
+                "Only active superusers can register SSH/Slurm compute profiles"
+            )
         enforce_capability(db, project_id=project_id, key="hpc_training")
     return service.create_inference_compute_profile(
         db, project_id=project_id, data=payload, actor_user_id=current_user.id,

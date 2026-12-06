@@ -440,3 +440,114 @@ def test_project_management_mutations_require_manager_role(client, db):
         headers=headers.owner_a,
     )
     assert allowed_update.status_code == 200
+
+
+def test_ssh_slurm_compute_profile_requires_superuser_and_validates_config(
+    client, db, tmp_path, monkeypatch
+):
+    from al_medlit.core.config import settings
+    from al_medlit.workspace import service as workspace_service
+
+    headers, resources = _create_tenant_fixture(db)
+    manager_b = _make_user(db, "authz-manager-b")
+    workspace_service.add_member(db, resources.workspace_b_id, manager_b.id, role="manager")
+    db.commit()
+    manager_b_headers = _headers_for(manager_b)
+
+    monkeypatch.setattr(settings, "deployment_profile", "lab")
+
+    ssh_root = tmp_path / "ssh_config"
+    ssh_root.mkdir()
+    known_hosts = ssh_root / "known_hosts"
+    known_hosts.write_text("cluster.example.org ssh-ed25519 AAAA\n", encoding="utf-8")
+    identity_file = ssh_root / "id_ed25519"
+    identity_file.write_text("private-key-placeholder\n", encoding="utf-8")
+    symlink_known_hosts = ssh_root / "known_hosts_link"
+    symlink_known_hosts.symlink_to(known_hosts)
+    outside_identity = tmp_path / "outside_id_ed25519"
+    outside_identity.write_text("outside-key\n", encoding="utf-8")
+
+    monkeypatch.setattr(settings, "ssh_config_root", str(ssh_root))
+
+    valid_slurm_config = {
+        "host": "cluster.example.org",
+        "username": "researcher",
+        "known_hosts_file": str(known_hosts),
+        "ssh_identity_file": str(identity_file),
+        "remote_root": "/scratch/al-medlit",
+        "resources": {"account": "project-1", "partition": "gpu"},
+        "apptainer_image": "/images/al-medlit.sif",
+        "apptainer_module": "apptainer/1.3",
+    }
+
+    url = f"/api/projects/{resources.project_b_id}/inference/compute-profiles"
+
+    # Non-superuser manager and workspace admin are rejected for ssh_slurm profiles.
+    manager_resp = client.post(
+        url,
+        json={"name": "slurm-mgr", "backend": "ssh_slurm", "config": valid_slurm_config},
+        headers=manager_b_headers,
+    )
+    assert manager_resp.status_code == 403
+
+    owner_resp = client.post(
+        url,
+        json={"name": "slurm-owner", "backend": "ssh_slurm", "config": valid_slurm_config},
+        headers=headers.owner_b,
+    )
+    assert owner_resp.status_code == 403
+
+    # Non-superuser manager can still register local inference compute profiles.
+    local_resp = client.post(
+        url,
+        json={"name": "local-mgr", "backend": "local", "config": {}},
+        headers=manager_b_headers,
+    )
+    assert local_resp.status_code == 200, local_resp.text
+
+    # Active superuser succeeds when ssh_config_root and profile config are valid.
+    superuser_resp = client.post(
+        url,
+        json={"name": "slurm-root", "backend": "ssh_slurm", "config": valid_slurm_config},
+        headers=headers.superuser,
+    )
+    assert superuser_resp.status_code == 200, superuser_resp.text
+    assert superuser_resp.json()["backend"] == "ssh_slurm"
+
+    # Invalid Slurm / injection / path-containment payloads fail at API creation with 422.
+    invalid_configs = [
+        {**valid_slurm_config, "module_prelude": ["; id"]},
+        {**valid_slurm_config, "resources": {"account": "test", "memory": "32G --prolog=/evil"}},
+        {**valid_slurm_config, "resources": {"account": "test", "gres": "gpu:1 --epilog=/evil"}},
+        {**valid_slurm_config, "apptainer_args": ["--bind", "/:/host"]},
+        {**valid_slurm_config, "username": "-oProxyCommand=id"},
+        {**valid_slurm_config, "remote_root": "/remote/../etc"},
+        {**valid_slurm_config, "known_hosts_file": "/dev/null"},
+        {**valid_slurm_config, "known_hosts_file": str(symlink_known_hosts)},
+        {**valid_slurm_config, "known_hosts_file": str(ssh_root / "missing_known_hosts")},
+        {**valid_slurm_config, "ssh_identity_file": str(outside_identity)},
+    ]
+    for idx, bad_config in enumerate(invalid_configs):
+        resp = client.post(
+            url,
+            json={"name": f"slurm-bad-{idx}", "backend": "ssh_slurm", "config": bad_config},
+            headers=headers.superuser,
+        )
+        assert resp.status_code == 422, f"Expected 422 for payload {idx}: {resp.text}"
+
+    # Unset AL_MEDLIT_SSH_CONFIG_ROOT also rejects ssh_slurm API creation,
+    # while non-superusers still receive 403 before config validation.
+    monkeypatch.setattr(settings, "ssh_config_root", "")
+    unset_root_resp = client.post(
+        url,
+        json={"name": "slurm-no-root", "backend": "ssh_slurm", "config": valid_slurm_config},
+        headers=headers.superuser,
+    )
+    assert unset_root_resp.status_code == 422
+
+    unset_root_mgr = client.post(
+        url,
+        json={"name": "slurm-mgr-no-root", "backend": "ssh_slurm", "config": valid_slurm_config},
+        headers=manager_b_headers,
+    )
+    assert unset_root_mgr.status_code == 403

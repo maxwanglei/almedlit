@@ -42,7 +42,7 @@ def _ready_fragment(profile_key: str) -> dict:
         "remote_root": "/remote/jobs",
         "resources": {"account": "test"},
         "apptainer_image": "/images/runtime.sif",
-        "apptainer_module": "apptainer",
+        "apptainer_module": "apptainer/1.3",
         "runtime_profile": profile_key,
         "verified_dependencies": list(descriptor.required_imports),
         "verified_capabilities": capabilities,

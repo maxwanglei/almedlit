@@ -20,9 +20,13 @@ from al_medlit.training.compute.base import (
     SubprocessCommandRunner,
 )
 
-_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.@+-]+$")
-_SAFE_ARTIFACT_SEGMENT = re.compile(r"^[A-Za-z0-9_.@+-]+$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_.@+-]+")
+_SAFE_ARTIFACT_SEGMENT = re.compile(r"[A-Za-z0-9_.@+-]+")
+_SLURM_MEMORY = re.compile(r"[1-9]\d*[KMGTP]?")
+_SLURM_GRES = re.compile(r"[A-Za-z0-9_.:,-]+")
+_MODULE_SPEC = re.compile(r"[A-Za-z0-9_.+-]+/[A-Za-z0-9_.+-]+")
+_ALLOWED_APPTAINER_ARGS = frozenset({"--nv", "--rocm", "--cleanenv", "--containall", "--no-home"})
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _TERMINAL_STATES = {
     "COMPLETED": "succeeded",
     "FAILED": "failed",
@@ -92,6 +96,125 @@ class InputTransferFile:
     cacheable_base_model: bool = False
 
 
+def _is_safe_path_segment(segment: str) -> bool:
+    return (
+        bool(segment)
+        and segment not in {".", ".."}
+        and not segment.startswith("-")
+        and _SAFE_ARTIFACT_SEGMENT.fullmatch(segment) is not None
+    )
+
+
+def _validate_safe_identifier(value: str, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in {".", ".."}
+        or value.startswith("-")
+        or _SAFE_IDENTIFIER.fullmatch(value) is None
+    ):
+        raise ComputeBackendError(f"Invalid {label}")
+    return value
+
+
+def _validate_module_prelude_entry(entry: str) -> str:
+    if entry == "module purge":
+        return entry
+    if isinstance(entry, str) and entry.startswith("module load "):
+        spec = entry.removeprefix("module load ")
+        if _MODULE_SPEC.fullmatch(spec) is not None:
+            name, version = spec.split("/", 1)
+            if not any(part in {".", ".."} or part.startswith("-") for part in (name, version)):
+                return entry
+    raise ComputeBackendError("Unsupported module_prelude entry")
+
+
+def _render_module_prelude_line(entry: str) -> str:
+    if entry == "module purge":
+        return "module purge"
+    spec = entry.removeprefix("module load ")
+    return f"module load {shlex.quote(spec)}"
+
+
+def validate_ssh_config_path(
+    path: Path,
+    label: str,
+    *,
+    require_existing_regular_file: bool = False,
+) -> Path:
+    """Validate an SSH known_hosts or identity path and optional root containment."""
+
+    from al_medlit.core.config import settings
+
+    if not isinstance(path, Path):
+        raise ComputeBackendError(f"Invalid {label}: expected a filesystem path")
+    raw = str(path)
+    if (
+        not raw
+        or not raw.startswith("/")
+        or not path.is_absolute()
+        or "\\" in raw
+        or "\x00" in raw
+        or "\n" in raw
+        or "\r" in raw
+        or ".." in path.parts
+    ):
+        raise ComputeBackendError(f"Invalid {label}: must be a canonical absolute POSIX path")
+
+    dev_root = Path("/dev")
+    if path == dev_root or path.is_relative_to(dev_root):
+        raise ComputeBackendError(f"Invalid {label}: device paths are not allowed")
+
+    if path.is_symlink():
+        raise ComputeBackendError(f"Invalid {label}: symbolic links are not allowed")
+    if path.exists() and not path.is_file():
+        raise ComputeBackendError(f"Invalid {label}: must be a regular file")
+
+    resolved_path = path.resolve()
+    if resolved_path == dev_root or resolved_path.is_relative_to(dev_root):
+        raise ComputeBackendError(f"Invalid {label}: device paths are not allowed")
+
+    configured_root = settings.ssh_config_root.strip()
+    if configured_root:
+        root_path = Path(configured_root)
+        if (
+            not str(root_path).startswith("/")
+            or not root_path.is_absolute()
+            or ".." in root_path.parts
+        ):
+            raise ComputeBackendError("AL_MEDLIT_SSH_CONFIG_ROOT must be an absolute path")
+        resolved_root = root_path.resolve()
+        if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
+            raise ComputeBackendError(
+                f"Invalid {label}: path must reside inside AL_MEDLIT_SSH_CONFIG_ROOT"
+            )
+        cursor = path
+        while cursor != cursor.parent:
+            if cursor == root_path:
+                break
+            if cursor.is_symlink():
+                raise ComputeBackendError(f"Invalid {label}: symbolic links are not allowed")
+            if cursor.resolve() == resolved_root:
+                break
+            cursor = cursor.parent
+
+    if require_existing_regular_file:
+        if not configured_root:
+            raise ComputeBackendError(
+                "AL_MEDLIT_SSH_CONFIG_ROOT must be configured for SSH/Slurm compute profiles"
+            )
+        if not resolved_root.is_dir():
+            raise ComputeBackendError(
+                "Configured AL_MEDLIT_SSH_CONFIG_ROOT must be an existing directory"
+            )
+        if not path.is_file():
+            raise ComputeBackendError(
+                f"Invalid {label}: must be an existing non-symlink regular file"
+            )
+
+    return path
+
+
 @dataclass(frozen=True, slots=True)
 class SlurmResources:
     account: str
@@ -107,15 +230,20 @@ class SlurmResources:
     def __post_init__(self) -> None:
         for name in ("account", "partition", "qos"):
             value = getattr(self, name)
-            if value is not None and not _SAFE_IDENTIFIER.fullmatch(value):
-                raise ComputeBackendError(f"Invalid Slurm {name}")
+            if value is not None:
+                _validate_safe_identifier(value, f"Slurm {name}")
         if not re.fullmatch(r"\d{1,3}:\d{2}:\d{2}", self.time_limit):
             raise ComputeBackendError("time_limit must use HH:MM:SS")
         if min(self.nodes, self.tasks_per_node, self.cpus_per_task) <= 0:
             raise ComputeBackendError("Slurm CPU and node resources must be positive")
-        for value, label in ((self.memory, "memory"), (self.gres, "gres")):
-            if value is not None and ("\n" in value or "\r" in value):
-                raise ComputeBackendError(f"Invalid Slurm {label}")
+        if not isinstance(self.memory, str) or _SLURM_MEMORY.fullmatch(self.memory) is None:
+            raise ComputeBackendError("Invalid Slurm memory")
+        if self.gres is not None and (
+            not isinstance(self.gres, str)
+            or self.gres.startswith("-")
+            or _SLURM_GRES.fullmatch(self.gres) is None
+        ):
+            raise ComputeBackendError("Invalid Slurm gres")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,19 +276,46 @@ class SSHSlurmConfig:
             if not math.isfinite(value) or value <= 0:
                 raise ComputeBackendError("SSH timeouts must be positive finite seconds")
         for value, label in ((self.host, "host"), (self.username, "username")):
-            if not _SAFE_IDENTIFIER.fullmatch(value):
-                raise ComputeBackendError(f"Invalid SSH {label}")
+            _validate_safe_identifier(value, f"SSH {label}")
         if not 1 <= self.ssh_port <= 65535:
             raise ComputeBackendError("SSH port is outside the valid range")
+        validate_ssh_config_path(self.known_hosts_file, "known_hosts_file")
+        if self.ssh_identity_file is not None:
+            validate_ssh_config_path(self.ssh_identity_file, "ssh_identity_file")
         if not self.remote_root.is_absolute() or not self.apptainer_image.is_absolute():
             raise ComputeBackendError("Remote root and Apptainer image must be absolute")
         if any(
-            part not in {"/", ""} and not _SAFE_ARTIFACT_SEGMENT.fullmatch(part)
+            part not in {"/", ""} and not _is_safe_path_segment(part)
             for part in self.remote_root.parts
         ):
             raise ComputeBackendError("Remote root contains an unsafe path segment")
-        if "\n" in self.apptainer_module or "/" not in self.apptainer_module:
+        raw_image = str(self.apptainer_image)
+        if (
+            "\x00" in raw_image
+            or "\n" in raw_image
+            or "\r" in raw_image
+            or "\\" in raw_image
+            or ".." in self.apptainer_image.parts
+        ):
+            raise ComputeBackendError("Apptainer image contains an unsafe path segment")
+        if (
+            "\n" in self.apptainer_module
+            or "\r" in self.apptainer_module
+            or "\x00" in self.apptainer_module
+            or "/" not in self.apptainer_module
+            or any(
+                not _is_safe_path_segment(part)
+                for part in self.apptainer_module.split("/")
+            )
+        ):
             raise ComputeBackendError("Apptainer module must be an explicitly versioned module")
+        if any(
+            not isinstance(arg, str) or arg not in _ALLOWED_APPTAINER_ARGS
+            for arg in self.apptainer_args
+        ):
+            raise ComputeBackendError("Unsupported Apptainer argument")
+        for entry in self.module_prelude:
+            _validate_module_prelude_entry(entry)
 
 
 class SSHSlurmComputeBackend:
@@ -178,6 +333,7 @@ class SSHSlurmComputeBackend:
         return (
             "ssh",
             *self._ssh_options(),
+            "--",
             f"{self.config.username}@{self.config.host}",
             shlex.join(remote_argv),
         )
@@ -199,6 +355,7 @@ class SSHSlurmComputeBackend:
                 "scp",
                 *scp_options,
                 "-r",
+                "--",
                 str(bundle.local_bundle_path) + "/.",
                 f"{self.config.username}@{self.config.host}:{remote_directory}/",
             ),
@@ -473,6 +630,7 @@ class SSHSlurmComputeBackend:
         command = (
             "scp",
             *self._scp_options(),
+            "--",
             str(local_path),
             f"{self.config.username}@{self.config.host}:{temporary}",
         )
@@ -628,6 +786,7 @@ class SSHSlurmComputeBackend:
         return (
             "scp",
             *self._scp_options(),
+            "--",
             f"{self.config.username}@{self.config.host}:{remote}",
             str(local_destination),
         )
@@ -809,8 +968,7 @@ class SSHSlurmComputeBackend:
             raise ComputeBackendError("Remote artifact download did not produce a regular file")
 
     def remote_job_directory(self, job_key: str) -> PurePosixPath:
-        if not _SAFE_IDENTIFIER.fullmatch(job_key):
-            raise ComputeBackendError("Invalid job key")
+        _validate_safe_identifier(job_key, "job key")
         return self.config.remote_root / job_key
 
     def render_sbatch_script(self, bundle: JobBundle) -> str:
@@ -843,7 +1001,7 @@ class SSHSlurmComputeBackend:
         )
         body = [
             "set -euo pipefail",
-            *self.config.module_prelude,
+            *(_render_module_prelude_line(entry) for entry in self.config.module_prelude),
             f"module load {shlex.quote(self.config.apptainer_module)}",
             f"cd {shlex.quote(str(remote_directory))}",
         ]
@@ -911,10 +1069,7 @@ def validate_remote_relative_path(
     relative = PurePosixPath(value)
     if relative.is_absolute() or relative.as_posix() != value:
         raise ComputeBackendError("Artifact path must be a canonical relative path")
-    if not relative.parts or any(
-        part in {"", ".", ".."} or not _SAFE_ARTIFACT_SEGMENT.fullmatch(part)
-        for part in relative.parts
-    ):
+    if not relative.parts or any(not _is_safe_path_segment(part) for part in relative.parts):
         raise ComputeBackendError("Artifact path contains an unsafe segment")
     return relative
 
