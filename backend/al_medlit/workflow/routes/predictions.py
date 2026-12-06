@@ -13,13 +13,16 @@ from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_project_member, has_assignment_bypass
 from al_medlit.core.database import get_db
-from al_medlit.core.exceptions import ConflictError
+from al_medlit.core.exceptions import ConflictError, ServiceUnavailableError
 from al_medlit.project.models import Project
 from al_medlit.training.tasks import enqueue_feedback_scoring
-from al_medlit.workflow import access, models
+from al_medlit.workflow import access
 from al_medlit.workflow import prediction_schemas as schemas
 from al_medlit.workflow.services import predictions as service
-from al_medlit.workflow.services.feedback_scoring import request_feedback_run_materialization
+from al_medlit.workflow.services.feedback_scoring import (
+    handle_feedback_scoring_dispatch_failure,
+    request_feedback_run_materialization,
+)
 
 router = APIRouter(tags=["predictions"])
 
@@ -44,22 +47,22 @@ def _dispatch(db: Session, user: User, project_id: int, run_id: int) -> dict:
         db, project_id=project_id, feedback_run_id=run_id, actor=user
     )
     if dispatch.should_enqueue:
+        dispatch_run_id = dispatch.run.id
         try:
-            enqueue_feedback_scoring(dispatch.run.id)
-        except Exception:
-            # The durable queued run can safely be redispatched using Retry.
-            db.expire_all()
-            db.query(models.FeedbackRun).filter(
-                models.FeedbackRun.id == run_id, models.FeedbackRun.status == "queued"
-            ).update(
-                {
-                    "status": "failed",
-                    "failure_code": "dispatch_failed",
-                    "failure_reason": "The worker could not be reached. Retry this prediction run.",
-                },
-                synchronize_session=False,
-            )
-            db.commit()
+            enqueue_feedback_scoring(dispatch_run_id)
+        except Exception as exc:
+            # The durable failed run can safely be redispatched using Retry.
+            if handle_feedback_scoring_dispatch_failure(
+                db,
+                dispatch_run_id,
+                failure_code="dispatch_failed",
+                failure_reason=(
+                    "The worker could not be reached. Retry this prediction run."
+                ),
+            ):
+                raise ServiceUnavailableError(
+                    "The prediction worker could not be reached. Retry this prediction run."
+                ) from exc
         db.expire_all()
     return service.prediction_read(db, service.get_prediction_run(db, project_id, run_id))
 

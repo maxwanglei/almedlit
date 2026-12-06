@@ -253,14 +253,23 @@ def test_broker_dispatch_failure_releases_training_reservation(db, client, monke
         "recipe_version_id", "environment_id", "storage_policy_id", "idempotency_key",
         "evaluation_plan", "config", "seed",
     )}
+    payload["idempotency_key"] = f"{scope.run.idempotency_key}-fresh-dispatch"
     payload["artifact_reservation_bytes"] = 1024 * 1024
     response = client.post("/api/training-runs", json=payload, headers=_headers(scope.actor))
     assert response.status_code == 201, response.text
-    assert response.json()["status"] == "failed"
-    assert response.json()["failure_code"] == "broker_dispatch_failed"
+    body = response.json()
+    assert body["id"] != scope.run.id
+    assert body["status"] == "failed"
+    assert body["failure_code"] == "broker_dispatch_failed"
+    assert body["completed_at"] is not None
     db.expire_all()
-    reservation = db.get(ArtifactStorageReservation, scope.run.artifact_reservation_id)
+    from al_medlit.workflow.models import TrainingRun
+
+    created_run = db.get(TrainingRun, body["id"])
+    reservation = db.get(ArtifactStorageReservation, created_run.artifact_reservation_id)
     assert reservation.status == "released"
+    prior_reservation = db.get(ArtifactStorageReservation, scope.run.artifact_reservation_id)
+    assert prior_reservation.status == "active"
 
 
 def test_managers_can_provision_imported_inference_resources(db, client, object_storage):

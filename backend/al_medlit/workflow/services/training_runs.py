@@ -102,9 +102,14 @@ def _validate_task_trainer_contract(
     return trusted
 
 
-def create_training_run(
+def create_training_run_with_status(
     db: Session, data: schemas.TrainingRunCreate, actor: User
-) -> models.TrainingRun:
+) -> tuple[models.TrainingRun, bool]:
+    """Create a training run idempotently, returning ``(run, created)``.
+
+    Idempotent hits release all acquired locks before returning so callers never
+    hold row locks across post-commit broker dispatch.
+    """
     if data.parent_model_version_id is not None:
         raise ValidationError(
             "Parent model version launches are not supported until parent "
@@ -122,9 +127,15 @@ def create_training_run(
         .first()
     )
     if existing is not None:
-        if existing.launch_hash != launch_hash:
+        existing_id = existing.id
+        mismatch = existing.launch_hash != launch_hash
+        db.rollback()
+        if mismatch:
             raise ConflictError("The training-run idempotency key was reused with new inputs")
-        return existing
+        reloaded = db.get(models.TrainingRun, existing_id)
+        if reloaded is None:
+            raise NotFoundError("Training run not found")
+        return reloaded, False
 
     project = _project(db, data.project_id)
     _scoped(
@@ -255,6 +266,14 @@ def create_training_run(
     }
     _commit(db, "Could not launch the training run")
     db.refresh(training_run)
+    return training_run, True
+
+
+def create_training_run(
+    db: Session, data: schemas.TrainingRunCreate, actor: User
+) -> models.TrainingRun:
+    """Create or idempotently retrieve a training run."""
+    training_run, _ = create_training_run_with_status(db, data, actor)
     return training_run
 
 

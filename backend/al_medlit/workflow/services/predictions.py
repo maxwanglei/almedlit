@@ -100,9 +100,18 @@ def create_prediction_run(
     ):
         marker = _metadata(run)
         if marker.get("request_key") == data.request_key:
-            if marker.get("request_hash") != digest or run.created_by_user_id != actor.id:
+            existing_id = run.id
+            mismatch = (
+                marker.get("request_hash") != digest
+                or run.created_by_user_id != actor.id
+            )
+            db.rollback()
+            if mismatch:
                 raise ConflictError("This request key was already used; submit a new request key")
-            return run
+            reloaded = db.get(models.FeedbackRun, existing_id)
+            if reloaded is None:
+                raise NotFoundError("Prediction run not found")
+            return reloaded
     model = _scoped(db, models.ModelVersion, data.model_version_id, project_id, "Model version")
     run = models.FeedbackRun(
         project_id=project_id,

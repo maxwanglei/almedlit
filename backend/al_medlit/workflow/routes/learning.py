@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.core.database import get_db
+from al_medlit.core.exceptions import ServiceUnavailableError
 from al_medlit.training.tasks import enqueue_feedback_scoring
 from al_medlit.workflow import schemas, service
 
@@ -243,26 +244,19 @@ def materialize_feedback_run(
         actor=current_user,
     )
     if dispatch.should_enqueue:
+        run_id = dispatch.run.id
         try:
-            enqueue_feedback_scoring(dispatch.run.id)
+            enqueue_feedback_scoring(run_id)
         except Exception as exc:
-            from datetime import UTC, datetime
-
-            from al_medlit.workflow.models import FeedbackRun
-
-            run = (
-                db.query(FeedbackRun)
-                .filter(FeedbackRun.id == dispatch.run.id)
-                .populate_existing()
-                .with_for_update()
-                .one()
-            )
-            if run.status == "queued":
-                run.status = "failed"
-                run.failure_code = "broker_dispatch_failed"
-                run.failure_reason = str(exc)[:4000] or "Feedback scoring dispatch failed"
-                run.completed_at = datetime.now(UTC)
-                db.commit()
+            if service.handle_feedback_scoring_dispatch_failure(
+                db,
+                run_id,
+                failure_code="broker_dispatch_failed",
+                failure_reason=str(exc)[:4000] or "Feedback scoring dispatch failed",
+            ):
+                raise ServiceUnavailableError(
+                    "Feedback scoring worker queue is unavailable. Please retry."
+                ) from exc
         db.expire_all()
     return service.get_feedback_run(
         db,

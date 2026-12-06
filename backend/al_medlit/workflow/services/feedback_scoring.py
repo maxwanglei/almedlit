@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from al_medlit.core.config import settings
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
+from al_medlit.core.models import utc_now
 from al_medlit.core.storage import ObjectStorage
 from al_medlit.model_artifacts.models import ArtifactPackage
 from al_medlit.training.artifact_loading import (
@@ -289,30 +290,61 @@ def request_feedback_run_materialization(
             run=db.get(models.FeedbackRun, run.id),
             should_enqueue=False,
         )
-    if run.status == "running":
+    if run.status in {"running", "queued"}:
+        run_id = run.id
         db.rollback()
         return FeedbackScoringDispatch(
-            run=db.get(models.FeedbackRun, run.id),
+            run=db.get(models.FeedbackRun, run_id),
             should_enqueue=False,
         )
-    if run.status not in {"planned", "failed", "queued"}:
+    if run.status not in {"planned", "failed"}:
         db.rollback()
         raise ConflictError(f"Cannot materialize feedback run from status '{run.status}'")
     run.configuration = _normalized_configuration(run.configuration)
-    if run.status in {"planned", "failed"}:
-        run.output_feedback_set_version_id = None
-        run.failure_code = None
-        run.failure_reason = None
-        run.started_at = None
-        run.heartbeat_at = None
-        run.completed_at = None
+    run.output_feedback_set_version_id = None
+    run.failure_code = None
+    run.failure_reason = None
+    run.started_at = None
+    run.heartbeat_at = None
+    run.completed_at = None
     run.status = "queued"
-    run.updated_at = datetime.now(UTC)
+    run.updated_at = utc_now()
     db.commit()
     return FeedbackScoringDispatch(
         run=db.get(models.FeedbackRun, run.id),
         should_enqueue=True,
     )
+
+
+def handle_feedback_scoring_dispatch_failure(
+    db: Session,
+    feedback_run_id: int,
+    *,
+    failure_code: str,
+    failure_reason: str,
+) -> bool:
+    """Mark a still-queued feedback run failed after initial broker dispatch fails.
+
+    Returns True when this call transitioned the run to ``failed``, or False if
+    a worker already claimed or completed it.
+    """
+    db.rollback()
+    run = (
+        db.query(models.FeedbackRun)
+        .filter(models.FeedbackRun.id == feedback_run_id)
+        .populate_existing()
+        .with_for_update()
+        .one()
+    )
+    if run.status != "queued":
+        db.rollback()
+        return False
+    run.status = "failed"
+    run.failure_code = failure_code
+    run.failure_reason = failure_reason
+    run.completed_at = utc_now()
+    db.commit()
+    return True
 
 
 def _claim_feedback_scoring_run(

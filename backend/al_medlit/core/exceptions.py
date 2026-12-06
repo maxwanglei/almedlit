@@ -28,3 +28,7 @@ class UnauthorizedError(APIError):
 
 class RateLimitedError(APIError):
     status_code = 429
+
+
+class ServiceUnavailableError(APIError):
+    status_code = 503

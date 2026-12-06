@@ -363,14 +363,88 @@ def test_dispatch_failure_remains_retryable(client, db, scope, monkeypatch):
     monkeypatch.setattr(routes, "enqueue_feedback_scoring", fail)
     url = f"/api/projects/{scope.project.id}/prediction-runs"
     response = client.post(url, json=draft(scope).model_dump(), headers=headers(scope))
-    assert response.status_code == 202, response.text
-    assert response.json()["status"] == "failed"
+    assert response.status_code == 503, response.text
+
+    db.expire_all()
+    persisted = (
+        db.query(models.FeedbackRun)
+        .filter(models.FeedbackRun.project_id == scope.project.id)
+        .one()
+    )
+    assert persisted.status == "failed"
+    assert persisted.failure_code == "dispatch_failed"
+    assert persisted.completed_at is not None
+
+    # Replay of POST /prediction-runs with same request_key returns the failed run
+    # without re-enqueuing.
+    replay = client.post(url, json=draft(scope).model_dump(), headers=headers(scope))
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["id"] == persisted.id
+    assert replay.json()["status"] == "failed"
+
+    # Retrying while broker is still down also marks completed_at and returns 503.
+    retry_failed = client.post(f"{url}/{persisted.id}/retry", headers=headers(scope))
+    assert retry_failed.status_code == 503, retry_failed.text
+    db.expire_all()
+    persisted = db.get(models.FeedbackRun, persisted.id)
+    assert persisted.status == "failed"
+    assert persisted.completed_at is not None
+
     queued = []
     monkeypatch.setattr(routes, "enqueue_feedback_scoring", queued.append)
-    retry = client.post(f"{url}/{response.json()['id']}/retry", headers=headers(scope))
-    assert retry.status_code == 202
+    retry = client.post(f"{url}/{persisted.id}/retry", headers=headers(scope))
+    assert retry.status_code == 202, retry.text
     assert retry.json()["status"] == "queued"
-    assert queued == [response.json()["id"]]
+    assert retry.json()["completed_at"] is None
+    assert queued == [persisted.id]
+
+    # Retrying while still queued does not re-enqueue or fail even if broker raises.
+    monkeypatch.setattr(routes, "enqueue_feedback_scoring", fail)
+    queued_retry = client.post(f"{url}/{persisted.id}/retry", headers=headers(scope))
+    assert queued_retry.status_code == 202, queued_retry.text
+    assert queued_retry.json()["status"] == "queued"
+    assert queued == [persisted.id]
+
+
+def test_prediction_replay_releases_project_lock_and_ack_loss_preserves_claim(
+    db, scope, monkeypatch
+):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from al_medlit.workflow.services.feedback_scoring import _claim_feedback_scoring_run
+
+    created = predictions.create_prediction_run(db, scope.project.id, draft(scope), scope.actor)
+    assert created.status == "planned"
+
+    ended_tx_count = 0
+
+    def on_tx_end(session: Session, transaction) -> None:
+        nonlocal ended_tx_count
+        if session is db and transaction.parent is None:
+            ended_tx_count += 1
+
+    event.listen(Session, "after_transaction_end", on_tx_end)
+    try:
+        replayed = predictions.create_prediction_run(
+            db, scope.project.id, draft(scope), scope.actor
+        )
+        assert replayed.id == created.id
+        assert ended_tx_count >= 1
+    finally:
+        event.remove(Session, "after_transaction_end", on_tx_end)
+
+    def claimed_before_ack_error(run_id: int):
+        _claim_feedback_scoring_run(db, run_id)
+        raise RuntimeError("broker accepted delivery but ack timed out")
+
+    monkeypatch.setattr(routes, "enqueue_feedback_scoring", claimed_before_ack_error)
+    dispatched = routes._dispatch(db, scope.actor, scope.project.id, created.id)
+    assert dispatched["status"] == "running"
+    db.expire_all()
+    persisted = db.get(models.FeedbackRun, created.id)
+    assert persisted.status == "running"
+    assert persisted.completed_at is None
 
 
 def test_csv_neutralizes_spreadsheet_formulas():

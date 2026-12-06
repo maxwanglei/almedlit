@@ -151,7 +151,9 @@ def test_dispatch_acknowledgement_failure_preserves_claim_at_transition_boundary
 
     scope = _training_run_fixture(db, storage=MemoryObjectStorage(), suffix="dispatch-race")
     monkeypatch.setattr(routes, "_write", lambda *args, **kwargs: None)
-    monkeypatch.setattr(service, "create_training_run", lambda *args, **kwargs: scope.run)
+    monkeypatch.setattr(
+        service, "create_training_run_with_status", lambda *args, **kwargs: (scope.run, True)
+    )
 
     def accepted_without_acknowledgement(*args, **kwargs):
         raise RuntimeError("broker accepted delivery but acknowledgement was lost")

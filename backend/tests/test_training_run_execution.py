@@ -1324,8 +1324,8 @@ def test_training_launch_route_dispatches_queued_run(monkeypatch):
     monkeypatch.setattr(workflow_router, "_write", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         workflow_router.service,
-        "create_training_run",
-        lambda *_args, **_kwargs: queued_run,
+        "create_training_run_with_status",
+        lambda *_args, **_kwargs: (queued_run, True),
     )
     monkeypatch.setattr(
         workflow_router,
@@ -2334,3 +2334,246 @@ def test_executor_keeps_reservation_active_until_finish_and_releases_on_post_pub
         db, workspace_id=fail_scope.project.workspace_id
     )
     assert quota.reserved_bytes == 0
+
+
+def test_training_run_idempotent_replay_does_not_reenqueue_releases_locks_and_survives_broker_error(
+    db, client, monkeypatch
+):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from al_medlit.model_artifacts import quota as artifact_quota
+
+    storage = MemoryObjectStorage()
+    scope = _training_run_fixture(db, storage=storage, suffix="replay-no-reenqueue")
+    headers = {"Authorization": f"Bearer {create_access_token(str(scope.actor.id))}"}
+    dispatched: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        workflow_router,
+        "enqueue_training_run",
+        lambda run_id, *, environment_class: dispatched.append((run_id, environment_class)),
+    )
+
+    payload = {
+        "project_id": scope.project.id,
+        "registered_model_id": scope.registered.id,
+        "task_version_id": scope.task.id,
+        "training_dataset_version_id": scope.training_dataset.id,
+        "recipe_version_id": scope.recipe_version.id,
+        "environment_id": scope.environment.id,
+        "storage_policy_id": scope.storage_policy.id,
+        "idempotency_key": "fresh-idempotent-launch-key",
+        "evaluation_plan": {"splits": ["validation"], "metrics": ["accuracy"]},
+        "config": {"fields": {"input_field": "text", "target_field": "label"}},
+        "seed": 17,
+        "artifact_reservation_bytes": 1024 * 1024,
+    }
+    first = client.post("/api/training-runs", json=payload, headers=headers)
+    assert first.status_code == 201, first.text
+    first_body = first.json()
+    assert first_body["status"] == "queued"
+    assert dispatched == [(first_body["id"], "classical-cpu")]
+
+    # Service contract: create_training_run_with_status returns (existing, False)
+    # and rolls back its locking transaction before returning; create_training_run
+    # keeps returning TrainingRun.
+    tx_events: list[tuple[int, bool]] = []
+    quota_locked_tx_ids: list[int] = []
+    original_lock_quota = artifact_quota.lock_workspace_artifact_quota
+
+    def spy_lock_quota(session: Session, *, workspace_id: int):
+        tx = session.get_transaction()
+        if tx is not None:
+            quota_locked_tx_ids.append(id(tx))
+        return original_lock_quota(session, workspace_id=workspace_id)
+
+    def on_tx_end(session: Session, transaction) -> None:
+        if session is db and transaction.parent is None:
+            tx_events.append((id(transaction), transaction.is_active))
+
+    monkeypatch.setattr(artifact_quota, "lock_workspace_artifact_quota", spy_lock_quota)
+    event.listen(Session, "after_transaction_end", on_tx_end)
+    try:
+        launch_schema = schemas.TrainingRunCreate(**payload)
+        replayed, created = service.create_training_run_with_status(
+            db, launch_schema, scope.actor
+        )
+        assert created is False
+        assert replayed.id == first_body["id"]
+        assert quota_locked_tx_ids, "Expected quota lock to be acquired during replay check"
+        assert any(tx_id == quota_locked_tx_ids[-1] for tx_id, _ in tx_events), (
+            "Locking transaction must end (rollback) before create_training_run_with_status returns"
+        )
+        delegated = service.create_training_run(db, launch_schema, scope.actor)
+        assert isinstance(delegated, models.TrainingRun)
+        assert delegated.id == first_body["id"]
+    finally:
+        event.remove(Session, "after_transaction_end", on_tx_end)
+
+    # Repeating POST /api/training-runs while "queued" must NOT call enqueue_training_run
+    # again and must NOT transition the run to "failed" if the broker raises.
+    def broker_unavailable(*_args, **_kwargs):
+        raise RuntimeError("broker unavailable on replay")
+
+    monkeypatch.setattr(workflow_router, "enqueue_training_run", broker_unavailable)
+    replay = client.post("/api/training-runs", json=payload, headers=headers)
+    assert replay.status_code == 201, replay.text
+    replay_body = replay.json()
+    assert replay_body["id"] == first_body["id"]
+    assert replay_body["status"] == "queued"
+    assert replay_body["failure_code"] is None
+    assert replay_body["completed_at"] is None
+    db.expire_all()
+    persisted = db.get(models.TrainingRun, first_body["id"])
+    assert persisted.status == "queued"
+    assert persisted.failure_code is None
+    reservation = db.get(ArtifactStorageReservation, persisted.artifact_reservation_id)
+    assert reservation.status == "active"
+
+
+def test_materialize_feedback_run_replay_while_queued_does_not_reenqueue_or_fail(
+    db, client, monkeypatch
+):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    storage = MemoryObjectStorage()
+    scope = _completed_tfidf_model(db, storage, suffix="feedback-replay-queued")
+    feedback_run = service.create_feedback_run(
+        db,
+        schemas.FeedbackRunCreate(
+            project_id=scope.project.id,
+            dataset_version_id=scope.dataset.id,
+            task_version_id=scope.task.id,
+            producer_type="registered_model",
+            model_version_id=scope.model_version.id,
+        ),
+        scope.actor,
+    )
+    headers = {"Authorization": f"Bearer {create_access_token(str(scope.actor.id))}"}
+    dispatched: list[int] = []
+    monkeypatch.setattr(learning_router, "enqueue_feedback_scoring", dispatched.append)
+
+    path = f"/api/projects/{scope.project.id}/feedback-runs/{feedback_run.id}/materialize"
+    first = client.post(path, headers=headers)
+    assert first.status_code == 202, first.text
+    assert first.json()["status"] == "queued"
+    assert dispatched == [feedback_run.id]
+    db.expire_all()
+    queued_updated_at = db.get(models.FeedbackRun, feedback_run.id).updated_at
+
+    ended_tx_count = 0
+
+    def on_tx_end(session: Session, transaction) -> None:
+        nonlocal ended_tx_count
+        if session is db and transaction.parent is None:
+            ended_tx_count += 1
+
+    event.listen(Session, "after_transaction_end", on_tx_end)
+    try:
+        dispatch = request_feedback_run_materialization(
+            db,
+            project_id=scope.project.id,
+            feedback_run_id=feedback_run.id,
+            actor=scope.actor,
+        )
+        assert dispatch.should_enqueue is False
+        assert dispatch.run.status == "queued"
+        assert ended_tx_count >= 1
+    finally:
+        event.remove(Session, "after_transaction_end", on_tx_end)
+
+    def broker_unavailable(_run_id: int):
+        raise RuntimeError("broker unavailable on replay")
+
+    monkeypatch.setattr(learning_router, "enqueue_feedback_scoring", broker_unavailable)
+    replay = client.post(path, headers=headers)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["status"] == "queued"
+    assert replay.json()["failure_code"] is None
+    assert replay.json()["completed_at"] is None
+    db.expire_all()
+    persisted = db.get(models.FeedbackRun, feedback_run.id)
+    assert persisted.status == "queued"
+    assert persisted.updated_at == queued_updated_at
+
+
+def test_materialize_feedback_run_initial_broker_failure_marks_failed_with_completed_at_and_503(
+    db, client, monkeypatch
+):
+    storage = MemoryObjectStorage()
+    scope = _completed_tfidf_model(db, storage, suffix="feedback-broker-503")
+    feedback_run = service.create_feedback_run(
+        db,
+        schemas.FeedbackRunCreate(
+            project_id=scope.project.id,
+            dataset_version_id=scope.dataset.id,
+            task_version_id=scope.task.id,
+            producer_type="registered_model",
+            model_version_id=scope.model_version.id,
+        ),
+        scope.actor,
+    )
+    headers = {"Authorization": f"Bearer {create_access_token(str(scope.actor.id))}"}
+
+    def broker_unavailable(_run_id: int):
+        raise ConnectionError("feedback broker unavailable")
+
+    monkeypatch.setattr(learning_router, "enqueue_feedback_scoring", broker_unavailable)
+    path = f"/api/projects/{scope.project.id}/feedback-runs/{feedback_run.id}/materialize"
+    failed_resp = client.post(path, headers=headers)
+    assert failed_resp.status_code == 503, failed_resp.text
+
+    db.expire_all()
+    failed = db.get(models.FeedbackRun, feedback_run.id)
+    assert failed.status == "failed"
+    assert failed.failure_code == "broker_dispatch_failed"
+    assert "feedback broker unavailable" in (failed.failure_reason or "")
+    assert failed.completed_at is not None
+
+    dispatched: list[int] = []
+    monkeypatch.setattr(learning_router, "enqueue_feedback_scoring", dispatched.append)
+    retried = client.post(path, headers=headers)
+    assert retried.status_code == 202, retried.text
+    assert retried.json()["status"] == "queued"
+    assert retried.json()["completed_at"] is None
+    assert retried.json()["failure_code"] is None
+    assert dispatched == [feedback_run.id]
+
+
+def test_materialize_feedback_run_ack_loss_preserves_worker_claim_without_503(
+    db, monkeypatch
+):
+    from al_medlit.workflow.services.feedback_scoring import _claim_feedback_scoring_run
+
+    storage = MemoryObjectStorage()
+    scope = _completed_tfidf_model(db, storage, suffix="feedback-ack-loss")
+    feedback_run = service.create_feedback_run(
+        db,
+        schemas.FeedbackRunCreate(
+            project_id=scope.project.id,
+            dataset_version_id=scope.dataset.id,
+            task_version_id=scope.task.id,
+            producer_type="registered_model",
+            model_version_id=scope.model_version.id,
+        ),
+        scope.actor,
+    )
+    monkeypatch.setattr(learning_router, "_write", lambda *_args, **_kwargs: None)
+
+    def claimed_before_ack_error(run_id: int):
+        _claim_feedback_scoring_run(db, run_id)
+        raise RuntimeError("broker accepted delivery but ack timed out")
+
+    monkeypatch.setattr(
+        learning_router, "enqueue_feedback_scoring", claimed_before_ack_error
+    )
+    result = learning_router.materialize_feedback_run(
+        project_id=scope.project.id,
+        feedback_run_id=feedback_run.id,
+        current_user=scope.actor,
+        db=db,
+    )
+    assert result.status == "running"
+    assert result.failure_code is None
+    assert result.completed_at is None

@@ -248,8 +248,10 @@ def create_training_run(
         min_role="trainer",
         module="train",
     )
-    training_run = service.create_training_run(db, payload, current_user)
-    if training_run.status == "queued":
+    training_run, created = service.create_training_run_with_status(
+        db, payload, current_user
+    )
+    if created and training_run.status == "queued":
         try:
             enqueue_training_run(
                 training_run.id,
@@ -270,7 +272,10 @@ def create_training_run(
                     ),
                 )
             else:
+                project_id = training_run.project_id
+                run_id = training_run.id
                 db.rollback()
+                training_run = service.get_training_run(db, project_id, run_id)
     return training_run
 
 
