@@ -1002,3 +1002,88 @@ it("identifies task and dataset versions and moves focus after Continue", async 
   await user.click(screen.getByRole("button", { name: "Continue" }));
   expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Model & recipe" }));
 });
+
+it("does not loop when the active task version has no training datasets", async () => {
+  const user = userEvent.setup();
+  const data = trainingData([classicalRecipe], []);
+  data.taskVersions = [
+    { ...data.taskVersions[0], id: 11, version_number: 1 },
+    { ...data.taskVersions[0], id: 12, version_number: 2 },
+  ];
+  data.trainingDatasets = [
+    { ...data.trainingDatasets[0], id: 91, task_version_id: 12 },
+  ];
+
+  render(<TrainingScreen data={data} busy={false} onLaunch={vi.fn()} />);
+
+  const taskSelect = screen.getByRole("combobox", {
+    name: "Task version",
+  }) as HTMLSelectElement;
+  const datasetSelect = screen.getByRole("combobox", {
+    name: "Training dataset",
+  }) as HTMLSelectElement;
+
+  await waitFor(() => {
+    expect(taskSelect.value).toBe("11");
+    expect(datasetSelect.value).toBe("0");
+  });
+  expect(
+    (screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+
+  await user.selectOptions(taskSelect, "12");
+  expect(taskSelect.value).toBe("12");
+  expect(datasetSelect.value).toBe("91");
+  expect(
+    (screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(false);
+
+  await user.selectOptions(taskSelect, "11");
+  expect(taskSelect.value).toBe("11");
+  expect(datasetSelect.value).toBe("0");
+  expect(
+    (screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+});
+
+it("does not loop when switching from a deep-linked dataset to a task without datasets", async () => {
+  const user = userEvent.setup();
+  const data = trainingData([classicalRecipe], []);
+  data.taskVersions = [
+    { ...data.taskVersions[0], id: 11, version_number: 1 },
+    { ...data.taskVersions[0], id: 12, version_number: 2 },
+  ];
+  data.trainingDatasets = [
+    { ...data.trainingDatasets[0], id: 91, task_version_id: 12 },
+  ];
+
+  render(
+    <TrainingScreen
+      data={data}
+      busy={false}
+      initialTrainingDatasetVersionId={91}
+      onLaunch={vi.fn()}
+    />,
+  );
+
+  const taskSelect = screen.getByRole("combobox", {
+    name: "Task version",
+  }) as HTMLSelectElement;
+  const datasetSelect = screen.getByRole("combobox", {
+    name: "Training dataset",
+  }) as HTMLSelectElement;
+
+  expect(taskSelect.value).toBe("12");
+  expect(datasetSelect.value).toBe("91");
+
+  await user.selectOptions(taskSelect, "11");
+  expect(taskSelect.value).toBe("11");
+  expect(datasetSelect.value).toBe("0");
+
+  await user.selectOptions(taskSelect, "12");
+  expect(taskSelect.value).toBe("12");
+  expect(datasetSelect.value).toBe("91");
+});

@@ -358,18 +358,24 @@ export default function TrainingScreen({
   )?.name;
 
   useEffect(() => {
-    if (!taskVersionId) {
-      const initialTaskVersionId =
-        preferredInitialDataset?.task_version_id ?? data.taskVersions[0]?.id;
-      if (initialTaskVersionId) setTaskVersionId(initialTaskVersionId);
+    const activeTaskId =
+      taskVersionId ||
+      preferredInitialDataset?.task_version_id ||
+      data.taskVersions[0]?.id;
+    if (!taskVersionId && activeTaskId) {
+      setTaskVersionId(activeTaskId);
     }
     if (!trainingDatasetVersionId) {
       const initialTrainingDatasetId =
         preferredInitialDataset !== undefined
-          ? preferredInitialDataset.id
+          ? preferredInitialDataset.task_version_id === activeTaskId
+            ? preferredInitialDataset.id
+            : undefined
           : initialDatasetId || initialTrainingDatasetVersionId
             ? undefined
-            : data.trainingDatasets[0]?.id;
+            : data.trainingDatasets.find(
+                (item) => item.task_version_id === activeTaskId,
+              )?.id;
       if (initialTrainingDatasetId) {
         setTrainingDatasetVersionId(initialTrainingDatasetId);
       }
@@ -390,7 +396,6 @@ export default function TrainingScreen({
     initialDatasetId,
     initialTrainingDatasetVersionId,
     preferredInitialDataset,
-    requestedDatasetNeedsPreparation,
     storagePolicyId,
     taskVersionId,
     trainingDatasetVersionId,
@@ -412,9 +417,13 @@ export default function TrainingScreen({
         item.task_version_id === taskVersionId,
     );
     if (!selected) {
-      setTrainingDatasetVersionId(
-        data.trainingDatasets.find((item) => item.task_version_id === taskVersionId)?.id ?? 0,
-      );
+      const fallbackId =
+        data.trainingDatasets.find(
+          (item) => item.task_version_id === taskVersionId,
+        )?.id ?? 0;
+      if (fallbackId !== trainingDatasetVersionId) {
+        setTrainingDatasetVersionId(fallbackId);
+      }
     }
   }, [
     data.trainingDatasets,
