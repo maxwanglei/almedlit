@@ -173,7 +173,6 @@ def _assert_failed_login_not_throttled(db: Session, username: str) -> None:
         return
     if _recent_login_failure_count(db, username) < threshold:
         return
-    db.rollback()
     raise RateLimitedError(
         "Too many failed login attempts for this account. Try again later."
     )

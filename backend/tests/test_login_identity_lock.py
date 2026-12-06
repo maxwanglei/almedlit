@@ -56,6 +56,8 @@ def test_postgres_login_locks_normalized_identity_before_verifying(monkeypatch, 
 
 
 def test_postgres_login_audits_throttled_attempt_and_commits_before_raising(monkeypatch):
+    from al_medlit.core.config import settings
+
     events = []
 
     class Session:
@@ -74,11 +76,9 @@ def test_postgres_login_audits_throttled_attempt_and_commits_before_raising(monk
         def flush(self):
             events.append(("flush",))
 
-    def raise_throttled(*_args):
-        raise service.RateLimitedError("Too many failed attempts")
-
+    monkeypatch.setattr(settings, "login_failure_threshold", 2)
     monkeypatch.setattr(service, "authenticate_user", lambda *_a: None)
-    monkeypatch.setattr(service, "_assert_failed_login_not_throttled", raise_throttled)
+    monkeypatch.setattr(service, "_recent_login_failure_count", lambda *_a: 2)
     monkeypatch.setattr(
         service,
         "record_login_throttled",
