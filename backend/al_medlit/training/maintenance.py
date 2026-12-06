@@ -19,6 +19,7 @@ def _run_eager_schedules(stop_requested: Event) -> None:
 
     already_running = {
         "al_medlit.training.reconcile_training_runs",
+        "al_medlit.workflow.reconcile_feedback_scoring",
         "al_medlit.storage.reclaim_orphaned_objects",
     }
     schedules = {

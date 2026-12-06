@@ -141,3 +141,56 @@ def test_shutdown_after_lock_stops_before_training_mutation(db, monkeypatch, sta
     db.expire_all()
     assert db.get(models.TrainingRun, scope.run.id).status == status
     assert db.get(ArtifactStorageReservation, scope.run.artifact_reservation_id).status == "active"
+
+
+def test_eager_scheduled_maintenance_skips_tasks_already_run_by_loops(monkeypatch):
+    from al_medlit.celery_app import app
+    from al_medlit.training import tasks  # noqa: F401
+
+    executed: list[str] = []
+
+    class FakeStopEvent:
+        def __init__(self) -> None:
+            self._ticks = 0
+            self._stopped = False
+
+        def wait(self, _timeout: float) -> bool:
+            self._ticks += 1
+            if self._ticks > 2:
+                self._stopped = True
+                return True
+            return False
+
+        def is_set(self) -> bool:
+            return self._stopped
+
+    monkeypatch.setattr(
+        app.conf,
+        "beat_schedule",
+        {
+            key: {**value, "schedule": 0.0}
+            for key, value in app.conf.beat_schedule.items()
+        },
+    )
+    for name in (
+        "al_medlit.inference.cleanup_remote_jobs",
+        "al_medlit.training.reconcile_training_runs",
+        "al_medlit.workflow.reconcile_feedback_scoring",
+        "al_medlit.model_artifacts.garbage_collect",
+        "al_medlit.model_artifacts.expire_reservations",
+        "al_medlit.storage.reclaim_orphaned_objects",
+    ):
+        monkeypatch.setattr(
+            app.tasks[name],
+            "run",
+            lambda task_name=name: executed.append(task_name),
+        )
+
+    maintenance._run_eager_schedules(FakeStopEvent())
+
+    assert "al_medlit.workflow.reconcile_feedback_scoring" not in executed
+    assert "al_medlit.training.reconcile_training_runs" not in executed
+    assert "al_medlit.storage.reclaim_orphaned_objects" not in executed
+    assert "al_medlit.inference.cleanup_remote_jobs" in executed
+    assert "al_medlit.model_artifacts.garbage_collect" in executed
+    assert "al_medlit.model_artifacts.expire_reservations" in executed

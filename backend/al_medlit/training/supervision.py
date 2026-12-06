@@ -194,7 +194,81 @@ def _session_operation(operation):
         engine.dispose()
 
 
+def _terminate_self_process_group(grace_seconds: float) -> None:
+    """Terminate compute and any descendants when its supervisor dies."""
+
+    pid = os.getpid()
+    pgrp = os.getpgrp()
+    signal_target = (
+        (lambda sig: os.killpg(pgrp, sig))
+        if pgrp == pid
+        else (lambda sig: os.kill(pid, sig))
+    )
+    try:
+        signal_target(signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    time.sleep(max(0.0, grace_seconds))
+    try:
+        signal_target(signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    os._exit(128 + signal.SIGKILL)
+
+
+def _watch_parent_pipe(parent_fd: int, *, grace_seconds: float) -> None:
+    """Monitor the supervisor death pipe and kill compute if EOF arrives."""
+
+    os.set_inheritable(parent_fd, False)
+
+    def watch() -> None:
+        try:
+            while True:
+                try:
+                    data = os.read(parent_fd, 1)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+        finally:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+        _terminate_self_process_group(grace_seconds)
+
+    threading.Thread(
+        target=watch,
+        daemon=True,
+        name="compute-parent-watchdog",
+    ).start()
+
+
+def _is_training_run_queued(training_run_id: int) -> bool:
+    """Check whether the run is still queued before waiting on .accelerator.lock."""
+
+    from al_medlit.workflow.models import TrainingRun
+
+    def check(db):
+        status = (
+            db.query(TrainingRun.status)
+            .filter(TrainingRun.id == training_run_id)
+            .scalar()
+        )
+        return status == "queued"
+
+    return _database_result(lambda: _session_operation(check))
+
+
 def supervise_training_run(training_run_id: int, *, parent_fd: int) -> int:
+    if not _is_training_run_queued(training_run_id):
+        return training_run_id
     slot = _acquire_process_accelerator_slot(parent_fd=parent_fd)
     try:
         return _supervise_training_run(
@@ -228,21 +302,30 @@ def _supervise_training_run(
         return training_run_id
     process = None
     outcome = None
+    death_read_fd, death_write_fd = os.pipe()
     try:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "al_medlit.training.supervision",
-                "compute",
-                str(training_run_id),
-                token,
-                *([] if accelerator_slot is None else [str(accelerator_slot)]),
-            ],
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            pass_fds=(() if accelerator_slot is None else (accelerator_slot,)),
-        )
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "al_medlit.training.supervision",
+                    "compute",
+                    str(training_run_id),
+                    token,
+                    *([] if accelerator_slot is None else [str(accelerator_slot)]),
+                    f"--parent-fd={death_read_fd}",
+                ],
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                pass_fds=(
+                    (death_read_fd,)
+                    if accelerator_slot is None
+                    else (accelerator_slot, death_read_fd)
+                ),
+            )
+        finally:
+            os.close(death_read_fd)
         outcome = _watch_process(
             process,
             parent_fd=parent_fd,
@@ -275,8 +358,11 @@ def _supervise_training_run(
             logger.exception("Could not persist training run %s failure", training_run_id)
         raise
     finally:
-        if process is not None and process.poll() is None:
-            _terminate_process_group(process, settings.training_termination_grace_seconds)
+        try:
+            if process is not None and process.poll() is None:
+                _terminate_process_group(process, settings.training_termination_grace_seconds)
+        finally:
+            os.close(death_write_fd)
     return training_run_id
 
 
@@ -302,6 +388,21 @@ def run_supervised_training(training_run_id: int) -> int:
     return training_run_id
 
 
+def _parse_compute_arguments(arguments: list[str]) -> tuple[str, int | None, int | None]:
+    parent_fd: int | None = None
+    positional: list[str] = []
+    for argument in arguments:
+        if argument.startswith("--parent-fd="):
+            parent_fd = int(argument.split("=", 1)[1])
+        else:
+            positional.append(argument)
+    if not positional:
+        raise ValueError("Compute supervision requires an execution token")
+    execution_token = positional[0]
+    accelerator_slot = int(positional[1]) if len(positional) > 1 else None
+    return execution_token, accelerator_slot, parent_fd
+
+
 def main() -> None:
     mode, run_id, *arguments = sys.argv[1:]
     if mode == "supervise":
@@ -315,8 +416,16 @@ def main() -> None:
     elif mode == "compute":
         global _compute_accelerator_slot
 
+        execution_token, accelerator_slot, parent_fd = _parse_compute_arguments(arguments)
+        if parent_fd is not None:
+            _watch_parent_pipe(
+                parent_fd,
+                grace_seconds=settings.training_termination_grace_seconds,
+            )
         _compute_accelerator_slot = (
-            int(arguments[1]) if len(arguments) > 1 else _acquire_process_accelerator_slot()
+            accelerator_slot
+            if accelerator_slot is not None
+            else _acquire_process_accelerator_slot()
         )
         if _compute_accelerator_slot is not None:
             os.fstat(_compute_accelerator_slot)
@@ -330,7 +439,7 @@ def main() -> None:
                 db,
                 get_object_storage(),
                 training_run_id=int(run_id),
-                execution_token=arguments[0],
+                execution_token=execution_token,
             )
     else:
         raise ValueError("Unknown training supervision mode")

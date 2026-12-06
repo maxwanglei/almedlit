@@ -238,3 +238,190 @@ def test_watchdog_reaps_compute_that_exits_immediately_on_sigterm():
         os.close(read_fd)
         os.close(write_fd)
         _stop(process)
+
+
+@pytest.mark.parametrize("status", ["running", "succeeded", "cancelled"])
+def test_duplicate_delivery_exits_without_blocking_on_accelerator_lock(
+    tmp_path, monkeypatch, status
+):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from test_training_run_execution import MemoryObjectStorage, _training_run_fixture
+
+    from al_medlit.core.database import Base, register_models
+
+    monkeypatch.setenv("AL_MEDLIT_WORKER_IMAGE_DIGEST", "a" * 64)
+    database_url = f"sqlite:///{tmp_path / 'training.db'}"
+    register_models()
+    engine = create_engine(database_url)
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine, autoflush=False) as db:
+            scope = _training_run_fixture(db, storage=MemoryObjectStorage(), suffix=f"dup-{status}")
+            scope.run.status = status
+            db.commit()
+            run_id = scope.run.id
+    finally:
+        engine.dispose()
+
+    holder, holder_marker = _launch(tmp_path, "holder-entered", "peft-accelerator")
+    duplicate = None
+    try:
+        _wait(holder_marker, holder)
+        duplicate = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from al_medlit.training.supervision import supervise_training_run; "
+                f"result = supervise_training_run({run_id}, parent_fd=sys.stdin.fileno()); "
+                f"sys.exit(0 if result == {run_id} else 1)",
+            ],
+            stdin=subprocess.PIPE,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(Path(__file__).parents[1]),
+                "AL_MEDLIT_DATABASE_URL": database_url,
+                "AL_MEDLIT_RUNTIME_PROFILE": "peft-accelerator",
+                "AL_MEDLIT_LOCAL_ATTEMPT_ROOT": str(tmp_path / "shared-attempts"),
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        returncode = duplicate.wait(timeout=5)
+        assert returncode == 0, duplicate.stderr.read()
+        assert holder.poll() is None
+    finally:
+        if duplicate is not None:
+            _stop(duplicate)
+        _stop(holder)
+
+
+@pytest.mark.parametrize("ignore_sigterm", [False, True])
+def test_killing_supervise_terminates_compute_child_via_death_pipe(
+    tmp_path, monkeypatch, ignore_sigterm
+):
+    import fcntl
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from test_training_run_execution import MemoryObjectStorage, _training_run_fixture
+
+    from al_medlit.core.database import Base, register_models
+
+    monkeypatch.setenv("AL_MEDLIT_WORKER_IMAGE_DIGEST", "a" * 64)
+    backend = Path(__file__).parents[1]
+    database_url = f"sqlite:///{tmp_path / 'training.db'}"
+    register_models()
+    engine = create_engine(database_url)
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine, autoflush=False) as db:
+            scope = _training_run_fixture(
+                db,
+                storage=MemoryObjectStorage(),
+                suffix=f"sigkill-{str(ignore_sigterm).lower()}",
+            )
+            run_id = scope.run.id
+    finally:
+        engine.dispose()
+
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        """
+import fcntl, os, pathlib, signal, time
+from test_training_run_execution import FakeTrainer, MemoryObjectStorage
+from al_medlit.training import trainers
+from al_medlit.training.trainers.contracts import TrainerPluginRegistry
+from al_medlit.core import storage
+
+class BlockingTrainer(FakeTrainer):
+    def train(self, **kwargs):
+        if os.environ.get('TRAINING_IGNORE_SIGTERM') == '1':
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        resource = os.environ['TRAINING_TEST_RESOURCE']
+        with open(resource, 'w') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            pathlib.Path(resource + '.supervisor_pid').write_text(str(os.getppid()))
+            pathlib.Path(resource + '.compute_pid').write_text(str(os.getpid()))
+            if os.environ.get('TRAINING_IGNORE_SIGTERM') == '1':
+                if os.fork() == 0:
+                    pathlib.Path(resource + '.ready').touch()
+            else:
+                pathlib.Path(resource + '.ready').touch()
+            while True:
+                time.sleep(0.05)
+
+registry = TrainerPluginRegistry()
+registry.register(BlockingTrainer(
+    key='sklearn_tfidf', recipe_key='tfidf_logistic_regression',
+    runtime_class='classical-cpu', output_name='model.skops'))
+trainers.trainer_plugins = registry
+storage.get_object_storage = MemoryObjectStorage
+"""
+    )
+
+    resource = tmp_path / f"compute-{ignore_sigterm}.lock"
+    output = tmp_path / f"compute-{ignore_sigterm}.log"
+    environment = {
+        **os.environ,
+        "AL_MEDLIT_DATABASE_URL": database_url,
+        "AL_MEDLIT_WORKER_IMAGE_DIGEST": "a" * 64,
+        "AL_MEDLIT_TRAINING_SUPERVISOR_POLL_SECONDS": "0.1",
+        "AL_MEDLIT_TRAINING_TERMINATION_GRACE_SECONDS": "0.1" if ignore_sigterm else "10.0",
+        "TRAINING_TEST_RESOURCE": str(resource),
+        "TRAINING_IGNORE_SIGTERM": "1" if ignore_sigterm else "0",
+        "PYTHONPATH": os.pathsep.join([str(site_dir), str(backend), str(backend / "tests")]),
+    }
+
+    compute_pid = None
+    with output.open("w") as log:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "from al_medlit.training.tasks import execute_training_run_task; "
+                f"execute_training_run_task({run_id})",
+            ],
+            env=environment,
+            cwd=backend,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            _wait(Path(str(resource) + ".ready"), process)
+            supervisor_pid = int(Path(str(resource) + ".supervisor_pid").read_text())
+            compute_pid = int(Path(str(resource) + ".compute_pid").read_text())
+            os.kill(supervisor_pid, signal.SIGKILL)
+            process.wait(timeout=5)
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    with resource.open("a") as handle:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+                    os.kill(compute_pid, 0)
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(
+                            f"Orphaned compute process still holds lock:\n{output.read_text()}"
+                        ) from None
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+                else:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(
+                            f"Orphaned compute process {compute_pid} is still alive"
+                        )
+                    time.sleep(0.05)
+        finally:
+            if compute_pid is not None:
+                try:
+                    os.killpg(compute_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            _stop(process)

@@ -402,3 +402,12 @@ def test_env_example_ships_no_working_datastore_passwords():
     assert "MINIO_ROOT_PASSWORD=\n" in env_example
     assert "POSTGRES_PASSWORD=change-me" not in env_example
     assert "MINIO_ROOT_PASSWORD=change-me" not in env_example
+
+
+def test_celery_config_sets_visibility_timeout_above_max_runtime_and_prefetch_one():
+    from al_medlit.celery_app import celery_app
+
+    assert celery_app.conf.broker_transport_options["visibility_timeout"] >= (
+        settings.training_max_runtime_seconds + 3600
+    )
+    assert celery_app.conf.worker_prefetch_multiplier == 1

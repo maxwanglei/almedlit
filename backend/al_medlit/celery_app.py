@@ -6,11 +6,15 @@ from al_medlit.core.config import settings
 app = Celery("al_medlit")
 app.conf.update(
     broker_connection_retry_on_startup=True,
+    broker_transport_options={
+        "visibility_timeout": settings.training_max_runtime_seconds + 3600,
+    },
     broker_url=settings.celery_broker_url,
     enable_utc=True,
     task_always_eager=settings.celery_task_always_eager,
     task_create_missing_queues=True,
     task_default_queue="control",
+    worker_prefetch_multiplier=1,
     task_queues=tuple(
         Queue(name)
         for name in (
