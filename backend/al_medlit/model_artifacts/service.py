@@ -17,7 +17,11 @@ from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from al_medlit.core.archive import FORBIDDEN_PICKLE_SUFFIXES
+from al_medlit.core.archive import (
+    FORBIDDEN_PICKLE_SUFFIXES,
+    ArchiveExtractionError,
+    validate_archive_member_suffix,
+)
 from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
 from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, StoredObject
@@ -2041,11 +2045,15 @@ def garbage_collect_artifact_blobs(
             reclaimed_bytes=reclaimed_bytes,
         )
     db.flush()
+    if candidate_ids:
+        last_scanned_blob_id = max([*(blob.id for blob in candidates), *candidate_ids])
+    else:
+        last_scanned_blob_id = candidates[-1].id if candidates else None
     return ArtifactGarbageCollectionResult(
         scanned_blob_count=len(candidates),
         deleted_blob_count=deleted,
         reclaimed_bytes=reclaimed,
-        last_scanned_blob_id=candidates[-1].id if candidates else None,
+        last_scanned_blob_id=last_scanned_blob_id,
     )
 
 
@@ -2727,17 +2735,24 @@ def _validate_package_policy(
 ) -> None:
     paths = {item.relative_path for item in prepared}
     for item in prepared:
-        suffix = PurePosixPath(item.relative_path).suffix.lower()
-        if suffix in _FORBIDDEN_SUFFIXES:
+        member_path = PurePosixPath(item.relative_path)
+        suffix = member_path.suffix.lower()
+        name = member_path.name.lower()
+        try:
+            validate_archive_member_suffix(
+                item.relative_path,
+                forbidden_suffixes=_FORBIDDEN_SUFFIXES,
+            )
+        except ArchiveExtractionError as exc:
             raise ValidationError(
                 f"Executable or unsafe package file is forbidden: {item.relative_path}"
-            )
-        if suffix == ".joblib" and not (
+            ) from exc
+        if ".joblib" in {suffix, name} and not (
             data.package_format == "joblib-internal"
             and data.loader_policy == "isolated_internal"
         ):
             raise ValidationError("Joblib files require the isolated internal loader policy")
-        if suffix == ".zip" and data.package_format != "legacy_zip":
+        if ".zip" in {suffix, name} and data.package_format != "legacy_zip":
             raise ValidationError("ZIP files are accepted only as legacy unverified packages")
     if data.package_format == "legacy_zip" and (
         len(prepared) != 1 or not prepared[0].relative_path.endswith(".zip")

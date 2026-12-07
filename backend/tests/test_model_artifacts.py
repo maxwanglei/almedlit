@@ -264,6 +264,33 @@ def test_manifest_path_format_and_hash_validation(db, object_storage, upload, me
     assert db.query(ArtifactPackage).count() == 0
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "message"),
+    [
+        (".pkl", "unsafe"),
+        ("nested/.pt", "unsafe"),
+        (".py", "unsafe"),
+        (".sh", "unsafe"),
+        ("nested/.SH", "unsafe"),
+        (".joblib", "Joblib"),
+        (".zip", "ZIP"),
+    ],
+)
+def test_package_policy_rejects_unsafe_dotfiles(db, object_storage, relative_path, message):
+    suffix = hashlib.md5(relative_path.encode()).hexdigest()
+    user, _workspace, project = _workspace_project(db, suffix=suffix)
+    with pytest.raises(ValidationError, match=message):
+        publish_artifact_package(
+            db,
+            object_storage,
+            project_id=project.id,
+            data=_neural_spec(),
+            files=[*_neural_files(), PackageFileUpload(relative_path, b"x")],
+            actor_user_id=user.id,
+        )
+    assert db.query(ArtifactPackage).count() == 0
+
+
 def test_peft_adapter_requires_and_records_immutable_base_reference(db, object_storage):
     user, _workspace, project = _workspace_project(db, suffix="peft")
     base = publish_artifact_package(
@@ -951,6 +978,154 @@ def test_garbage_collect_task_real_db_continues_past_partial_batch_and_caps_iter
     capped = training_tasks.garbage_collect_artifact_blobs_task(limit=10)
     assert calls == 5
     assert capped["scanned_blob_count"] == 5
+
+
+def test_garbage_collect_artifact_blobs_advances_cursor_past_empty_or_partial_skip_locked_batch(
+    db,
+    object_storage,
+    monkeypatch,
+):
+    from al_medlit.model_artifacts import quota as artifact_quota
+
+    user, workspace, _project = _workspace_project(db, suffix="gc-empty-skip-locked")
+    blobs = []
+    for idx in range(6):
+        payload = f"skip-locked-cursor-blob-{idx}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        key = f"workspaces/{workspace.id}/artifact-blobs/sha256/{digest[:2]}/{digest}"
+        object_storage.put_bytes(key, payload)
+        blob = ArtifactBlob(
+            workspace_id=workspace.id,
+            checksum_sha256=digest,
+            size_bytes=len(payload),
+            content_type="application/octet-stream",
+            storage_key=key,
+            status="ready",
+            created_by_user_id=user.id,
+        )
+        db.add(blob)
+        blobs.append(blob)
+    db.commit()
+
+    original_lock_quota = artifact_quota.lock_workspace_artifact_quota
+    step = 0
+
+    def simulate_concurrent_skip_locked(session, *, workspace_id):
+        nonlocal step
+        result = original_lock_quota(session, workspace_id=workspace_id)
+        step += 1
+        if step == 1:
+            # All 3 candidate_ids in global batch 1 become unavailable before skip-locked.
+            session.query(ArtifactBlob).filter(
+                ArtifactBlob.id.in_([blobs[0].id, blobs[1].id, blobs[2].id])
+            ).update({ArtifactBlob.status: "purged"}, synchronize_session=False)
+            session.flush()
+        elif step == 2:
+            # Trailing row in global batch 2 is skipped while earlier rows are scanned.
+            session.query(ArtifactBlob).filter(ArtifactBlob.id == blobs[5].id).update(
+                {ArtifactBlob.status: "purged"}, synchronize_session=False
+            )
+            session.flush()
+        return result
+
+    monkeypatch.setattr(
+        artifact_quota, "lock_workspace_artifact_quota", simulate_concurrent_skip_locked
+    )
+
+    batch1 = garbage_collect_artifact_blobs(db, object_storage, limit=3, after_blob_id=0)
+    db.commit()
+    assert batch1.scanned_blob_count == 0
+    assert batch1.deleted_blob_count == 0
+    assert batch1.last_scanned_blob_id == blobs[2].id
+
+    batch2 = garbage_collect_artifact_blobs(
+        db, object_storage, limit=3, after_blob_id=batch1.last_scanned_blob_id
+    )
+    db.commit()
+    assert batch2.scanned_blob_count == 2
+    assert batch2.deleted_blob_count == 2
+    assert batch2.last_scanned_blob_id == blobs[5].id
+
+    # Empty global scan (no candidate_ids) and empty workspace scan both return None.
+    empty_global = garbage_collect_artifact_blobs(
+        db, object_storage, limit=3, after_blob_id=batch2.last_scanned_blob_id
+    )
+    assert empty_global.last_scanned_blob_id is None
+    empty_workspace = garbage_collect_artifact_blobs(
+        db, object_storage, workspace_id=workspace.id, limit=3, after_blob_id=0
+    )
+    assert empty_workspace.last_scanned_blob_id is None
+
+
+def test_garbage_collect_task_advances_past_empty_skip_locked_first_batch(
+    db,
+    testing_session_factory,
+    object_storage,
+    monkeypatch,
+):
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.model_artifacts import service as artifact_service
+    from al_medlit.training import tasks as training_tasks
+
+    user, workspace, _project = _workspace_project(db, suffix="gc-task-empty-first")
+    blobs = []
+    for idx in range(5):
+        payload = f"orphan-empty-batch-blob-{idx}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        key = f"workspaces/{workspace.id}/artifact-blobs/sha256/{digest[:2]}/{digest}"
+        object_storage.put_bytes(key, payload)
+        blob = ArtifactBlob(
+            workspace_id=workspace.id,
+            checksum_sha256=digest,
+            size_bytes=len(payload),
+            content_type="application/octet-stream",
+            storage_key=key,
+            status="ready",
+            created_by_user_id=user.id,
+        )
+        db.add(blob)
+        blobs.append(blob)
+    db.commit()
+    blob_ids = [blob.id for blob in blobs]
+    blob_keys = [blob.storage_key for blob in blobs]
+
+    monkeypatch.setattr(training_tasks, "SessionLocal", testing_session_factory)
+    monkeypatch.setattr(training_tasks, "get_object_storage", lambda: object_storage)
+    monkeypatch.setattr(
+        artifact_service,
+        "sweep_unregistered_artifact_objects",
+        lambda *_args, **_kwargs: 0,
+    )
+
+    original_lock_quota = artifact_quota.lock_workspace_artifact_quota
+    flipped = False
+
+    def flip_entire_first_batch_once(session, *, workspace_id):
+        nonlocal flipped
+        result = original_lock_quota(session, workspace_id=workspace_id)
+        if not flipped:
+            flipped = True
+            session.query(ArtifactBlob).filter(
+                ArtifactBlob.id.in_(blob_ids[:3])
+            ).update({ArtifactBlob.status: "purged"}, synchronize_session=False)
+            session.flush()
+        return result
+
+    monkeypatch.setattr(
+        artifact_quota, "lock_workspace_artifact_quota", flip_entire_first_batch_once
+    )
+
+    summary = training_tasks.garbage_collect_artifact_blobs_task(limit=3)
+    assert summary["scanned_blob_count"] == 2
+    assert summary["deleted_blob_count"] == 2
+    db.expire_all()
+    remaining_ids = {
+        blob.id for blob in db.query(ArtifactBlob).filter(ArtifactBlob.status == "ready").all()
+    }
+    assert remaining_ids == set()
+    for later_key in blob_keys[3:]:
+        with pytest.raises(ObjectNotFoundError):
+            object_storage.get_bytes(later_key)
 
 
 class _StorageAdapter:

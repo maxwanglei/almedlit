@@ -1903,3 +1903,134 @@ def test_label_color_rejects_css_injection_vectors(client, db, malicious_color: 
         headers=headers.owner_a,
     )
     assert update_resp.status_code == 422
+
+
+def test_legacy_persisted_label_colors_coerce_on_read_without_weakening_writes(client, db):
+    from al_medlit.project.models import Project, ProjectTask
+    from al_medlit.project.schemas import LabelDef, LabelSet, ProjectRead
+
+    headers, resources = _create_tenant_fixture(db)
+    project = db.get(Project, resources.project_a_id)
+    task = db.get(ProjectTask, resources.task_a_id)
+    assert project is not None and task is not None
+
+    legacy_labels = [
+        {"name": "EmptyColor", "color": ""},
+        {"name": "VarColor", "color": "var(--accent)"},
+        {"name": "UrlColor", "color": "url(https://evil.example/x)"},
+        {"name": "ValidHex", "color": "#2563eb"},
+    ]
+    project.annotation_schema = {"labels": {"entity": legacy_labels}}
+    task.labels = [
+        {"name": "EmptyColor", "color": ""},
+        {"name": "VarColor", "color": "var(--accent)"},
+        {"name": "UrlColor", "color": "url(https://evil.example/x)"},
+        {"name": "ValidNamed", "color": "crimson"},
+    ]
+    legacy_list_project = Project(
+        workspace_id=resources.workspace_a_id,
+        name="legacy-list-schema-project",
+        annotation_schema={
+            "annotation_types": ["entity"],
+            "labels": [{"name": "ListVarColor", "color": "var(--accent)"}],
+        },
+        settings={},
+    )
+    db.add(legacy_list_project)
+    db.commit()
+
+    expected_schema_colors = ["#888888", "#888888", "#888888", "#2563eb"]
+    expected_task_colors = ["#888888", "#888888", "#888888", "crimson"]
+
+    list_resp = client.get("/api/projects", headers=headers.owner_a)
+    assert list_resp.status_code == 200, list_resp.text
+    projects_by_id = {item["id"]: item for item in list_resp.json()}
+    listed_schema = projects_by_id[project.id]["annotation_schema"]["labels"]["entity"]
+    assert [item["color"] for item in listed_schema] == expected_schema_colors
+    assert [
+        item["color"] for item in projects_by_id[project.id]["tasks"][0]["labels"]
+    ] == expected_task_colors
+    assert [
+        item["color"]
+        for item in projects_by_id[legacy_list_project.id]["annotation_schema"]["labels"]["entity"]
+    ] == ["#888888"]
+
+    my_work_resp = client.get(
+        "/api/projects/my-work",
+        params={"workspace_id": resources.workspace_a_id},
+        headers=headers.member_a,
+    )
+    assert my_work_resp.status_code == 200, my_work_resp.text
+    assert len(my_work_resp.json()) == 1
+    assert [
+        item["color"] for item in my_work_resp.json()[0]["annotation_schema"]["labels"]["entity"]
+    ] == expected_schema_colors
+    assert [
+        item["color"] for item in my_work_resp.json()[0]["tasks"][0]["labels"]
+    ] == expected_task_colors
+
+    get_resp = client.get(f"/api/projects/{project.id}", headers=headers.owner_a)
+    assert get_resp.status_code == 200, get_resp.text
+    assert [
+        item["color"] for item in get_resp.json()["annotation_schema"]["labels"]["entity"]
+    ] == expected_schema_colors
+    assert [item["color"] for item in get_resp.json()["tasks"][0]["labels"]] == expected_task_colors
+
+    tasks_resp = client.get(f"/api/projects/{project.id}/tasks", headers=headers.owner_a)
+    assert tasks_resp.status_code == 200, tasks_resp.text
+    assert [item["color"] for item in tasks_resp.json()[0]["labels"]] == expected_task_colors
+
+    # Model-instance inputs (e.g. LabelSet / LabelDef) also validate and coerce cleanly.
+    revalidated = ProjectRead.model_validate(
+        {
+            **get_resp.json(),
+            "annotation_schema": LabelSet.model_construct(
+                labels={
+                    "entity": [
+                        LabelDef.model_construct(name="LegacyModel", color="var(--accent)"),
+                        LabelDef(name="Safe", color="crimson"),
+                    ]
+                }
+            ),
+        }
+    )
+    assert [label.color for label in revalidated.annotation_schema.labels["entity"]] == [
+        "#888888",
+        "crimson",
+    ]
+
+    # Writes remain strict.
+    for bad_color in ("", "var(--accent)", "url(https://evil.example/x)"):
+        assert (
+            client.post(
+                "/api/projects",
+                json={
+                    "workspace_id": resources.workspace_a_id,
+                    "name": f"strict-create-{bad_color}",
+                    "annotation_schema": {
+                        "labels": {"entity": [{"name": "Bad", "color": bad_color}]}
+                    },
+                },
+                headers=headers.owner_a,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/projects/{project.id}/tasks",
+                json={
+                    "annotation_type": "sentence_label",
+                    "labels": [{"name": "Bad", "color": bad_color}],
+                },
+                headers=headers.owner_a,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.patch(
+                f"/api/projects/{project.id}/tasks/{task.id}",
+                json={"labels": [{"name": "Bad", "color": bad_color}]},
+                headers=headers.owner_a,
+            ).status_code
+            == 422
+        )

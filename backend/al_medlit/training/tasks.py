@@ -190,8 +190,7 @@ def garbage_collect_artifact_blobs_task(
             deleted += result.deleted_blob_count
             reclaimed += result.reclaimed_bytes
             if (
-                result.scanned_blob_count == 0
-                or result.last_scanned_blob_id is None
+                result.last_scanned_blob_id is None
                 or result.last_scanned_blob_id <= after_blob_id
             ):
                 break

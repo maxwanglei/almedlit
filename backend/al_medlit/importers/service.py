@@ -76,31 +76,37 @@ class FetchedImport:
     fulltext: dict[str, JATSBody]
 
 
+_PMID_QUERY_BATCH_SIZE = 500
+
+
 def project_documents_by_pmid(
     db: Session, project_id: int, pmids: list[str],
 ) -> dict[str, ProjectPaper]:
     if not pmids:
         return {}
-    rows = db.execute(
-        select(
-            Document.external_id,
-            Document.id,
-            Document.title,
-            Document.source,
-            Document.metadata_["journal"].as_string(),
-            Document.metadata_["year"].as_string(),
-            Document.metadata_["pmcid"].as_string(),
+    unique_pmids = list(dict.fromkeys(pmids))
+    existing: dict[str, ProjectPaper] = {}
+    for offset in range(0, len(unique_pmids), _PMID_QUERY_BATCH_SIZE):
+        batch = unique_pmids[offset : offset + _PMID_QUERY_BATCH_SIZE]
+        rows = db.execute(
+            select(
+                Document.external_id,
+                Document.id,
+                Document.title,
+                Document.source,
+                Document.metadata_["journal"].as_string(),
+                Document.metadata_["year"].as_string(),
+                Document.metadata_["pmcid"].as_string(),
+            )
+            .where(Document.project_id == project_id, Document.external_id.in_(batch))
+            .order_by(Document.id)
         )
-        .where(Document.project_id == project_id, Document.external_id.in_(pmids))
-        .order_by(Document.id)
-    )
-    return {
-        pmid: ProjectPaper(
-            id=document_id, title=title or "", source=source,
-            journal=str(journal or ""), year=str(year or ""), pmcid=pmcid,
-        )
-        for pmid, document_id, title, source, journal, year, pmcid in rows
-    }
+        for pmid, document_id, title, source, journal, year, pmcid in rows:
+            existing[pmid] = ProjectPaper(
+                id=document_id, title=title or "", source=source,
+                journal=str(journal or ""), year=str(year or ""), pmcid=pmcid,
+            )
+    return existing
 
 
 def fetch_import(

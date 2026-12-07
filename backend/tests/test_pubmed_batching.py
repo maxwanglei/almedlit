@@ -1,5 +1,7 @@
 """Regression coverage for imports larger than NCBI's per-request ID limit."""
 
+import sqlite3
+
 import httpx
 import pytest
 
@@ -7,6 +9,7 @@ from al_medlit.core.config import settings
 from al_medlit.corpus.models import Document
 from al_medlit.importers import pubmed
 from al_medlit.importers import service as importer_service
+from al_medlit.importers.schemas import MAX_PMIDS_PER_REQUEST
 from al_medlit.project.models import Project
 from al_medlit.workspace import service as workspace_service
 
@@ -327,3 +330,53 @@ def test_batch_import_handles_concurrent_duplicate_pmid_per_item(
     assert (
         db.query(Document).filter_by(project_id=project.id).count() == 3
     )
+
+
+def test_project_documents_by_pmid_chunks_1000_pmids_under_sqlite_variable_limit(db):
+    workspace = workspace_service.ensure_default_workspace(db)
+    project = Project(name="pubmed-chunked-lookup", workspace_id=workspace.id)
+    db.add(project)
+    db.flush()
+
+    pmids = _pmids(MAX_PMIDS_PER_REQUEST)
+    assert len(pmids) == 1000
+    expected_indices = (0, 499, 500, 999)
+    seeded_docs: dict[str, Document] = {}
+    for index in expected_indices:
+        pmid = pmids[index]
+        doc = Document(
+            project_id=project.id,
+            external_id=pmid,
+            title=f"Existing Paper {pmid}",
+            text=f"Body for {pmid}",
+            source="pmc" if index % 2 == 0 else "pubmed_abstract",
+            metadata_={
+                "journal": f"Journal {index}",
+                "year": "2026",
+                "pmcid": f"PMC{pmid}" if index % 2 == 0 else None,
+            },
+        )
+        db.add(doc)
+        seeded_docs[pmid] = doc
+    db.commit()
+
+    raw_conn = db.connection().connection.driver_connection
+    previous_limit = raw_conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    raw_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    try:
+        found = importer_service.project_documents_by_pmid(db, project.id, pmids)
+    finally:
+        raw_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit)
+
+    assert set(found) == set(seeded_docs)
+    for index in expected_indices:
+        pmid = pmids[index]
+        doc = seeded_docs[pmid]
+        assert found[pmid] == importer_service.ProjectPaper(
+            id=doc.id,
+            title=doc.title,
+            source=doc.source,
+            journal=f"Journal {index}",
+            year="2026",
+            pmcid=f"PMC{pmid}" if index % 2 == 0 else None,
+        )

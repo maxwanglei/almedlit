@@ -108,6 +108,61 @@ class LabelSet(BaseModel):
         return self
 
 
+_DEFAULT_LABEL_COLOR = "#888888"
+
+
+def _coerce_legacy_label_color(value: Any) -> str:
+    """Coerce non-conforming persisted label colors to neutral gray on read."""
+    if not isinstance(value, str):
+        return _DEFAULT_LABEL_COLOR
+    try:
+        return LabelDef.validate_color(value)
+    except ValueError:
+        return _DEFAULT_LABEL_COLOR
+
+
+def _sanitize_legacy_label_item(item: Any) -> Any:
+    if isinstance(item, LabelDef):
+        coerced = _coerce_legacy_label_color(item.color)
+        if coerced == item.color:
+            return item
+        return item.model_copy(update={"color": coerced})
+    if isinstance(item, dict) and "color" in item:
+        coerced = _coerce_legacy_label_color(item["color"])
+        if coerced == item["color"]:
+            return item
+        return {**item, "color": coerced}
+    return item
+
+
+def _sanitize_legacy_label_list(value: Any) -> Any:
+    if not isinstance(value, list):
+        return value
+    return [_sanitize_legacy_label_item(item) for item in value]
+
+
+def _sanitize_legacy_annotation_schema(value: Any) -> Any:
+    """Sanitize legacy label colors across dict, LabelSet, and legacy list shapes."""
+    if isinstance(value, LabelSet):
+        sanitized_labels = {
+            key: _sanitize_legacy_label_list(items)
+            for key, items in value.labels.items()
+        }
+        return value.model_copy(update={"labels": sanitized_labels})
+    if not isinstance(value, dict):
+        return value
+    labels = value.get("labels")
+    if isinstance(labels, list):
+        return {**value, "labels": _sanitize_legacy_label_list(labels)}
+    if isinstance(labels, dict):
+        sanitized_labels = {
+            key: _sanitize_legacy_label_list(items)
+            for key, items in labels.items()
+        }
+        return {**value, "labels": sanitized_labels}
+    return value
+
+
 class RelationConstraint(BaseModel):
     head: list[str] = Field(default_factory=list)
     tail: list[str] = Field(default_factory=list)
@@ -247,6 +302,11 @@ class ProjectTaskRead(ProjectTaskBase):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("labels", mode="before")
+    @classmethod
+    def sanitize_legacy_label_colors(cls, value: Any) -> Any:
+        return _sanitize_legacy_label_list(value)
+
 
 class TaskAssignmentBase(BaseModel):
     task_id: int
@@ -375,3 +435,8 @@ class ProjectRead(ProjectBase):
     workflow_round_count: int = 0
 
     model_config = {"from_attributes": True}
+
+    @field_validator("annotation_schema", mode="before")
+    @classmethod
+    def sanitize_legacy_annotation_schema_colors(cls, value: Any) -> Any:
+        return _sanitize_legacy_annotation_schema(value)
