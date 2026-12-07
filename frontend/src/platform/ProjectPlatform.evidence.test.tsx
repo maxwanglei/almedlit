@@ -175,10 +175,11 @@ describe("live evidence setup", () => {
       <ProjectPlatform
         {...props}
         pathname="/projects/7/data"
-        search="?tab=training&taskVersionId=12"
+        search="?tab=training&flow=import&taskVersionId=12"
         data={sourceData}
       />,
     );
+    expect(screen.queryByRole("heading", { name: "Source dataset setup" })).toBeNull();
     expect(screen.queryByText(/Choose a source collection below/)).toBeNull();
 
     rerender(

@@ -108,7 +108,7 @@ describe("ModuleSwitcher", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
-  it("cleans up scroll lock, key listeners, and animation frame when modules disappear", () => {
+  it("cleans up scroll lock, key listeners, and animation frame when modules disappear or switching to desktop", () => {
     const cancelSpy = vi.spyOn(window, "cancelAnimationFrame");
     const { rerender } = render(
       <ModuleSwitcher
@@ -118,6 +118,31 @@ describe("ModuleSwitcher", () => {
         onNavigate={vi.fn()}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: "Open navigation menu" }));
+    expect(document.body.style.overflow).toBe("hidden");
+
+    rerender(
+      <ModuleSwitcher
+        presentation="desktop"
+        modules={modules}
+        currentModuleId="my-work"
+        onNavigate={vi.fn()}
+      />,
+    );
+    expect(document.body.style.overflow).toBe("");
+    expect(cancelSpy).toHaveBeenCalled();
+
+    rerender(
+      <ModuleSwitcher
+        presentation="mobile"
+        modules={modules}
+        currentModuleId="my-work"
+        onNavigate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull();
+
+    cancelSpy.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Open navigation menu" }));
     expect(document.body.style.overflow).toBe("hidden");
 

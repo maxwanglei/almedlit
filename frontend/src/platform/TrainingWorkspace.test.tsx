@@ -1521,10 +1521,13 @@ it("ignores late training-only project creation and launch after switching works
 
 it("keeps run detail stable across projects identity changes and finishes cancel busy state alongside evaluation retry", async () => {
   const user = userEvent.setup();
-  mocks.findWorkspaceTrainingRun.mockResolvedValue({
-    ...workspaceRun(151, 7, "Baseline"),
-    status: "running",
-  });
+  const pendingStaleRefresh = deferred<WorkspaceTrainingRun>();
+  mocks.findWorkspaceTrainingRun
+    .mockResolvedValueOnce({
+      ...workspaceRun(151, 7, "Baseline"),
+      status: "running",
+    })
+    .mockReturnValueOnce(pendingStaleRefresh.promise);
   mocks.request
     .mockRejectedValueOnce(new Error("Evaluation service busy"))
     .mockResolvedValueOnce([]);
@@ -1559,4 +1562,14 @@ it("keeps run detail stable across projects identity changes and finishes cancel
   });
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   expect(screen.getByText("Cancelled")).toBeTruthy();
+
+  await act(async () => {
+    pendingStaleRefresh.resolve({
+      ...workspaceRun(151, 7, "Baseline"),
+      status: "running",
+    });
+    await pendingStaleRefresh.promise;
+  });
+  expect(screen.getByText("Cancelled")).toBeTruthy();
+  expect(screen.queryByText("Running")).toBeNull();
 });

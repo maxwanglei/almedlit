@@ -2007,7 +2007,15 @@ function TrainingRunDetail({
         projectsRef.current,
       );
       if (!isCurrentRequest()) return;
-      setRun(result);
+      setRun((current) =>
+        current &&
+        result &&
+        current.id === result.id &&
+        current.status === "cancelled" &&
+        result.status !== "cancelled"
+          ? current
+          : result,
+      );
       setEvaluationError(null);
       if (result) {
         try {
@@ -2069,6 +2077,7 @@ function TrainingRunDetail({
     try {
       const updated = await cancelTrainingRun(run.project_id, targetRunId);
       if (isCurrentCancel()) {
+        loadRequestIdRef.current += 1;
         setRun((current) =>
           current && current.id === targetRunId
             ? { ...current, ...updated }

@@ -743,4 +743,169 @@ describe("RoundWorkbench", () => {
     expect(onRefresh).not.toHaveBeenCalled();
     expect(screen.queryByText(/Stale labels/)).toBeNull();
   });
+
+  it("ignores stale reveal, submit, and close completions after returning A -> B -> A", async () => {
+    const firstRound = {
+      ...round(41, "First assisted"),
+      assistance_policy: "immediate_suggestions" as const,
+      feedback_available: true,
+    };
+    const secondRound = round(42, "Second blind");
+    const alphaRound = round(43, "Alpha blind");
+    const betaRound = round(44, "Beta blind");
+    const firstWork = roundWork(41, "First source");
+    const secondWork = roundWork(42, "Second source");
+    const alphaWork = {
+      ...roundWork(43, "Alpha source"),
+      decisions: [decision(430, 503, "annotation")],
+    };
+    const betaWork = roundWork(44, "Beta source");
+    mocks.loadRoundWork
+      .mockResolvedValueOnce(firstWork)
+      .mockResolvedValueOnce(secondWork)
+      .mockResolvedValueOnce(firstWork)
+      .mockResolvedValueOnce(alphaWork)
+      .mockResolvedValueOnce(betaWork)
+      .mockResolvedValueOnce(alphaWork)
+      .mockResolvedValueOnce(betaWork)
+      .mockResolvedValueOnce(alphaWork);
+
+    const staleReveal = deferred<Awaited<ReturnType<typeof mocks.revealRoundFeedback>>>();
+    const freshReveal = deferred<Awaited<ReturnType<typeof mocks.revealRoundFeedback>>>();
+    mocks.revealRoundFeedback
+      .mockReturnValueOnce(staleReveal.promise)
+      .mockReturnValueOnce(freshReveal.promise);
+    const pendingSubmit = deferred<{ id: number; sequence: number }>();
+    mocks.submitRoundDecisions.mockReturnValue(pendingSubmit.promise);
+    const pendingClose = deferred<RoundWorkRound>();
+    mocks.transitionRound.mockReturnValue(pendingClose.promise);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <RoundWorkbench
+        round={firstRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await waitFor(() => expect(mocks.revealRoundFeedback).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <RoundWorkbench
+        round={secondRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Second source");
+
+    rerender(
+      <RoundWorkbench
+        round={firstRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("First source");
+    await waitFor(() => expect(mocks.revealRoundFeedback).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      staleReveal.resolve({
+        exposure: { id: 701 },
+        candidate: { output: "Stale suggestion", score: 0.9 },
+      });
+      await staleReveal.promise;
+    });
+    expect(screen.queryByRole("region", { name: "Revealed feedback" })).toBeNull();
+
+    rerender(
+      <RoundWorkbench
+        round={alphaRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Alpha source");
+    fireEvent.click(screen.getByRole("button", { name: "Finalize submission" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Finalize submission" }));
+    await waitFor(() => expect(mocks.submitRoundDecisions).toHaveBeenCalledOnce());
+
+    rerender(
+      <RoundWorkbench
+        round={betaRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Beta source");
+
+    rerender(
+      <RoundWorkbench
+        round={alphaRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Alpha source");
+
+    await act(async () => {
+      pendingSubmit.resolve({ id: 609, sequence: 9 });
+      await pendingSubmit.promise;
+    });
+    expect(screen.queryByText("Submission 9 finalized.")).toBeNull();
+    expect(screen.queryByText(/submitted snapshot 9/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close round" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close round" }));
+    await waitFor(() => expect(mocks.transitionRound).toHaveBeenCalledOnce());
+
+    rerender(
+      <RoundWorkbench
+        round={betaRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Beta source");
+
+    rerender(
+      <RoundWorkbench
+        round={alphaRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Alpha source");
+
+    await act(async () => {
+      pendingClose.resolve({ ...alphaRound, status: "closed" });
+      await pendingClose.promise;
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(screen.queryByText("Round closed.")).toBeNull();
+  });
 });
