@@ -1826,3 +1826,80 @@ def test_inference_launch_hides_foreign_compute_profile_as_404(client, db):
                 ),
                 actor_user_id=scope.user.id,
             )
+
+
+@pytest.mark.parametrize(
+    "valid_color",
+    [
+        "#888888",
+        "#111",
+        "#11223344",
+        "crimson",
+        "rgb(37, 99, 235)",
+        "rgba(37, 99, 235, 0.5)",
+        "rgb(37 99 235 / 0.5)",
+        "hsl(217, 91%, 60%)",
+        "hsla(217, 91%, 60%, 0.75)",
+    ],
+)
+def test_label_color_accepts_safe_css_colors(valid_color: str):
+    from al_medlit.project.schemas import LabelDef
+
+    label = LabelDef(name="Support", color=valid_color)
+    assert label.color == valid_color
+
+
+@pytest.mark.parametrize(
+    "malicious_color",
+    [
+        "",
+        "   ",
+        "#12345",
+        "#gggggg",
+        "url(https://evil.example/leak.png)",
+        "#2563eb; background-image: url(https://evil.example/leak.png)",
+        "red; color: blue",
+        "red } body { display: none",
+        "expression(alert(1))",
+        "var(--custom-prop)",
+        "rgb(1, 2, 3)\n; url(x)",
+    ],
+)
+def test_label_color_rejects_css_injection_vectors(client, db, malicious_color: str):
+    from pydantic import ValidationError as PydanticValidationError
+
+    from al_medlit.project.schemas import LabelDef
+
+    with pytest.raises(PydanticValidationError, match="color"):
+        LabelDef(name="Injected", color=malicious_color)
+
+    headers, resources = _create_tenant_fixture(db)
+    project_resp = client.post(
+        "/api/projects",
+        json={
+            "workspace_id": resources.workspace_a_id,
+            "name": "css-injection-project",
+            "annotation_schema": {
+                "labels": {"evidence_block": [{"name": "Bad", "color": malicious_color}]}
+            },
+        },
+        headers=headers.owner_a,
+    )
+    assert project_resp.status_code == 422
+
+    task_resp = client.post(
+        f"/api/projects/{resources.project_a_id}/tasks",
+        json={
+            "annotation_type": "evidence_block",
+            "labels": [{"name": "Bad", "color": malicious_color}],
+        },
+        headers=headers.owner_a,
+    )
+    assert task_resp.status_code == 422
+
+    update_resp = client.patch(
+        f"/api/projects/{resources.project_a_id}/tasks/{resources.task_a_id}",
+        json={"labels": [{"name": "Bad", "color": malicious_color}]},
+        headers=headers.owner_a,
+    )
+    assert update_resp.status_code == 422

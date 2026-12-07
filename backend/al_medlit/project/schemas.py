@@ -1,3 +1,4 @@
+import re
 from typing import Any, Literal
 
 from pydantic import (
@@ -17,6 +18,27 @@ from al_medlit.annotation.types import (
 )
 
 KNOWN_ANNOTATION_TYPES = frozenset(ANNOTATION_TYPE_REGISTRY)
+_HEX_COLOR_RE = re.compile(
+    r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+)
+_NAMED_COLOR_RE = re.compile(r"^[a-zA-Z]{3,32}$")
+_NUM_PCT = r"\d{1,3}(?:\.\d+)?%?"
+_PCT = r"\d{1,3}(?:\.\d+)?%"
+_ALPHA = r"(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+|\d{1,3}(?:\.\d+)?%)"
+_RGB_COLOR_RE = re.compile(
+    rf"^rgba?\([ ]*{_NUM_PCT}[ ]*(?:"
+    rf",[ ]*{_NUM_PCT}[ ]*,[ ]*{_NUM_PCT}(?:[ ]*,[ ]*{_ALPHA})?"
+    rf"|[ ]+{_NUM_PCT}[ ]+{_NUM_PCT}(?:[ ]*/[ ]*{_ALPHA})?"
+    rf")[ ]*\)$",
+    re.IGNORECASE,
+)
+_HSL_COLOR_RE = re.compile(
+    rf"^hsla?\([ ]*-?\d{{1,3}}(?:\.\d+)?(?:deg|rad|grad|turn)?[ ]*(?:"
+    rf",[ ]*{_PCT}[ ]*,[ ]*{_PCT}(?:[ ]*,[ ]*{_ALPHA})?"
+    rf"|[ ]+{_PCT}[ ]+{_PCT}(?:[ ]*/[ ]*{_ALPHA})?"
+    rf")[ ]*\)$",
+    re.IGNORECASE,
+)
 AnnotationValidationMode = Literal["strict", "relaxed"]
 TaskAssignmentStatus = Literal[
     "assigned",
@@ -34,6 +56,25 @@ class LabelDef(BaseModel):
     name: str
     color: str = "#888888"
     description: str | None = None
+
+    @field_validator("color")
+    @classmethod
+    def validate_color(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or any(ch in "\r\n\t\v\f" for ch in cleaned):
+            raise ValueError(
+                "Label color must be a valid hex, rgb/rgba, hsl/hsla, or named CSS color"
+            )
+        if not (
+            _HEX_COLOR_RE.fullmatch(cleaned)
+            or _NAMED_COLOR_RE.fullmatch(cleaned)
+            or _RGB_COLOR_RE.fullmatch(cleaned)
+            or _HSL_COLOR_RE.fullmatch(cleaned)
+        ):
+            raise ValueError(
+                "Label color must be a valid hex, rgb/rgba, hsl/hsla, or named CSS color"
+            )
+        return cleaned
 
 
 class LabelSet(BaseModel):

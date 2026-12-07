@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render as testingRender, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render as testingRender, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import type {
 } from "@/types/api";
 
 import EvidenceBlockCanvas from "./EvidenceBlockCanvas";
+import { useEvidenceBlockStore } from "./evidenceBlockStore";
 import { AccessProvider, createAccessSnapshot } from "@/navigation/AccessContext";
 
 const inferenceAccess = createAccessSnapshot({ workspaceId: 1, workspaceKind: "team", membershipRole: "annotator", effectiveCapabilities: ["annotation", "inference"] });
@@ -341,8 +342,62 @@ function renderCanvas(
   );
 }
 
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function StatefulCanvas({
+  initialAnnotations,
+  onRefresh,
+  setBusy = vi.fn(),
+  setError = vi.fn(),
+  onSaveStatusChange,
+}: {
+  initialAnnotations: Annotation[];
+  onRefresh?: () => Promise<Annotation[]>;
+  setBusy?: (busy: boolean) => void;
+  setError?: (message: string | null) => void;
+  onSaveStatusChange?: (status: "saving" | "saved" | "error") => void;
+}) {
+  const [items, setItems] = useState<Annotation[]>(initialAnnotations);
+  return (
+    <EvidenceBlockCanvas
+      projectId={1}
+      document={DOCUMENT}
+      task={TASK}
+      assignments={[ASSIGNMENT]}
+      annotations={items}
+      annotatorId="alice"
+      busy={false}
+      setBusy={setBusy}
+      setError={setError}
+      onAnnotationsChanged={(upserted, removedIds = []) => {
+        const removed = new Set(removedIds);
+        const upsertedIds = new Set(upserted.map((item) => item.id));
+        setItems((current) => [
+          ...upserted,
+          ...current.filter((item) => !removed.has(item.id) && !upsertedIds.has(item.id)),
+        ]);
+      }}
+      onRefreshAnnotations={async () => {
+        if (onRefresh) {
+          setItems(await onRefresh());
+        }
+      }}
+      onSaveStatusChange={onSaveStatusChange}
+    />
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  useEvidenceBlockStore.getState().reset();
   api.listEvidenceTargets.mockResolvedValue(TARGETS);
   api.listInferenceRuns.mockResolvedValue([]);
   api.listEvidenceCommands.mockResolvedValue([]);
@@ -1016,5 +1071,695 @@ describe("EvidenceBlockCanvas", () => {
     await user.click(screen.getByRole("button", { name: "Discard changes" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(screen.getByLabelText<HTMLTextAreaElement>("Note").value).toBe("Second block");
+  });
+
+  it("uses backgroundColor instead of background shorthand and blocks CSS url() injection on label swatches", async () => {
+    const taskWithMaliciousColor: ProjectTask = {
+      ...TASK,
+      labels: [
+        { name: "support", color: "#4d6e5b", description: "Supporting evidence" },
+        {
+          name: "malicious",
+          color: "url(https://evil.example/leak.png)",
+          description: "Untrusted color",
+        },
+      ],
+    };
+
+    render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={taskWithMaliciousColor}
+        assignments={[ASSIGNMENT]}
+        annotations={[]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={vi.fn()}
+        setError={vi.fn()}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const safeButton = await screen.findByRole("button", { name: "support" });
+    const unsafeButton = screen.getByRole("button", { name: "malicious" });
+    const safeSwatch = safeButton.querySelector("i");
+    const unsafeSwatch = unsafeButton.querySelector("i");
+    expect(safeSwatch).not.toBeNull();
+    expect(unsafeSwatch).not.toBeNull();
+    expect(safeSwatch!.style.backgroundColor).toBe("rgb(77, 110, 91)");
+    expect(safeSwatch!.style.backgroundImage).toBe("");
+    expect(safeSwatch!.getAttribute("style")).toContain("background-color:");
+    expect(unsafeSwatch!.style.backgroundImage).toBe("");
+    expect(unsafeSwatch!.style.background).not.toContain("url(");
+    expect(unsafeSwatch!.getAttribute("style") ?? "").not.toContain("url(");
+  });
+
+  it("cleans up store scope, pending structure loads, and busy state on unmount", async () => {
+    const deferredStructure = createDeferred<DocumentStructureRead>();
+    api.getDocumentStructure.mockReturnValueOnce(deferredStructure.promise);
+    const setBusy = vi.fn();
+    const setError = vi.fn();
+
+    const { unmount } = render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={setBusy}
+        setError={setError}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await waitFor(() => expect(api.getDocumentStructure).toHaveBeenCalledTimes(1));
+    expect(setBusy).toHaveBeenCalledWith(true);
+    act(() => {
+      useEvidenceBlockStore.getState().setSelection(701, 702, 0, 1);
+      useEvidenceBlockStore.getState().selectAnnotation(901);
+    });
+    expect(useEvidenceBlockStore.getState().scope).not.toBeNull();
+
+    setBusy.mockClear();
+    setError.mockClear();
+    unmount();
+
+    expect(setBusy).toHaveBeenCalledWith(false);
+    expect(useEvidenceBlockStore.getState()).toMatchObject({
+      scope: null,
+      selection: null,
+      selectedAnnotationId: null,
+    });
+
+    setBusy.mockClear();
+    await act(async () => {
+      deferredStructure.reject(new Error("Late structure failure"));
+      await Promise.resolve();
+    });
+
+    expect(setError).not.toHaveBeenCalledWith("Late structure failure");
+    expect(setBusy).not.toHaveBeenCalled();
+  });
+
+  it("stops multi-page structure pagination after unmount", async () => {
+    const firstPage = createDeferred<DocumentStructureRead>();
+    api.getDocumentStructure.mockReturnValueOnce(firstPage.promise);
+
+    const { unmount } = renderCanvas();
+    await waitFor(() => expect(api.getDocumentStructure).toHaveBeenCalledTimes(1));
+
+    unmount();
+    await act(async () => {
+      firstPage.resolve({
+        ...STRUCTURE,
+        range: {
+          start_ordinal: 0,
+          end_ordinal: 3,
+          total_sentences: 6,
+          has_more: true,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(api.getDocumentStructure).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets transient state, store scope, and discards pending structure loads when scope resets to null", async () => {
+    const user = userEvent.setup();
+    const setBusy = vi.fn();
+    const setError = vi.fn();
+    const props = {
+      projectId: 1,
+      task: TASK,
+      annotations: [annotation(901)],
+      annotatorId: "alice",
+      busy: false,
+      setBusy,
+      setError,
+      onAnnotationsChanged: vi.fn(),
+      onRefreshAnnotations: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const { rerender } = render(
+      <EvidenceBlockCanvas {...props} document={DOCUMENT} assignments={[ASSIGNMENT]} />,
+    );
+
+    const card = await screen.findByRole("button", { name: /Sentences 1–2/ });
+    await user.click(card);
+    await user.click(within(card.closest("article")!).getByRole("checkbox"));
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Useful");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("true");
+    expect(useEvidenceBlockStore.getState().scope).not.toBeNull();
+
+    rerender(
+      <EvidenceBlockCanvas
+        {...props}
+        document={{ ...DOCUMENT, active_structure_version_id: null }}
+        assignments={[]}
+      />,
+    );
+
+    expect(screen.getByText("Loading sentence structure...")).toBeTruthy();
+    expect(useEvidenceBlockStore.getState()).toMatchObject({
+      scope: null,
+      selection: null,
+      selectedAnnotationId: null,
+    });
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+
+    const pendingStructure = createDeferred<DocumentStructureRead>();
+    api.getDocumentStructure.mockReturnValueOnce(pendingStructure.promise);
+    rerender(
+      <EvidenceBlockCanvas
+        {...props}
+        document={{ ...DOCUMENT, id: 42, active_structure_version_id: 202 }}
+        assignments={[{ ...ASSIGNMENT, document_id: 42, structure_version_id: 202 }]}
+      />,
+    );
+    await waitFor(() => expect(api.getDocumentStructure).toHaveBeenCalledTimes(2));
+
+    setBusy.mockClear();
+    rerender(
+      <EvidenceBlockCanvas
+        {...props}
+        document={{ ...DOCUMENT, id: 42, active_structure_version_id: null }}
+        assignments={[]}
+      />,
+    );
+
+    expect(setBusy).toHaveBeenCalledWith(false);
+    expect(screen.getByText("Loading sentence structure...")).toBeTruthy();
+    expect(useEvidenceBlockStore.getState()).toMatchObject({
+      scope: null,
+      selection: null,
+      selectedAnnotationId: null,
+    });
+
+    await act(async () => {
+      pendingStructure.resolve(STRUCTURE);
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("button", { name: /^Sentence 1,/i })).toBeNull();
+    expect(useEvidenceBlockStore.getState().scope).toBeNull();
+  });
+
+  it("blocks concurrent mutations while a mutate operation is in flight", async () => {
+    const user = userEvent.setup();
+    const deferredCreate = createDeferred<Annotation>();
+    api.createAnnotation.mockReturnValueOnce(deferredCreate.promise);
+    const setBusy = vi.fn();
+
+    render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={setBusy}
+        setError={vi.fn()}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await user.click(await screen.findByRole("button", { name: /^Sentence 1,/i }));
+    const createButton = screen.getByRole<HTMLButtonElement>("button", { name: "Create block" });
+    await user.click(createButton);
+
+    await waitFor(() => expect(api.createAnnotation).toHaveBeenCalledTimes(1));
+    expect(createButton.disabled).toBe(true);
+    fireEvent.click(createButton);
+    const workbench = createButton.closest(".eb-workbench");
+    expect(workbench).not.toBeNull();
+    fireEvent.keyDown(workbench!, { key: "e" });
+
+    expect(api.createAnnotation).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      deferredCreate.resolve(annotation(901));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(setBusy).toHaveBeenLastCalledWith(false));
+  });
+
+  it("ignores stale in-flight mutate completion after unmount or document change", async () => {
+    const user = userEvent.setup();
+    const firstCreate = createDeferred<Annotation>();
+    api.createAnnotation.mockReturnValueOnce(firstCreate.promise);
+    const onAnnotationsChanged = vi.fn();
+    const onSaveStatusChange = vi.fn();
+    const setBusy = vi.fn();
+    const setError = vi.fn();
+
+    const firstRender = render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={setBusy}
+        setError={setError}
+        onAnnotationsChanged={onAnnotationsChanged}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+        onSaveStatusChange={onSaveStatusChange}
+      />,
+    );
+
+    await user.click(await screen.findByRole("button", { name: /^Sentence 1,/i }));
+    await user.click(screen.getByRole("button", { name: "Create block" }));
+    await waitFor(() => expect(api.createAnnotation).toHaveBeenCalledTimes(1));
+
+    setBusy.mockClear();
+    setError.mockClear();
+    onSaveStatusChange.mockClear();
+    api.listEvidenceCommands.mockClear();
+
+    firstRender.unmount();
+    expect(setBusy).toHaveBeenCalledWith(false);
+
+    await act(async () => {
+      firstCreate.resolve(annotation(901));
+      await Promise.resolve();
+    });
+
+    expect(onAnnotationsChanged).not.toHaveBeenCalled();
+    expect(onSaveStatusChange).not.toHaveBeenCalled();
+    expect(setError).not.toHaveBeenCalled();
+    expect(api.listEvidenceCommands).not.toHaveBeenCalled();
+
+    const secondCreate = createDeferred<Annotation>();
+    const doc42Create = annotation(902);
+    api.createAnnotation
+      .mockReturnValueOnce(secondCreate.promise)
+      .mockResolvedValueOnce(doc42Create);
+    onAnnotationsChanged.mockClear();
+    onSaveStatusChange.mockClear();
+    setError.mockClear();
+
+    const props = {
+      projectId: 1,
+      task: TASK,
+      annotations: [],
+      annotatorId: "alice",
+      busy: false,
+      setBusy,
+      setError,
+      onAnnotationsChanged,
+      onRefreshAnnotations: vi.fn().mockResolvedValue(undefined),
+      onSaveStatusChange,
+    };
+    const { rerender } = render(
+      <EvidenceBlockCanvas {...props} document={DOCUMENT} assignments={[ASSIGNMENT]} />,
+    );
+
+    await user.click(await screen.findByRole("button", { name: /^Sentence 1,/i }));
+    await user.click(screen.getByRole("button", { name: "Create block" }));
+    await waitFor(() => expect(api.createAnnotation).toHaveBeenCalledTimes(2));
+
+    onSaveStatusChange.mockClear();
+    setError.mockClear();
+    rerender(
+      <EvidenceBlockCanvas
+        {...props}
+        document={{ ...DOCUMENT, id: 42, active_structure_version_id: 202 }}
+        assignments={[{ ...ASSIGNMENT, document_id: 42, structure_version_id: 202 }]}
+      />,
+    );
+    await waitFor(() =>
+      expect(api.getDocumentStructure).toHaveBeenLastCalledWith(
+        42,
+        expect.objectContaining({ versionId: 202 }),
+      ),
+    );
+    await waitFor(() => expect(setBusy).toHaveBeenLastCalledWith(false));
+    await screen.findByRole("button", { name: /^Sentence 1,/i });
+
+    await act(async () => {
+      secondCreate.resolve(annotation(903));
+      await Promise.resolve();
+    });
+
+    expect(onAnnotationsChanged).not.toHaveBeenCalled();
+    expect(onSaveStatusChange).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /^Sentence 1,/i }));
+    await user.click(screen.getByRole("button", { name: "Create block" }));
+    await waitFor(() => expect(onAnnotationsChanged).toHaveBeenCalledWith([doc42Create]));
+  });
+
+  it("syncs selection, note, labels, and checkedBlockIds after merge", async () => {
+    const user = userEvent.setup();
+    const first: Annotation = {
+      ...annotation(901),
+      end_offset: 15,
+      text_span: "Alpha evidence.",
+      evidence_block: {
+        ...annotation(901).evidence_block!,
+        annotation_id: 901,
+        start_sentence_id: 701,
+        end_sentence_id: 701,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 0,
+        end_offset: 15,
+        labels: ["support"],
+        note: "First",
+      },
+    };
+    const second: Annotation = {
+      ...annotation(902),
+      start_offset: 17,
+      end_offset: 30,
+      text_span: "Beta context.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 702,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 1,
+        start_offset: 17,
+        end_offset: 30,
+        labels: ["support"],
+        note: "Second",
+      },
+    };
+    const third: Annotation = {
+      ...annotation(904),
+      start_offset: 31,
+      end_offset: 44,
+      text_span: "Gamma result.",
+      evidence_block: {
+        ...annotation(904).evidence_block!,
+        annotation_id: 904,
+        start_sentence_id: 703,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 2,
+        end_sentence_ordinal: 2,
+        start_offset: 31,
+        end_offset: 44,
+        labels: [],
+        note: "Third",
+      },
+    };
+    const merged: Annotation = {
+      ...annotation(903),
+      evidence_block: {
+        ...annotation(903).evidence_block!,
+        annotation_id: 903,
+        start_sentence_id: 701,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 1,
+        labels: ["support"],
+        note: "Merged note",
+      },
+    };
+    api.mergeEvidenceBlocks.mockResolvedValueOnce(merged);
+
+    render(<StatefulCanvas initialAnnotations={[first, second, third]} />);
+
+    const firstButton = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const secondButton = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(firstButton);
+    await user.click(within(firstButton.closest("article")!).getByRole("checkbox"));
+    await user.click(within(secondButton.closest("article")!).getByRole("checkbox"));
+
+    const noteInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.clear(noteInput);
+    await user.type(noteInput, "  Merged note  ");
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    await waitFor(() => expect(api.mergeEvidenceBlocks).toHaveBeenCalledTimes(1));
+    await screen.findByRole("button", { name: /Sentences 1–2/ });
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Merged note");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Sentence 2,/i }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Sentence 3,/i }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Merge checked" }).disabled).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: /Sentences 3–3/ }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Third");
+  });
+
+  it("clears selection, note, labels, and deleted checkedBlockIds after delete", async () => {
+    const user = userEvent.setup();
+    api.deleteAnnotation.mockResolvedValueOnce(undefined);
+    const first = annotation(901);
+    const second: Annotation = {
+      ...annotation(902),
+      start_offset: 31,
+      end_offset: 44,
+      text_span: "Gamma result.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 703,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 2,
+        end_sentence_ordinal: 2,
+        start_offset: 31,
+        end_offset: 44,
+        labels: [],
+        note: "Keep",
+      },
+    };
+
+    render(<StatefulCanvas initialAnnotations={[first, second]} />);
+
+    const firstButton = await screen.findByRole("button", { name: /Sentences 1–2/ });
+    await user.click(firstButton);
+    await user.click(within(firstButton.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => expect(api.deleteAnnotation).toHaveBeenCalledWith(901, 1));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Sentences 1–2/ })).toBeNull());
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Sentence 2,/i }).getAttribute("aria-pressed")).toBe("false");
+
+    const secondButton = screen.getByRole("button", { name: /Sentences 3–3/ });
+    await user.click(within(secondButton.closest("article")!).getByRole("checkbox"));
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Merge checked" }).disabled).toBe(true);
+  });
+
+  it("syncs selection, note, labels, and removes stale checkedBlockIds after split", async () => {
+    const user = userEvent.setup();
+    const whole: Annotation = {
+      ...annotation(901),
+      end_offset: DOCUMENT.text.length,
+      text_span: DOCUMENT.text,
+      evidence_block: {
+        ...annotation(901).evidence_block!,
+        annotation_id: 901,
+        start_sentence_id: 701,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 2,
+        end_offset: DOCUMENT.text.length,
+        labels: ["support"],
+        note: "Original",
+      },
+    };
+    const splitFirst: Annotation = {
+      ...annotation(902),
+      end_offset: 15,
+      text_span: "Alpha evidence.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 701,
+        end_sentence_id: 701,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 0,
+        end_offset: 15,
+        labels: ["support"],
+        note: "Original",
+      },
+    };
+    const splitSecond: Annotation = {
+      ...annotation(903),
+      start_offset: 17,
+      end_offset: DOCUMENT.text.length,
+      text_span: "Beta context. Gamma result.",
+      evidence_block: {
+        ...annotation(903).evidence_block!,
+        annotation_id: 903,
+        start_sentence_id: 702,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 2,
+        start_offset: 17,
+        end_offset: DOCUMENT.text.length,
+        labels: ["support"],
+        note: "Original",
+      },
+    };
+    api.splitEvidenceBlock.mockResolvedValueOnce([splitFirst, splitSecond]);
+
+    render(<StatefulCanvas initialAnnotations={[whole]} />);
+
+    const cardButton = await screen.findByRole("button", { name: /Sentences 1–3/ });
+    await user.click(cardButton);
+    await user.click(within(cardButton.closest("article")!).getByRole("checkbox"));
+
+    const noteInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.clear(noteInput);
+    await user.type(noteInput, "Unsaved split note");
+    await user.click(screen.getByRole("button", { name: "support" }));
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+
+    await user.click(screen.getByRole("button", { name: /^Sentence 2,/i }));
+    await user.click(screen.getByRole("button", { name: "Split before selection" }));
+
+    await waitFor(() => expect(api.splitEvidenceBlock).toHaveBeenCalledTimes(1));
+    await screen.findByRole("button", { name: /Sentences 1–1/ });
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Original");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Sentence 2,/i }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Sentence 3,/i }).getAttribute("aria-pressed")).toBe("false");
+
+    const secondHalf = screen.getByRole("button", { name: /Sentences 2–3/ });
+    await user.click(within(secondHalf.closest("article")!).getByRole("checkbox"));
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Merge checked" }).disabled).toBe(true);
+  });
+
+  it("clears selection, note, labels, and checkedBlockIds after command history undo", async () => {
+    const user = userEvent.setup();
+    const first = annotation(901);
+    const second: Annotation = {
+      ...annotation(902),
+      start_offset: 31,
+      end_offset: 44,
+      text_span: "Gamma result.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 703,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 2,
+        end_sentence_ordinal: 2,
+        start_offset: 31,
+        end_offset: 44,
+        labels: [],
+        note: "Remaining",
+      },
+    };
+    api.listEvidenceCommands.mockResolvedValue([
+      {
+        command_group_key: "cmd-undo",
+        operation: "create",
+        status: "applied",
+        project_id: 1,
+        document_id: 41,
+        target_version_id: 101,
+        structure_version_id: 201,
+        guideline_version_id: 301,
+        actor_user_id: 2,
+        created_at: "2026-07-15T12:00:00Z",
+      },
+    ]);
+    api.undoEvidenceCommand.mockResolvedValueOnce({ affected_annotation_ids: [901] });
+
+    render(
+      <StatefulCanvas
+        initialAnnotations={[first, second]}
+        onRefresh={async () => [second]}
+      />,
+    );
+
+    const firstButton = await screen.findByRole("button", { name: /Sentences 1–2/ });
+    await user.click(firstButton);
+    await user.click(within(firstButton.closest("article")!).getByRole("checkbox"));
+    const noteInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.clear(noteInput);
+    await user.type(noteInput, "Stale before undo");
+
+    await user.click(await screen.findByRole("button", { name: "Undo" }));
+
+    await waitFor(() => expect(api.undoEvidenceCommand).toHaveBeenCalledWith("cmd-undo"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Sentences 1–2/ })).toBeNull());
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("false");
+
+    const secondButton = screen.getByRole("button", { name: /Sentences 3–3/ });
+    await user.click(within(secondButton.closest("article")!).getByRole("checkbox"));
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Merge checked" }).disabled).toBe(true);
+  });
+
+  it("clears selection, note, labels, and checkedBlockIds on Escape", async () => {
+    const user = userEvent.setup();
+    const first = annotation(901);
+    const second: Annotation = {
+      ...annotation(902),
+      start_offset: 31,
+      end_offset: 44,
+      text_span: "Gamma result.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 703,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 2,
+        end_sentence_ordinal: 2,
+        start_offset: 31,
+        end_offset: 44,
+        labels: [],
+        note: "Second",
+      },
+    };
+
+    renderCanvas(ASSIGNMENT, [first, second]);
+
+    const firstButton = await screen.findByRole("button", { name: /Sentences 1–2/ });
+    await user.click(firstButton);
+    const firstCheckbox = within(firstButton.closest("article")!).getByRole<HTMLInputElement>("checkbox");
+    await user.click(firstCheckbox);
+    const noteInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.clear(noteInput);
+    await user.type(noteInput, "Draft edit");
+    expect(firstCheckbox.checked).toBe(true);
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(noteInput, { key: "Escape" });
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("false");
+    expect(firstCheckbox.checked).toBe(false);
+    expect(firstButton.closest("article")!.className).not.toContain("active");
+
+    await user.click(firstButton);
+    await user.click(firstCheckbox);
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("false");
+    expect(firstCheckbox.checked).toBe(false);
   });
 });

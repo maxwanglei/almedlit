@@ -145,6 +145,30 @@ function eventShortcut(event: {
   return [...modifiers, event.key.toLowerCase()].join("+");
 }
 
+const SAFE_HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const SAFE_NAMED_COLOR = /^[a-z]{3,32}$/i;
+const SAFE_RGB_COLOR =
+  /^rgba?\([ ]*\d{1,3}(?:\.\d+)?%?[ ]*(?:,[ ]*\d{1,3}(?:\.\d+)?%?[ ]*,[ ]*\d{1,3}(?:\.\d+)?%?(?:[ ]*,[ ]*(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+|\d{1,3}(?:\.\d+)?%))?|[ ]+\d{1,3}(?:\.\d+)?%?[ ]+\d{1,3}(?:\.\d+)?%?(?:[ ]*\/[ ]*(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+|\d{1,3}(?:\.\d+)?%))?)[ ]*\)$/i;
+const SAFE_HSL_COLOR =
+  /^hsla?\([ ]*-?\d{1,3}(?:\.\d+)?(?:deg|rad|grad|turn)?[ ]*(?:,[ ]*\d{1,3}(?:\.\d+)?%[ ]*,[ ]*\d{1,3}(?:\.\d+)?%(?:[ ]*,[ ]*(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+|\d{1,3}(?:\.\d+)?%))?|[ ]+\d{1,3}(?:\.\d+)?%[ ]+\d{1,3}(?:\.\d+)?%(?:[ ]*\/[ ]*(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+|\d{1,3}(?:\.\d+)?%))?)[ ]*\)$/i;
+const SAFE_VAR_COLOR = /^var\(--[a-z0-9_-]+\)$/i;
+
+function safeLabelColor(color: string | null | undefined): string | undefined {
+  if (!color) return undefined;
+  const trimmed = color.trim();
+  if (!trimmed || /[\r\n\t]/.test(trimmed)) return undefined;
+  if (
+    SAFE_HEX_COLOR.test(trimmed) ||
+    SAFE_NAMED_COLOR.test(trimmed) ||
+    SAFE_RGB_COLOR.test(trimmed) ||
+    SAFE_HSL_COLOR.test(trimmed) ||
+    SAFE_VAR_COLOR.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 function mergeStructurePages(pages: DocumentStructureRead[]): DocumentStructureRead {
   const first = pages[0];
   const byId = <T extends { id: number }>(items: T[][]): T[] =>
@@ -173,16 +197,23 @@ function mergeStructurePages(pages: DocumentStructureRead[]): DocumentStructureR
 async function loadCompleteStructure(
   documentId: number,
   versionId: number,
-): Promise<DocumentStructureRead> {
+  isCancelled: () => boolean = () => false,
+): Promise<DocumentStructureRead | null> {
   const pages: DocumentStructureRead[] = [];
   let start = 0;
   let hasMore = true;
   while (hasMore) {
+    if (isCancelled()) {
+      return null;
+    }
     const page = await getDocumentStructure(documentId, {
       versionId,
       sentenceStart: start,
       sentenceLimit: 500,
     });
+    if (isCancelled()) {
+      return null;
+    }
     pages.push(page);
     hasMore = page.range.has_more;
     if (!hasMore) {
@@ -370,10 +401,19 @@ export default function EvidenceBlockCanvas({
   const [predictionMessage, setPredictionMessage] = useState<string | null>(null);
   const [commands, setCommands] = useState<EvidenceCommandSummary[]>([]);
   const [commandLoading, setCommandLoading] = useState(false);
+  const [mutating, setMutating] = useState(false);
   const [pendingDiscardAction, setPendingDiscardAction] = useState<(() => void) | null>(null);
   const loadGeneration = useRef(0);
   const predictionLoadGeneration = useRef(0);
   const commandLoadGeneration = useRef(0);
+  const mountedRef = useRef(true);
+  const inFlightMutationRef = useRef(false);
+  const loadingStructureRef = useRef(false);
+  const scopeVersionRef = useRef(0);
+  const mutationIdRef = useRef(0);
+  const setBusyRef = useRef(setBusy);
+  setBusyRef.current = setBusy;
+  const isBusy = busy || mutating;
 
   const selection = useEvidenceBlockStore((state) => state.selection);
   const selectedAnnotationId = useEvidenceBlockStore((state) => state.selectedAnnotationId);
@@ -383,6 +423,26 @@ export default function EvidenceBlockCanvas({
   const setSelection = useEvidenceBlockStore((state) => state.setSelection);
   const clearSelection = useEvidenceBlockStore((state) => state.clearSelection);
   const selectAnnotation = useEvidenceBlockStore((state) => state.selectAnnotation);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGeneration.current += 1;
+      predictionLoadGeneration.current += 1;
+      commandLoadGeneration.current += 1;
+      scopeVersionRef.current += 1;
+      mutationIdRef.current += 1;
+      if (inFlightMutationRef.current || loadingStructureRef.current) {
+        inFlightMutationRef.current = false;
+        loadingStructureRef.current = false;
+        setBusyRef.current(false);
+      }
+      setScope(null);
+      clearSelection();
+      selectAnnotation(null);
+    };
+  }, [clearSelection, selectAnnotation, setScope]);
 
   const documentAssignments = useMemo(
     () =>
@@ -412,12 +472,12 @@ export default function EvidenceBlockCanvas({
     let active = true;
     void listEvidenceTargets(projectId)
       .then((items) => {
-        if (active) {
+        if (active && mountedRef.current) {
           setTargets(items);
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && mountedRef.current) {
           setError(error instanceof Error ? error.message : "Unable to load evidence targets.");
         }
       });
@@ -433,12 +493,12 @@ export default function EvidenceBlockCanvas({
     if (!inferenceEnabled) return;
     void listInferenceRuns(projectId)
       .then((items) => {
-        if (active) {
+        if (active && mountedRef.current) {
           setInferenceRuns(items);
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && mountedRef.current) {
           setInferenceRuns([]);
           setInferenceRunsError(
             error instanceof Error ? error.message : "Unable to discover inference runs.",
@@ -483,11 +543,20 @@ export default function EvidenceBlockCanvas({
     : allowAssignmentlessEditing && documentAssignments.length === 0;
 
   useEffect(() => {
+    scopeVersionRef.current += 1;
+    mutationIdRef.current += 1;
+    if (inFlightMutationRef.current) {
+      inFlightMutationRef.current = false;
+      setMutating(false);
+      setBusyRef.current(false);
+    }
     setNote("");
     setLabels([]);
     setCheckedBlockIds([]);
     setSelectedPredictionId(null);
     setSelectionIntent("block");
+    setPendingDiscardAction(null);
+    setDragging(false);
   }, [document.id, selectedTargetVersionId, structureVersionId]);
 
   const compatibleInferenceRuns = useMemo(
@@ -515,6 +584,7 @@ export default function EvidenceBlockCanvas({
   }, [compatibleInferenceRuns, selectedInferenceRunId]);
 
   const refreshPredictions = useCallback(async (): Promise<void> => {
+    if (!mountedRef.current) return;
     const generation = ++predictionLoadGeneration.current;
     setPredictions([]);
     setPredictionMessage(null);
@@ -531,14 +601,14 @@ export default function EvidenceBlockCanvas({
     try {
       const items = new Map<number, EvidenceCandidatePrediction>();
       let offset = 0;
-      while (generation === predictionLoadGeneration.current) {
+      while (mountedRef.current && generation === predictionLoadGeneration.current) {
         const page = await listInferencePredictions(selectedInferenceRunId, {
           documentId: document.id,
           targetVersionId: selectedTargetVersionId,
           limit: PREDICTION_PAGE_SIZE,
           offset,
         });
-        if (generation !== predictionLoadGeneration.current) return;
+        if (!mountedRef.current || generation !== predictionLoadGeneration.current) return;
         const previousSize = items.size;
         page.forEach((prediction) => items.set(prediction.id, prediction));
         if (page.length > 0 && items.size === previousSize) {
@@ -556,14 +626,14 @@ export default function EvidenceBlockCanvas({
         }
       }
     } catch (error) {
-      if (generation === predictionLoadGeneration.current) {
+      if (mountedRef.current && generation === predictionLoadGeneration.current) {
         setPredictions([]);
         setPredictionMessage(
           error instanceof Error ? error.message : "Unable to load prediction candidates.",
         );
       }
     } finally {
-      if (generation === predictionLoadGeneration.current) {
+      if (mountedRef.current && generation === predictionLoadGeneration.current) {
         setPredictionLoading(false);
       }
     }
@@ -576,8 +646,11 @@ export default function EvidenceBlockCanvas({
   ]);
 
   const refreshCommands = useCallback(async (): Promise<void> => {
+    if (!mountedRef.current) return;
     if (selectedTargetVersionId === null || structureVersionId === null) {
+      commandLoadGeneration.current += 1;
       setCommands([]);
+      setCommandLoading(false);
       return;
     }
     const generation = ++commandLoadGeneration.current;
@@ -590,16 +663,16 @@ export default function EvidenceBlockCanvas({
         structureVersionId,
         guidelineVersionId: selectedAssignment?.guideline_version_id,
       });
-      if (generation === commandLoadGeneration.current) {
+      if (mountedRef.current && generation === commandLoadGeneration.current) {
         setCommands(items);
       }
     } catch (error) {
-      if (generation === commandLoadGeneration.current) {
+      if (mountedRef.current && generation === commandLoadGeneration.current) {
         setCommands([]);
         setError(error instanceof Error ? error.message : "Unable to load evidence command history.");
       }
     } finally {
-      if (generation === commandLoadGeneration.current) {
+      if (mountedRef.current && generation === commandLoadGeneration.current) {
         setCommandLoading(false);
       }
     }
@@ -628,23 +701,36 @@ export default function EvidenceBlockCanvas({
   }, [refreshCommands, structureVersionId]);
 
   useEffect(() => {
+    const generation = ++loadGeneration.current;
     if (selectedTargetVersionId === null || structureVersionId === null) {
+      if (loadingStructureRef.current) {
+        loadingStructureRef.current = false;
+        setBusy(false);
+      }
       setStructure(null);
       setCoverage(null);
       setScope(null);
+      clearSelection();
+      selectAnnotation(null);
       return;
     }
 
-    const generation = ++loadGeneration.current;
+    const controller = new AbortController();
+    const isCancelled = (): boolean =>
+      controller.signal.aborted ||
+      !mountedRef.current ||
+      generation !== loadGeneration.current;
+
     setScope({
       documentId: document.id,
       targetVersionId: selectedTargetVersionId,
       structureVersionId,
     });
+    loadingStructureRef.current = true;
     setBusy(true);
     setError(null);
     Promise.all([
-      loadCompleteStructure(document.id, structureVersionId),
+      loadCompleteStructure(document.id, structureVersionId, isCancelled),
       getEvidenceReviewCoverage(
         projectId,
         document.id,
@@ -654,25 +740,37 @@ export default function EvidenceBlockCanvas({
       ).catch(() => null),
     ])
       .then(([nextStructure, nextCoverage]) => {
-        if (generation !== loadGeneration.current) {
+        if (isCancelled() || nextStructure === null) {
           return;
         }
         setStructure(nextStructure);
         setCoverage(nextCoverage);
       })
       .catch((error: unknown) => {
-        if (generation === loadGeneration.current) {
+        if (!isCancelled()) {
           setError(error instanceof Error ? error.message : "Unable to load document structure.");
         }
       })
       .finally(() => {
-        if (generation === loadGeneration.current) {
+        if (!isCancelled()) {
+          loadingStructureRef.current = false;
           setBusy(false);
         }
       });
+
+    return () => {
+      controller.abort();
+      loadGeneration.current += 1;
+      if (loadingStructureRef.current) {
+        loadingStructureRef.current = false;
+        setBusy(false);
+      }
+    };
   }, [
+    clearSelection,
     document.id,
     projectId,
+    selectAnnotation,
     selectedAssignment?.guideline_version_id,
     selectedTargetVersionId,
     setBusy,
@@ -737,10 +835,6 @@ export default function EvidenceBlockCanvas({
   }, [blockEditDirty]);
 
   useEffect(() => {
-    setPendingDiscardAction(null);
-  }, [document.id]);
-
-  useEffect(() => {
     if (!blockEditDirty) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
       event.preventDefault();
@@ -749,6 +843,74 @@ export default function EvidenceBlockCanvas({
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [blockEditDirty]);
+
+  const resetSelectionAndEditor = useCallback(
+    (options?: { clearChecked?: boolean }): void => {
+      clearSelection();
+      selectAnnotation(null);
+      setSelectedPredictionId(null);
+      setNote("");
+      setLabels([]);
+      setPendingDiscardAction(null);
+      if (options?.clearChecked) {
+        setCheckedBlockIds([]);
+      }
+    },
+    [clearSelection, selectAnnotation],
+  );
+
+  const syncEditorToAnnotation = useCallback(
+    (annotation: Annotation | null | undefined): void => {
+      const block = annotation?.evidence_block;
+      if (!annotation || !block) {
+        resetSelectionAndEditor();
+        return;
+      }
+      setSelectionIntent("block");
+      setSelectedPredictionId(null);
+      selectAnnotation(annotation.id);
+      setSelection(
+        block.start_sentence_id,
+        block.end_sentence_id,
+        block.start_sentence_ordinal ?? 0,
+        block.end_sentence_ordinal ?? 0,
+      );
+      setLabels(block.labels ?? []);
+      setNote(block.note ?? "");
+      setPendingDiscardAction(null);
+    },
+    [resetSelectionAndEditor, selectAnnotation, setSelection],
+  );
+
+  const cancelEditState = useCallback((): void => {
+    resetSelectionAndEditor({ clearChecked: true });
+  }, [resetSelectionAndEditor]);
+
+  const prevTargetBlockIdsRef = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    const currentIds = new Set(targetBlocks.map((annotation) => annotation.id));
+    const checkableIds = new Set(
+      targetBlocks
+        .filter(
+          (annotation) =>
+            !annotation.evidence_block?.locked && annotation.status !== "gold",
+        )
+        .map((annotation) => annotation.id),
+    );
+    setCheckedBlockIds((current) => {
+      if (current.length === 0) return current;
+      const next = current.filter((id) => checkableIds.has(id));
+      return next.length === current.length ? current : next;
+    });
+    if (
+      selectedAnnotationId !== null &&
+      prevTargetBlockIdsRef.current.has(selectedAnnotationId) &&
+      !currentIds.has(selectedAnnotationId)
+    ) {
+      resetSelectionAndEditor();
+    }
+    prevTargetBlockIdsRef.current = currentIds;
+  }, [resetSelectionAndEditor, selectedAnnotationId, targetBlocks]);
 
   function guardDirtyBlockSwitch(nextAction: () => void): void {
     if (!blockEditDirty) {
@@ -780,7 +942,17 @@ export default function EvidenceBlockCanvas({
   }, [selectedSentences]);
 
   const mutate = useCallback(
-    async (operation: () => Promise<void>): Promise<void> => {
+    async (operation: (isCurrent: () => boolean) => Promise<void>): Promise<void> => {
+      if (
+        !mountedRef.current ||
+        inFlightMutationRef.current ||
+        busy ||
+        mutating ||
+        selectedTargetVersionId === null ||
+        structureVersionId === null
+      ) {
+        return;
+      }
       if (!assignmentEditable) {
         setError(
           allowAssignmentlessEditing
@@ -789,27 +961,47 @@ export default function EvidenceBlockCanvas({
         );
         return;
       }
+      const myScopeVersion = scopeVersionRef.current;
+      const myMutationId = ++mutationIdRef.current;
+      const isCurrent = (): boolean =>
+        mountedRef.current &&
+        scopeVersionRef.current === myScopeVersion &&
+        mutationIdRef.current === myMutationId;
+
+      inFlightMutationRef.current = true;
+      setMutating(true);
       setBusy(true);
       onSaveStatusChange?.("saving");
       setError(null);
       try {
-        await operation();
+        await operation(isCurrent);
+        if (!isCurrent()) return;
         await refreshCommands();
+        if (!isCurrent()) return;
         onSaveStatusChange?.("saved");
       } catch (error) {
+        if (!isCurrent()) return;
         onSaveStatusChange?.("error");
         setError(error instanceof Error ? error.message : "Evidence block operation failed.");
       } finally {
-        setBusy(false);
+        if (mountedRef.current && mutationIdRef.current === myMutationId) {
+          inFlightMutationRef.current = false;
+          setMutating(false);
+          setBusy(false);
+        }
       }
     },
     [
       allowAssignmentlessEditing,
       assignmentEditable,
+      busy,
+      mutating,
+      onSaveStatusChange,
       refreshCommands,
+      selectedTargetVersionId,
       setBusy,
       setError,
-      onSaveStatusChange,
+      structureVersionId,
     ],
   );
 
@@ -825,16 +1017,18 @@ export default function EvidenceBlockCanvas({
   const executeHistoryCommand = useCallback(
     async (action: "undo" | "redo"): Promise<void> => {
       const command = action === "undo" ? commandToUndo : commandToRedo;
-      if (busy || commandLoading || !assignmentEditable || !command || selectedTargetVersionId === null || structureVersionId === null) {
+      if (isBusy || commandLoading || !assignmentEditable || !command || selectedTargetVersionId === null || structureVersionId === null) {
         return;
       }
-      await mutate(async () => {
+      await mutate(async (isCurrent) => {
         if (action === "undo") {
           await undoEvidenceCommand(command.command_group_key);
         } else {
           await redoEvidenceCommand(command.command_group_key);
         }
+        if (!isCurrent()) return;
         await onRefreshAnnotations();
+        if (!isCurrent()) return;
         const nextCoverage = await getEvidenceReviewCoverage(
           projectId,
           document.id,
@@ -842,24 +1036,22 @@ export default function EvidenceBlockCanvas({
           structureVersionId,
           selectedAssignment?.guideline_version_id,
         ).catch(() => null);
+        if (!isCurrent()) return;
         setCoverage(nextCoverage);
-        selectAnnotation(null);
-        setSelectedPredictionId(null);
-        clearSelection();
+        resetSelectionAndEditor({ clearChecked: true });
       });
     },
     [
       assignmentEditable,
-      busy,
       commandLoading,
-      clearSelection,
       commandToRedo,
       commandToUndo,
       document.id,
+      isBusy,
       mutate,
       onRefreshAnnotations,
       projectId,
-      selectAnnotation,
+      resetSelectionAndEditor,
       selectedAssignment?.guideline_version_id,
       selectedTargetVersionId,
       structureVersionId,
@@ -869,14 +1061,12 @@ export default function EvidenceBlockCanvas({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (
-        busy ||
+        isBusy ||
         commandLoading ||
         window.document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]')
       ) return;
       if (eventShortcut(event) === settings.keyboard_shortcuts.cancel) {
-        clearSelection();
-        selectAnnotation(null);
-        setSelectedPredictionId(null);
+        cancelEditState();
         return;
       }
       const target = event.target as HTMLElement | null;
@@ -900,7 +1090,7 @@ export default function EvidenceBlockCanvas({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [busy, commandLoading, clearSelection, executeHistoryCommand, selectAnnotation, settings.keyboard_shortcuts.cancel]);
+  }, [cancelEditState, commandLoading, executeHistoryCommand, isBusy, settings.keyboard_shortcuts.cancel]);
 
   function adjustSelection(
     action: "expand-start" | "expand-end" | "contract-start" | "contract-end",
@@ -1014,7 +1204,7 @@ export default function EvidenceBlockCanvas({
     if (!boundaries) {
       return;
     }
-    await mutate(async () => {
+    await mutate(async (isCurrent) => {
       const created = await createAnnotation({
         project_id: projectId,
         document_id: document.id,
@@ -1024,38 +1214,38 @@ export default function EvidenceBlockCanvas({
         guideline_version_id: selectedAssignment?.guideline_version_id ?? null,
         evidence_block: payloadFor(...boundaries),
       });
+      if (!isCurrent()) return;
       onAnnotationsChanged([created]);
-      selectAnnotation(null);
-      clearSelection();
-      setNote("");
-      setLabels([]);
+      resetSelectionAndEditor();
     });
   }
 
   async function updateBlockBounds(): Promise<void> {
     const boundaries = validateSelection(true);
-    if (!selectedBlock || !boundaries) {
+    const targetBlock = selectedBlock;
+    if (!targetBlock || !boundaries) {
       return;
     }
-    await mutate(async () => {
-      const updated = await updateAnnotation(selectedBlock.id, {
-        expected_revision: selectedBlock.evidence_block?.revision,
+    await mutate(async (isCurrent) => {
+      const updated = await updateAnnotation(targetBlock.id, {
+        expected_revision: targetBlock.evidence_block?.revision,
         evidence_block: payloadFor(...boundaries),
       });
+      if (!isCurrent()) return;
       onAnnotationsChanged([updated]);
-      clearSelection();
-      selectAnnotation(null);
-      setNote("");
-      setLabels([]);
+      resetSelectionAndEditor();
     });
   }
 
   async function removeBlock(): Promise<void> {
-    if (!selectedBlock || !selectedBlockEditable) return;
-    await mutate(async () => {
-      await deleteAnnotation(selectedBlock.id, selectedBlock.evidence_block?.revision);
-      onAnnotationsChanged([], [selectedBlock.id]);
-      selectAnnotation(null);
+    const targetBlock = selectedBlock;
+    if (!targetBlock || !selectedBlockEditable) return;
+    await mutate(async (isCurrent) => {
+      await deleteAnnotation(targetBlock.id, targetBlock.evidence_block?.revision);
+      if (!isCurrent()) return;
+      onAnnotationsChanged([], [targetBlock.id]);
+      setCheckedBlockIds((current) => current.filter((id) => id !== targetBlock.id));
+      resetSelectionAndEditor();
     });
   }
 
@@ -1065,7 +1255,7 @@ export default function EvidenceBlockCanvas({
       setError("Choose at least two adjacent evidence blocks to merge.");
       return;
     }
-    await mutate(async () => {
+    await mutate(async (isCurrent) => {
       const merged = await mergeEvidenceBlocks({
         annotation_ids: selected.map((block) => block.id),
         expected_revisions: Object.fromEntries(
@@ -1074,25 +1264,29 @@ export default function EvidenceBlockCanvas({
         labels,
         note: note.trim() || null,
       });
+      if (!isCurrent()) return;
       onAnnotationsChanged([merged], selected.map((block) => block.id));
       setCheckedBlockIds([]);
-      selectAnnotation(merged.id);
+      syncEditorToAnnotation(merged);
     });
   }
 
   async function splitSelectedBlock(): Promise<void> {
-    if (!selectedBlock || !selectedStartSentence) {
+    const targetBlock = selectedBlock;
+    const splitSentence = selectedStartSentence;
+    if (!targetBlock || !splitSentence) {
       setError("Select a sentence inside a block as the start of its second half.");
       return;
     }
-    await mutate(async () => {
-      const split = await splitEvidenceBlock(selectedBlock.id, {
-        expected_revision: selectedBlock.evidence_block?.revision ?? 1,
-        split_before_sentence_id: selectedStartSentence.id,
+    await mutate(async (isCurrent) => {
+      const split = await splitEvidenceBlock(targetBlock.id, {
+        expected_revision: targetBlock.evidence_block?.revision ?? 1,
+        split_before_sentence_id: splitSentence.id,
       });
-      onAnnotationsChanged(split, [selectedBlock.id]);
-      selectAnnotation(split[0]?.id ?? null);
-      clearSelection();
+      if (!isCurrent()) return;
+      onAnnotationsChanged(split, [targetBlock.id]);
+      setCheckedBlockIds((current) => current.filter((id) => id !== targetBlock.id));
+      syncEditorToAnnotation(split[0] ?? null);
     });
   }
 
@@ -1107,7 +1301,7 @@ export default function EvidenceBlockCanvas({
         return;
       }
     }
-    await mutate(async () => {
+    await mutate(async (isCurrent) => {
       const review = await reviewInferencePrediction(prediction.id, {
         action,
         start_sentence_id: replacement?.[0].id,
@@ -1116,14 +1310,19 @@ export default function EvidenceBlockCanvas({
         note: action === "modify" ? note.trim() || null : null,
         metadata_: { reviewed_in: "evidence_block_canvas" },
       });
+      if (!isCurrent()) return;
       if (review.resulting_annotation_id !== null) {
         const annotation = await getAnnotation(review.resulting_annotation_id);
+        if (!isCurrent()) return;
         onAnnotationsChanged([annotation]);
-        selectAnnotation(annotation.id);
+        await refreshPredictions();
+        if (!isCurrent()) return;
+        syncEditorToAnnotation(annotation);
+      } else {
+        await refreshPredictions();
+        if (!isCurrent()) return;
+        resetSelectionAndEditor();
       }
-      await refreshPredictions();
-      setSelectedPredictionId(null);
-      clearSelection();
     });
   }
 
@@ -1136,18 +1335,21 @@ export default function EvidenceBlockCanvas({
       setError("Switch to Review region before changing reviewed coverage.");
       return;
     }
-    await mutate(async () => {
+    const startSentenceId = selectedStartSentence.id;
+    const endSentenceId = selectedEndSentence.id;
+    await mutate(async (isCurrent) => {
       const payload = {
         target_version_id: selectedTargetVersionId,
         structure_version_id: structureVersionId,
         guideline_version_id: selectedAssignment?.guideline_version_id ?? null,
-        start_sentence_id: selectedStartSentence.id,
-        end_sentence_id: selectedEndSentence.id,
+        start_sentence_id: startSentenceId,
+        end_sentence_id: endSentenceId,
       };
       const next =
         action === "mark"
           ? await markEvidenceReviewed(projectId, document.id, payload)
           : await reopenEvidenceReview(projectId, document.id, payload);
+      if (!isCurrent()) return;
       setCoverage(next);
       clearSelection();
     });
@@ -1210,9 +1412,7 @@ export default function EvidenceBlockCanvas({
     if (shortcut === shortcuts.cancel) {
       event.preventDefault();
       event.stopPropagation();
-      clearSelection();
-      selectAnnotation(null);
-      setSelectedPredictionId(null);
+      cancelEditState();
       return;
     }
     const target = event.target as HTMLElement;
@@ -1221,7 +1421,7 @@ export default function EvidenceBlockCanvas({
       target instanceof HTMLTextAreaElement ||
       target instanceof HTMLSelectElement ||
       target.isContentEditable ||
-      busy
+      isBusy
     ) {
       return;
     }
@@ -1302,7 +1502,7 @@ export default function EvidenceBlockCanvas({
                 }
               });
             }}
-            disabled={busy || options.length === 0}
+            disabled={isBusy || options.length === 0}
           >
             {options.length === 0 ? (
               <option value="">
@@ -1362,7 +1562,7 @@ export default function EvidenceBlockCanvas({
           <button
             type="button"
             onClick={() => void executeHistoryCommand("undo")}
-            disabled={!assignmentEditable || busy || commandLoading || commandToUndo === null}
+            disabled={!assignmentEditable || isBusy || commandLoading || commandToUndo === null}
             title={commandToUndo ? `Undo ${commandToUndo.operation}` : "Nothing to undo"}
           >
             Undo
@@ -1370,7 +1570,7 @@ export default function EvidenceBlockCanvas({
           <button
             type="button"
             onClick={() => void executeHistoryCommand("redo")}
-            disabled={!assignmentEditable || busy || commandLoading || commandToRedo === null}
+            disabled={!assignmentEditable || isBusy || commandLoading || commandToRedo === null}
             title={commandToRedo ? `Redo ${commandToRedo.operation}` : "Nothing to redo"}
           >
             Redo
@@ -1413,7 +1613,7 @@ export default function EvidenceBlockCanvas({
           onClick={() => void createBlock()}
           disabled={
             !assignmentEditable ||
-            busy ||
+            isBusy ||
             !selection ||
             selectionIntent !== "block" ||
             selectedBlock !== null
@@ -1425,7 +1625,7 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => adjustSelection("expand-start")}
-          disabled={busy || !selection || selection.startOrdinal === 0}
+          disabled={isBusy || !selection || selection.startOrdinal === 0}
           title={settings.keyboard_shortcuts.expand_start}
         >
           Expand start
@@ -1434,7 +1634,7 @@ export default function EvidenceBlockCanvas({
           type="button"
           onClick={() => adjustSelection("expand-end")}
           disabled={
-            busy ||
+            isBusy ||
             !selection ||
             !structure ||
             selection.endOrdinal === structure.sentences[structure.sentences.length - 1]?.ordinal
@@ -1446,7 +1646,7 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => adjustSelection("contract-start")}
-          disabled={busy || !selection || selection.startOrdinal === selection.endOrdinal}
+          disabled={isBusy || !selection || selection.startOrdinal === selection.endOrdinal}
           title={settings.keyboard_shortcuts.contract_start}
         >
           Contract start
@@ -1454,18 +1654,18 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => adjustSelection("contract-end")}
-          disabled={busy || !selection || selection.startOrdinal === selection.endOrdinal}
+          disabled={isBusy || !selection || selection.startOrdinal === selection.endOrdinal}
           title={settings.keyboard_shortcuts.contract_end}
         >
           Contract end
         </button>
-        <button type="button" onClick={() => void updateBlockBounds()} disabled={!assignmentEditable || busy || !selection || selectionIntent !== "block" || !selectedBlockEditable}>
+        <button type="button" onClick={() => void updateBlockBounds()} disabled={!assignmentEditable || isBusy || !selection || selectionIntent !== "block" || !selectedBlockEditable}>
           {metadataDirty && !boundsDirty ? "Save changes" : "Apply bounds"}
         </button>
         <button
           type="button"
           onClick={() => void splitSelectedBlock()}
-          disabled={!assignmentEditable || busy || !selection || selectionIntent !== "block" || !selectedBlockEditable}
+          disabled={!assignmentEditable || isBusy || !selection || selectionIntent !== "block" || !selectedBlockEditable}
           title={settings.keyboard_shortcuts.split}
         >
           Split before selection
@@ -1473,7 +1673,7 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => void mergeCheckedBlocks()}
-          disabled={!assignmentEditable || busy || checkedBlockIds.length < 2}
+          disabled={!assignmentEditable || isBusy || checkedBlockIds.length < 2}
           title={settings.keyboard_shortcuts.merge}
         >
           Merge checked
@@ -1481,7 +1681,7 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => void changeCoverage("mark")}
-          disabled={!assignmentEditable || busy || !selection || selectionIntent !== "review"}
+          disabled={!assignmentEditable || isBusy || !selection || selectionIntent !== "review"}
           title={settings.keyboard_shortcuts.mark_reviewed}
         >
           Mark reviewed
@@ -1489,7 +1689,7 @@ export default function EvidenceBlockCanvas({
         <button
           type="button"
           onClick={() => void changeCoverage("reopen")}
-          disabled={!assignmentEditable || busy || !selection || selectionIntent !== "review"}
+          disabled={!assignmentEditable || isBusy || !selection || selectionIntent !== "review"}
         >
           Reopen
         </button>
@@ -1497,7 +1697,7 @@ export default function EvidenceBlockCanvas({
           className="danger"
           type="button"
           onClick={() => void removeBlock()}
-          disabled={!assignmentEditable || busy || !selectedBlockEditable}
+          disabled={!assignmentEditable || isBusy || !selectedBlockEditable}
           title={settings.keyboard_shortcuts.delete}
         >
           Delete
@@ -1506,10 +1706,7 @@ export default function EvidenceBlockCanvas({
           type="button"
           onClick={() => {
             guardDirtyBlockSwitch(() => {
-              clearSelection();
-              selectAnnotation(null);
-              setLabels([]);
-              setNote("");
+              resetSelectionAndEditor();
             });
           }}
           disabled={!selection && !selectedBlock}
@@ -1525,7 +1722,7 @@ export default function EvidenceBlockCanvas({
           />
         </label>
         {task.labels.length > 0 ? (
-          <fieldset className="eb-labels" disabled={editorReadOnly || busy}>
+          <fieldset className="eb-labels" disabled={editorReadOnly || isBusy}>
             <legend>Evidence labels</legend>
             {task.labels.map((label) => {
               const active = labels.includes(label.name);
@@ -1543,7 +1740,7 @@ export default function EvidenceBlockCanvas({
                     )
                   }
                 >
-                  <i style={{ background: label.color }} />
+                  <i style={{ backgroundColor: safeLabelColor(label.color) }} />
                   {label.name}
                 </button>
               );
@@ -1742,7 +1939,7 @@ export default function EvidenceBlockCanvas({
           <EvidencePredictionPanel
             predictions={predictions}
             loading={predictionLoading}
-            busy={busy}
+            busy={isBusy}
             selectionAvailable={selection !== null}
             selectedPredictionId={selectedPredictionId}
             onSelect={choosePrediction}
