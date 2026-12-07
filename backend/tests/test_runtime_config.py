@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from al_medlit.core.config import (
@@ -27,7 +28,12 @@ BOOTSTRAP_ADMIN_PASSWORD_LINE = (
 ALLOW_SELF_REGISTRATION_LINE = (
     "AL_MEDLIT_ALLOW_SELF_REGISTRATION: ${AL_MEDLIT_ALLOW_SELF_REGISTRATION:-false}"
 )
-DEPLOYMENT_PROFILE_LINE = "AL_MEDLIT_DEPLOYMENT_PROFILE: ${AL_MEDLIT_DEPLOYMENT_PROFILE:-laptop}"
+LAPTOP_DEPLOYMENT_PROFILE_LINE = (
+    "AL_MEDLIT_DEPLOYMENT_PROFILE: ${AL_MEDLIT_DEPLOYMENT_PROFILE:-laptop}"
+)
+LAB_DEPLOYMENT_PROFILE_LINE = (
+    "AL_MEDLIT_DEPLOYMENT_PROFILE: ${AL_MEDLIT_DEPLOYMENT_PROFILE:-lab}"
+)
 AUTH_COOKIE_LINE = (
     "AL_MEDLIT_AUTH_COOKIE_SECURE: ${AL_MEDLIT_AUTH_COOKIE_SECURE:-false}"
 )
@@ -118,13 +124,36 @@ def test_compose_requires_jwt_secret_for_backend_python_services():
     assert compose.count(BOOTSTRAP_ADMIN_PASSWORD_LINE) == 1
     assert compose.count(ALLOW_SELF_REGISTRATION_LINE) == 1
     assert compose.count(AUTH_COOKIE_LINE) == 1
-    assert compose.count(DEPLOYMENT_PROFILE_LINE) == python_service_count
+    assert compose.count(LAPTOP_DEPLOYMENT_PROFILE_LINE) == 1
+    assert compose.count(LAB_DEPLOYMENT_PROFILE_LINE) == python_service_count - 1
     assert compose.count(LOCAL_ATTEMPT_ROOT_LINE) == python_service_count
     assert compose.count(LOCAL_ATTEMPT_VOLUME_LINE) == python_service_count
     assert compose.count(SECURE_MINIO_LINE) == python_service_count
     assert compose.count(MINIO_CA_PATH_LINE) == python_service_count
     assert compose.count(MINIO_CERT_MOUNT_LINE) == python_service_count
     assert "attempt_data:" in compose
+
+    compose_data = yaml.safe_load(compose)
+    services = compose_data["services"]
+    assert (
+        services["backend"]["environment"]["AL_MEDLIT_DEPLOYMENT_PROFILE"]
+        == "${AL_MEDLIT_DEPLOYMENT_PROFILE:-laptop}"
+    )
+    lab_default_services = (
+        "worker-control",
+        "worker-classical",
+        "worker-torch",
+        "worker-transformer",
+        "worker-peft",
+        "worker-qlora",
+        "scheduler",
+    )
+    assert len(lab_default_services) == python_service_count - 1
+    for service_name in lab_default_services:
+        assert (
+            services[service_name]["environment"]["AL_MEDLIT_DEPLOYMENT_PROFILE"]
+            == "${AL_MEDLIT_DEPLOYMENT_PROFILE:-lab}"
+        )
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Compose CLI is unavailable")
