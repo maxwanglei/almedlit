@@ -50,6 +50,7 @@ _PREFIX_SPACE_TOKENIZER_CLASSES = frozenset(
         "DebertaTokenizerFast",
         "GPT2Tokenizer",
         "GPT2TokenizerFast",
+        "GPTNeoXTokenizerFast",
         "LEDTokenizer",
         "LEDTokenizerFast",
         "LongformerTokenizer",

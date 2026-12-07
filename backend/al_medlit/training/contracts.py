@@ -27,13 +27,39 @@ def accumulation_group_size(
     return min(accumulation_steps, total_batches - group_start)
 
 
+_REPEAT_OPS = frozenset(
+    {
+        _re_constants.MAX_REPEAT,
+        _re_constants.MIN_REPEAT,
+        _re_constants.POSSESSIVE_REPEAT,
+    }
+)
+_MAX_SEQUENTIAL_REPEATS = 3
+_MAX_ANY_REPEATS = 1
+
+
+def _contains_any_wildcard(nodes) -> bool:
+    for op, av in nodes:
+        if op in {_re_constants.ANY, _re_constants.ANY_ALL}:
+            return True
+        if op in _REPEAT_OPS and _contains_any_wildcard(av[2]):
+            return True
+        if op == _re_constants.SUBPATTERN and _contains_any_wildcard(av[3]):
+            return True
+        if op == _re_constants.ATOMIC_GROUP and _contains_any_wildcard(av):
+            return True
+        if op == _re_constants.BRANCH and any(_contains_any_wildcard(b) for b in av[1]):
+            return True
+    return False
+
+
 def validate_safe_token_regex(
     pattern: str,
     *,
     field_name: str = "token_pattern",
     max_length: int = 256,
 ) -> str:
-    """Reject empty, invalid, backreferencing, or catastrophic ReDoS token regexes."""
+    """Reject empty, invalid, backreferencing, or ReDoS-prone token regexes."""
 
     if not pattern or len(pattern) > max_length:
         raise ValueError(f"{field_name} must be between 1 and {max_length} characters")
@@ -43,40 +69,98 @@ def validate_safe_token_regex(
     except re.error as exc:
         raise ValueError(f"{field_name} must be a valid regular expression") from exc
 
-    def _walk(nodes, *, in_repeat: bool) -> None:
+    def _merge_paths(
+        outcomes: list[tuple[int, int, bool]],
+    ) -> tuple[int, int, bool]:
+        return (
+            max(item[0] for item in outcomes),
+            max(item[1] for item in outcomes),
+            any(item[2] for item in outcomes),
+        )
+
+    def _walk(
+        nodes,
+        *,
+        in_repeat: bool,
+        state: tuple[int, int, bool],
+    ) -> tuple[int, int, bool]:
+        repeat_count, any_repeat_count, open_repeat = state
         for op, av in nodes:
-            if op in {
-                _re_constants.MAX_REPEAT,
-                _re_constants.MIN_REPEAT,
-                _re_constants.POSSESSIVE_REPEAT,
-            }:
-                _min_count, max_count, child = av
+            if op in _REPEAT_OPS:
+                min_count, max_count, child = av
                 if in_repeat:
                     raise ValueError(f"{field_name} cannot contain nested quantifiers")
                 repeats_multiple = (
                     max_count == _re_constants.MAXREPEAT or max_count > 1
                 )
-                _walk(child, in_repeat=repeats_multiple)
+                if repeats_multiple:
+                    if open_repeat:
+                        raise ValueError(
+                            f"{field_name} cannot contain adjacent repeating quantifiers"
+                        )
+                    repeat_count += 1
+                    if _contains_any_wildcard(child):
+                        any_repeat_count += 1
+                    if repeat_count > _MAX_SEQUENTIAL_REPEATS:
+                        raise ValueError(
+                            f"{field_name} contains too many sequential repeating quantifiers"
+                        )
+                    if any_repeat_count > _MAX_ANY_REPEATS:
+                        raise ValueError(
+                            f"{field_name} contains too many wildcard repeating quantifiers"
+                        )
+                    _walk(child, in_repeat=True, state=(0, 0, False))
+                    open_repeat = True
+                else:
+                    taken = _walk(
+                        child,
+                        in_repeat=False,
+                        state=(repeat_count, any_repeat_count, open_repeat),
+                    )
+                    if min_count == 0:
+                        repeat_count, any_repeat_count, open_repeat = _merge_paths(
+                            [taken, (repeat_count, any_repeat_count, open_repeat)]
+                        )
+                    else:
+                        repeat_count, any_repeat_count, open_repeat = taken
             elif op == _re_constants.BRANCH:
                 if in_repeat:
                     raise ValueError(f"{field_name} cannot contain quantified alternations")
                 _, branches = av
-                for branch in branches:
-                    _walk(branch, in_repeat=in_repeat)
+                outcomes = [
+                    _walk(
+                        branch,
+                        in_repeat=False,
+                        state=(repeat_count, any_repeat_count, open_repeat),
+                    )
+                    for branch in branches
+                ]
+                repeat_count, any_repeat_count, open_repeat = _merge_paths(outcomes)
             elif op == _re_constants.SUBPATTERN:
                 _, _, _, child = av
-                _walk(child, in_repeat=in_repeat)
+                repeat_count, any_repeat_count, open_repeat = _walk(
+                    child,
+                    in_repeat=in_repeat,
+                    state=(repeat_count, any_repeat_count, open_repeat),
+                )
             elif op == _re_constants.ATOMIC_GROUP:
-                _walk(av, in_repeat=in_repeat)
+                repeat_count, any_repeat_count, open_repeat = _walk(
+                    av,
+                    in_repeat=in_repeat,
+                    state=(repeat_count, any_repeat_count, open_repeat),
+                )
             elif op in {_re_constants.ASSERT, _re_constants.ASSERT_NOT}:
                 if in_repeat:
                     raise ValueError(f"{field_name} cannot contain quantified lookarounds")
                 _, child = av
-                _walk(child, in_repeat=in_repeat)
+                _walk(child, in_repeat=False, state=(0, 0, False))
             elif op in {_re_constants.GROUPREF, _re_constants.GROUPREF_EXISTS}:
                 raise ValueError(f"{field_name} cannot contain backreferences")
+            elif op != _re_constants.AT:
+                open_repeat = False
+        return repeat_count, any_repeat_count, open_repeat
 
-    _walk(parsed, in_repeat=False)
+    _walk(parsed, in_repeat=False, state=(0, 0, False))
     return pattern
 
 

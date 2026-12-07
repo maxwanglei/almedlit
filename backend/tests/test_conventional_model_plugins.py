@@ -227,6 +227,16 @@ def test_crf_runner_packages_native_model_and_reloads_when_installed(tmp_path):
         r"(a+)+?",
         r"(a)\1+",
         r"(?=(a+)+)\w+",
+        r"\w*\w*!",
+        r"\w*\w*\w*\w*\w*!",
+        r"a+a+a+a+a+a+b",
+        r"(?:\w*)(?:\w*)(?:\w*)(?:\w*)!",
+        r"\w*b?\w*!",
+        r".*a.*a.*a.*a.*b",
+        r".*a.*b",
+        r"a+1b+2c+3d+",
+        r"(?:\w+|)\w+",
+        r"\w*(?=a)\w*",
         "a" * 300,
     ],
 )
@@ -239,9 +249,11 @@ def test_crf_config_rejects_unsafe_nested_quantifier_token_patterns(unsafe_patte
     "safe_pattern",
     [
         r"(?u)\b\w\w+\b",
+        r"(?u)\b\w+\b",
         r"[A-Za-z0-9_-]+",
         r"\b(?:\w+-\w+|\w+)\b",
         r"[A-Za-z]+(?:'[A-Za-z]+)?",
+        r"\d+-\d+-\d+",
     ],
 )
 def test_crf_config_accepts_safe_token_patterns(safe_pattern):

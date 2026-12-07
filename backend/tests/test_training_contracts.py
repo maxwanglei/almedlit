@@ -132,7 +132,7 @@ class _RecordedLoss(float):
         return self
 
 
-def _fake_torch_for_training(backward_log, *, nan_on_call=None):
+def _fake_torch_for_training(backward_log):
     import math
 
     class _Parameter:
@@ -193,7 +193,6 @@ def _fake_torch_for_training(backward_log, *, nan_on_call=None):
             utils=SimpleNamespace(clip_grad_norm_=lambda *_args, **_kwargs: None)
         ),
         _param_factory=_Parameter,
-        _nan_on_call=nan_on_call,
         _backward_log=backward_log,
     )
 
@@ -848,6 +847,16 @@ def test_token_trainer_sets_add_prefix_space_for_roberta_and_gpt2(
         r"(a+)+?",
         r"(a)\1+",
         r"(?=(a+)+)\w+",
+        r"\w*\w*!",
+        r"\w*\w*\w*\w*\w*!",
+        r"a+a+a+a+a+a+b",
+        r"(?:\w*)(?:\w*)(?:\w*)(?:\w*)!",
+        r"\w*b?\w*!",
+        r".*a.*a.*a.*a.*b",
+        r".*a.*b",
+        r"a+1b+2c+3d+",
+        r"(?:\w+|)\w+",
+        r"\w*(?=a)\w*",
         "a" * 300,
     ],
 )
@@ -864,3 +873,27 @@ def test_neural_configs_and_vocabulary_reject_nested_quantifier_patterns(unsafe_
             unicode_normalization="NFKC",
             target_conditioning=True,
         )
+
+
+@pytest.mark.parametrize(
+    "safe_pattern",
+    [
+        r"(?u)\b\w\w+\b",
+        r"(?u)\b\w+\b",
+        r"[A-Za-z0-9_-]+",
+        r"\b(?:\w+-\w+|\w+)\b",
+        r"[A-Za-z]+(?:'[A-Za-z]+)?",
+        r"\d+-\d+-\d+",
+    ],
+)
+def test_neural_configs_and_vocabulary_accept_safe_token_patterns(safe_pattern):
+    assert EvidenceBiLSTMConfig(tokenizer_pattern=safe_pattern).tokenizer_pattern == safe_pattern
+    assert EvidenceCNNConfig(tokenizer_pattern=safe_pattern).tokenizer_pattern == safe_pattern
+    payload = VocabularyPayload(
+        tokens=RESERVED_TOKENS,
+        tokenizer_pattern=safe_pattern,
+        lowercase=True,
+        unicode_normalization="NFKC",
+        target_conditioning=True,
+    )
+    assert payload.tokenizer_pattern == safe_pattern
