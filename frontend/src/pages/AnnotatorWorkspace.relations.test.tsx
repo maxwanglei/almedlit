@@ -347,3 +347,111 @@ it("allows a direction swap when both endpoint labels satisfy the reversed rule"
   fireEvent.click(swap);
   await waitFor(() => expect(mocks.updateAnnotation).toHaveBeenCalledWith(301, { head_annotation_id: 102, tail_annotation_id: 101 }));
 });
+
+function RelabelHarness(): React.ReactElement {
+  const twoLabelRelationTask: AnnotationWorkbenchTask = {
+    ...relationTask,
+    labels: [
+      { name: "Associated", color: "#4d6e5b", description: null },
+      { name: "Treats", color: "#b54d3c", description: null },
+    ],
+  };
+  const relabelTasks = [entityTask, twoLabelRelationTask];
+  const relabelProject: Project = {
+    ...project,
+    annotation_schema: {
+      labels: {
+        entity: entityTask.labels,
+        relation: twoLabelRelationTask.labels,
+      },
+    },
+    tasks: relabelTasks,
+  };
+  const [workbench, setWorkbench] = useState<AnnotationWorkbench | null>({
+    project: relabelProject,
+    document: documents[0],
+    active_guideline: null,
+    guideline_versions_by_id: {},
+    tasks: relabelTasks,
+    annotation_type_specs: relabelTasks.map((task) => task.annotation_type_spec),
+    annotations: [
+      span(101, 1, 0, 5),
+      span(102, 1, 6, 10),
+      {
+        ...initialAnnotations[0],
+        id: 301,
+        annotation_type: "relation",
+        label: "Associated",
+        start_offset: null,
+        end_offset: null,
+        text_span: null,
+        head_annotation_id: 101,
+        tail_annotation_id: 102,
+      },
+    ],
+    assignments: assignments.filter((item) => item.document_id === 1),
+    correction_locked_annotation_ids: [],
+  });
+
+  return (
+    <BrowserRouter>
+      <AnnotatorWorkspace
+        projects={[relabelProject]}
+        selectedProject={relabelProject}
+        selectedProjectId={1}
+        setSelectedProjectId={vi.fn()}
+        documents={documents}
+        assignments={assignments}
+        annotatorId="max"
+        projectProgress={null}
+        selectedDocumentId={1}
+        setSelectedDocumentId={vi.fn()}
+        workbench={workbench}
+        setWorkbench={setWorkbench}
+        busy={false}
+        setBusy={vi.fn()}
+        setError={vi.fn()}
+        refreshProjectData={async () => undefined}
+        refreshWorkbench={async () => undefined}
+        annotationApi={annotationApi}
+        defaultView="annotate"
+      />
+    </BrowserRouter>
+  );
+}
+
+it("updates SVG arc label and color reactively after relabeling a relation", async () => {
+  const relabeled: Annotation = {
+    ...initialAnnotations[0],
+    id: 301,
+    annotation_type: "relation",
+    label: "Treats",
+    start_offset: null,
+    end_offset: null,
+    text_span: null,
+    head_annotation_id: 101,
+    tail_annotation_id: 102,
+  };
+  mocks.updateAnnotation.mockResolvedValue(relabeled);
+  render(<RelabelHarness />);
+
+  const initialArc = await screen.findByRole("button", { name: "Relation Associated" });
+  fireEvent.mouseOver(initialArc);
+  expect(initialArc.querySelector("path:not(.aw-arc-hit)")?.getAttribute("stroke")).toBe("#4d6e5b");
+  expect(initialArc.querySelector(".aw-arc-head")?.getAttribute("fill")).toBe("#4d6e5b");
+  expect(initialArc.querySelector("rect")?.getAttribute("stroke")).toBe("#4d6e5b");
+  expect(initialArc.querySelector("text")?.textContent).toBe("Associated");
+  expect(initialArc.querySelector("text")?.getAttribute("fill")).toBe("#4d6e5b");
+
+  fireEvent.click(initialArc);
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Treats/ }));
+
+  await waitFor(() => expect(mocks.updateAnnotation).toHaveBeenCalledWith(301, { label: "Treats" }));
+  const updatedArc = await screen.findByRole("button", { name: "Relation Treats" });
+  expect(screen.queryByRole("button", { name: "Relation Associated" })).toBeNull();
+  expect(updatedArc.querySelector("path:not(.aw-arc-hit)")?.getAttribute("stroke")).toBe("#b54d3c");
+  expect(updatedArc.querySelector(".aw-arc-head")?.getAttribute("fill")).toBe("#b54d3c");
+  expect(updatedArc.querySelector("rect")?.getAttribute("stroke")).toBe("#b54d3c");
+  expect(updatedArc.querySelector("text")?.textContent).toBe("Treats");
+  expect(updatedArc.querySelector("text")?.getAttribute("fill")).toBe("#b54d3c");
+});

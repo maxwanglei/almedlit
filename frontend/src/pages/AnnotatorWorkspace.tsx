@@ -515,7 +515,7 @@ function formatRelativeTime(timestamp: string): string {
 }
 
 function sectionElFromNode(node: Node): HTMLElement | null {
-  let element = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as HTMLElement);
+  let element: HTMLElement | null = node instanceof HTMLElement ? node : node.parentElement;
   while (element && !element.dataset.sentenceIndex) {
     element = element.parentElement;
   }
@@ -532,7 +532,7 @@ function charOffsetOf(root: HTMLElement, node: Node, nodeOffset: number): number
     }
     if (current.nodeType === Node.TEXT_NODE) {
       if (current === node) {
-        count += nodeOffset;
+        count += Math.min(Math.max(0, nodeOffset), current.textContent?.length ?? 0);
         found = true;
         return;
       }
@@ -544,6 +544,18 @@ function charOffsetOf(root: HTMLElement, node: Node, nodeOffset: number): number
       current instanceof HTMLElement &&
       (current.classList.contains("aw-span-badge") || current.getAttribute("aria-hidden") === "true")
     ) {
+      return;
+    }
+
+    if (current === node) {
+      const limit = Math.min(Math.max(0, nodeOffset), current.childNodes.length);
+      for (let index = 0; index < limit; index += 1) {
+        if (found) {
+          break;
+        }
+        walk(current.childNodes[index]);
+      }
+      found = true;
       return;
     }
 
@@ -694,9 +706,11 @@ export default function AnnotatorWorkspace({
     assignmentId: number | null;
   } | null>(null);
   const [submissionDialogOpen, setSubmissionDialogOpen] = useState(false);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
   const [blankSubmissionAcknowledged, setBlankSubmissionAcknowledged] =
     useState(false);
   const [reopenDialogOpen, setReopenDialogOpen] = useState(false);
+  const [reopenError, setReopenError] = useState<string | null>(null);
   const isMobileWorkspace = useMediaQuery("(max-width: 1120px)");
 
   const readPaneRef = useRef<HTMLDivElement | null>(null);
@@ -706,6 +720,8 @@ export default function AnnotatorWorkspace({
     setSaveStatus("idle");
     setPendingDeletion(null);
     setDeletionError(null);
+    setSubmissionError(null);
+    setReopenError(null);
     setSpanMenu(null);
     setRelationSourceId(null);
     setRelationChoice(null);
@@ -1084,8 +1100,10 @@ export default function AnnotatorWorkspace({
 
   useEffect(() => {
     setSubmissionDialogOpen(false);
+    setSubmissionError(null);
     setBlankSubmissionAcknowledged(false);
     setReopenDialogOpen(false);
+    setReopenError(null);
   }, [selectedDocumentId, submissionAssignmentId]);
 
   useEffect(() => {
@@ -1509,14 +1527,16 @@ export default function AnnotatorWorkspace({
       operation: () => Promise<void>,
       failureMessage: string,
       taskId?: number | null,
+      onError?: (message: string) => void,
     ): Promise<void> => {
       if (busy || mutationInFlight.current) return;
+      const reportError = onError ?? setError;
       if (!annotationEditable) {
-        setError("This annotation round is read-only because it has already been submitted or closed.");
+        reportError("This annotation round is read-only because it has already been submitted or closed.");
         return;
       }
       if (taskId !== undefined && !isTaskEditable(taskId)) {
-        setError("Select an open assignment for this annotation task before editing it.");
+        reportError("Select an open assignment for this annotation task before editing it.");
         return;
       }
       mutationInFlight.current = true;
@@ -1528,9 +1548,8 @@ export default function AnnotatorWorkspace({
         setSaveStatus("saved");
       } catch (error) {
         setSaveStatus("error");
-        const message = error instanceof Error ? error.message : failureMessage;
-        setError(message);
-        setDeletionError(message);
+        const message = error instanceof Error && error.message ? error.message : failureMessage;
+        reportError(message);
       } finally {
         mutationInFlight.current = false;
         setBusy(false);
@@ -1861,11 +1880,11 @@ export default function AnnotatorWorkspace({
 
   const deleteSpan = useCallback(async (annotationId: number): Promise<void> => {
     if (correctionLockedIds.has(annotationId)) {
-      setError("This annotation is referenced by a correction and cannot be deleted.");
+      setDeletionError("This annotation is referenced by a correction and cannot be deleted.");
       return;
     }
     if (relationLockedIds.has(annotationId)) {
-      setError("Delete the referencing relation from its own assignment before deleting this annotation.");
+      setDeletionError("Delete the referencing relation from its own assignment before deleting this annotation.");
       return;
     }
     const annotation = spanById.get(annotationId);
@@ -1880,8 +1899,9 @@ export default function AnnotatorWorkspace({
       setRelationChoice(null);
       setRelationMenu(null);
       setPendingDeletion(null);
-    }, "Unable to delete annotation", taskId);
-  }, [deleteAnnotationRecord, correctionLockedIds, relationLockedIds, removeWorkbenchAnnotations, runMutation, setError, spanById, tasksByType]);
+      setDeletionError(null);
+    }, "Unable to delete annotation", taskId, setDeletionError);
+  }, [deleteAnnotationRecord, correctionLockedIds, relationLockedIds, removeWorkbenchAnnotations, runMutation, spanById, tasksByType]);
 
   async function deleteRelation(annotationId: number): Promise<void> {
     await runMutation(async () => {
@@ -1889,10 +1909,11 @@ export default function AnnotatorWorkspace({
       removeWorkbenchAnnotations([annotationId]);
       setRelationMenu(null);
       setPendingDeletion(null);
+      setDeletionError(null);
       if (hoveredRelationId === annotationId) {
         setHoveredRelationId(null);
       }
-    }, "Unable to delete relation", activeRelationTask?.id ?? null);
+    }, "Unable to delete relation", activeRelationTask?.id ?? null, setDeletionError);
   }
 
   async function relabelRelation(annotationId: number, nextLabel: string): Promise<void> {
@@ -2068,16 +2089,35 @@ export default function AnnotatorWorkspace({
     }, "Unable to update sentence label", sentenceTask.id);
   }, [activeWorkbench, sentenceTask, selectedAnnotatorId, setError, sentenceLabelsByRange, runMutation, deleteAnnotationRecord, removeWorkbenchAnnotations, updateAnnotationRecord, patchWorkbenchAnnotation, createAnnotationRecord, annotationGuidelineVersionId, annotationStructureVersionId, setWorkbench]);
 
+  function closeSubmissionDialog(): void {
+    setSubmissionDialogOpen(false);
+    setSubmissionError(null);
+    setBlankSubmissionAcknowledged(false);
+  }
+
+  function closeReopenDialog(): void {
+    setReopenDialogOpen(false);
+    setReopenError(null);
+  }
+
   async function submitCurrentDocument(): Promise<void> {
+    setSubmissionError(null);
+    const failSubmission = (message: string): void => {
+      if (submissionDialogOpen) {
+        setSubmissionError(message);
+      } else {
+        setError(message);
+      }
+    };
     if (!activeWorkbench || selectedProjectId === null) {
       return;
     }
     if (activeWorkbench.document.id !== selectedDocumentId) {
-      setError("The selected document is still loading.");
+      failSubmission("The selected document is still loading.");
       return;
     }
     if (!selectedAnnotatorId) {
-      setError(
+      failSubmission(
         allowAssignmentlessSubmit
           ? "Sign in before finishing this task."
           : "Select an annotator before submitting.",
@@ -2085,11 +2125,11 @@ export default function AnnotatorWorkspace({
       return;
     }
     if (!allowAssignmentlessSubmit && currentDocumentAssignments.length === 0) {
-      setError("This document is not assigned to the selected annotator.");
+      failSubmission("This document is not assigned to the selected annotator.");
       return;
     }
     if (selectedSubmissionAssignment === null) {
-      setError(
+      failSubmission(
         allowAssignmentlessSubmit
           ? "Select the paper task you want to submit."
           : "Select the target or task assignment to submit.",
@@ -2097,28 +2137,40 @@ export default function AnnotatorWorkspace({
       return;
     }
     if (!submissionMatchesTool) {
-      setError("Select a task assignment that matches the active annotation tool.");
+      failSubmission("Select a task assignment that matches the active annotation tool.");
       return;
     }
     const finishedAssignmentId = selectedSubmissionAssignment?.id ?? null;
     const finishedDocumentId = activeWorkbench.document.id;
-    await runMutation(async () => {
-      await submitAnnotationRecord(selectedProjectId, activeWorkbench.document.id, {
-        annotator_id: selectedAnnotatorId,
-        assignment_id: finishedAssignmentId,
-      });
-      setSubmissionDialogOpen(false);
-      setBlankSubmissionAcknowledged(false);
-      await refreshProjectData(selectedProjectId);
-      await refreshWorkbench(activeWorkbench.document.id);
-      if (allowAssignmentlessSubmit) {
-        setSubmissionAssignmentId(finishedAssignmentId);
-        setRecentlyFinished({
-          documentId: finishedDocumentId,
-          assignmentId: finishedAssignmentId,
+    let submitted = false;
+    await runMutation(
+      async () => {
+        await submitAnnotationRecord(selectedProjectId, activeWorkbench.document.id, {
+          annotator_id: selectedAnnotatorId,
+          assignment_id: finishedAssignmentId,
         });
-      }
-    }, allowAssignmentlessSubmit ? "Unable to finish task" : "Unable to submit document");
+        submitted = true;
+        closeSubmissionDialog();
+        await refreshProjectData(selectedProjectId);
+        await refreshWorkbench(activeWorkbench.document.id);
+        if (allowAssignmentlessSubmit) {
+          setSubmissionAssignmentId(finishedAssignmentId);
+          setRecentlyFinished({
+            documentId: finishedDocumentId,
+            assignmentId: finishedAssignmentId,
+          });
+        }
+      },
+      allowAssignmentlessSubmit ? "Unable to finish task" : "Unable to submit document",
+      undefined,
+      (message) => {
+        if (submitted) {
+          setError(message);
+        } else {
+          setSubmissionError(message);
+        }
+      },
+    );
   }
 
   async function reopenCurrentPaperTask(): Promise<void> {
@@ -2133,22 +2185,29 @@ export default function AnnotatorWorkspace({
     }
     setBusy(true);
     setError(null);
+    setReopenError(null);
+    let reopened = false;
     try {
       await reopenAnnotationRecord(
         selectedProjectId,
         selectedSubmissionAssignment.id,
       );
+      reopened = true;
+      closeReopenDialog();
       await refreshProjectData(selectedProjectId);
       await refreshWorkbench(selectedDocumentId);
       setRecentlyFinished(null);
       setSubmissionAssignmentId(selectedSubmissionAssignment.id);
-      setReopenDialogOpen(false);
     } catch (error) {
-      setError(
-        error instanceof Error
+      const message =
+        error instanceof Error && error.message
           ? error.message
-          : "Unable to reopen this paper task for editing.",
-      );
+          : "Unable to reopen this paper task for editing.";
+      if (reopened) {
+        setError(message);
+      } else {
+        setReopenError(message);
+      }
     } finally {
       setBusy(false);
     }
@@ -2429,6 +2488,10 @@ export default function AnnotatorWorkspace({
           return (
             next &&
             item.id === next.id &&
+            item.label === next.label &&
+            item.color === next.color &&
+            item.fromId === next.fromId &&
+            item.toId === next.toId &&
             item.ax === next.ax &&
             item.ay === next.ay &&
             item.bx === next.bx &&
@@ -2866,7 +2929,10 @@ export default function AnnotatorWorkspace({
                   {selectedSubmissionAssignment?.status === "submitted" ? (
                     <button
                       type="button"
-                      onClick={() => setReopenDialogOpen(true)}
+                      onClick={() => {
+                        setReopenError(null);
+                        setReopenDialogOpen(true);
+                      }}
                       disabled={busy}
                     >
                       Reopen this paper task
@@ -2889,6 +2955,7 @@ export default function AnnotatorWorkspace({
                   type="button"
                   onClick={() => {
                     setBlankSubmissionAcknowledged(false);
+                    setSubmissionError(null);
                     setSubmissionDialogOpen(true);
                   }}
                   disabled={busy || !canSubmitCurrentDocument}
@@ -4116,7 +4183,10 @@ export default function AnnotatorWorkspace({
         confirmLabel={pendingDeletion?.kind === "relation" ? "Delete relation" : "Delete annotation"}
         busy={busy || saveStatus === "saving"}
         error={deletionError}
-        onCancel={() => setPendingDeletion(null)}
+        onCancel={() => {
+          setPendingDeletion(null);
+          setDeletionError(null);
+        }}
         onConfirm={async () => {
           if (!pendingDeletion) return;
           if (pendingDeletion.kind === "span") await deleteSpan(pendingDeletion.annotationId);
@@ -4130,16 +4200,14 @@ export default function AnnotatorWorkspace({
       selectedAssignmentTask ? (
         <DialogFrame
           busy={busy}
+          error={submissionError}
           labelledBy="aw-submit-dialog-title"
           backdropClassName="aw-dialog-backdrop"
           dialogClassName="aw-dialog"
           dialogElement="section"
           initialFocusSelector="[data-dialog-initial-focus]"
           portal={false}
-          onDismiss={() => {
-            setSubmissionDialogOpen(false);
-            setBlankSubmissionAcknowledged(false);
-          }}
+          onDismiss={closeSubmissionDialog}
         >
           <header>
             <h2 id="aw-submit-dialog-title">
@@ -4186,14 +4254,16 @@ export default function AnnotatorWorkspace({
               </label>
             </div>
           ) : null}
+          {submissionError ? (
+            <p className="platform-error" role="alert">
+              {submissionError}
+            </p>
+          ) : null}
           <div className="aw-dialog-actions">
             <button
               type="button"
               data-dialog-initial-focus
-              onClick={() => {
-                setSubmissionDialogOpen(false);
-                setBlankSubmissionAcknowledged(false);
-              }}
+              onClick={closeSubmissionDialog}
               disabled={busy}
             >
               Keep editing
@@ -4225,13 +4295,14 @@ export default function AnnotatorWorkspace({
       selectedAssignmentTask ? (
         <DialogFrame
           busy={busy}
+          error={reopenError}
           labelledBy="aw-reopen-dialog-title"
           backdropClassName="aw-dialog-backdrop"
           dialogClassName="aw-dialog"
           dialogElement="section"
           initialFocusSelector="[data-dialog-initial-focus]"
           portal={false}
-          onDismiss={() => setReopenDialogOpen(false)}
+          onDismiss={closeReopenDialog}
         >
           <header>
             <h2 id="aw-reopen-dialog-title">
@@ -4252,11 +4323,16 @@ export default function AnnotatorWorkspace({
               <dd>{selectedAssignmentTask.display_name}</dd>
             </div>
           </dl>
+          {reopenError ? (
+            <p className="platform-error" role="alert">
+              {reopenError}
+            </p>
+          ) : null}
           <div className="aw-dialog-actions">
             <button
               type="button"
               data-dialog-initial-focus
-              onClick={() => setReopenDialogOpen(false)}
+              onClick={closeReopenDialog}
               disabled={busy}
             >
               Keep read-only

@@ -991,3 +991,184 @@ describe("document task links", () => {
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Task" })).toHaveProperty("value", "10"));
   });
 });
+
+describe("modal dialog inline errors", () => {
+  const lockedSpan: Annotation = {
+    id: 51,
+    project_id: 1,
+    document_id: 1,
+    annotation_type: "entity",
+    label: "Disease",
+    start_offset: 0,
+    end_offset: 7,
+    text_span: "Disease",
+    source: "human",
+    status: "draft",
+    confidence: null,
+    annotator_user_id: 1,
+    annotator_id: "max",
+    model_checkpoint_id: null,
+    guideline_version_id: null,
+    structure_version_id: 1,
+    head_annotation_id: null,
+    tail_annotation_id: null,
+    evidence: {},
+    attributes: {},
+    evidence_block: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/annotator/workbench");
+    vi.clearAllMocks();
+    mocks.createSubmission.mockResolvedValue({});
+    mocks.reopenPersonalTaskAssignment.mockResolvedValue({
+      ...assignment(10, "in_progress"),
+    });
+  });
+
+  it("shows submission errors inline inside the submit dialog and clears on dismiss", async () => {
+    mocks.createSubmission.mockRejectedValue(new Error("Submission rejected by server"));
+    render(<Harness personal />);
+    fireEvent.click(screen.getByRole("button", { name: /Clinical trial abstract.*Start/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit task for this paper" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Submit this paper task?" });
+    fireEvent.click(within(dialog).getByRole("checkbox", {
+      name: "I confirm that this paper has no annotations for this task.",
+    }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Submit with no annotations" }));
+
+    await waitFor(() => expect(mocks.createSubmission).toHaveBeenCalledTimes(1));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toBe("Submission rejected by server");
+    expect(screen.getByRole("dialog", { name: "Submit this paper task?" })).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Submit task for this paper" }));
+    const reopened = screen.getByRole("dialog", { name: "Submit this paper task?" });
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+  });
+
+  it("shows reopen errors inline inside the reopen dialog and clears on dismiss", async () => {
+    mocks.reopenPersonalTaskAssignment.mockRejectedValue(new Error("Round already closed"));
+    render(<Harness personal initialAssignments={[assignment(10, "submitted")]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Clinical trial abstract.*Review/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen this paper task" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Reopen this paper task for editing?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reopen and edit" }));
+
+    await waitFor(() => expect(mocks.reopenPersonalTaskAssignment).toHaveBeenCalledTimes(1));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toBe("Round already closed");
+    expect(screen.getByRole("dialog", { name: "Reopen this paper task for editing?" })).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep read-only" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reopen this paper task" }));
+    const reopened = screen.getByRole("dialog", { name: "Reopen this paper task for editing?" });
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+  });
+
+  it("shows correction-lock errors inline inside the delete dialog for keyboard Delete", async () => {
+    render(
+      <Harness
+        personal
+        initialWorkbench={{
+          ...workbench,
+          annotations: [lockedSpan],
+          correction_locked_annotation_ids: [51],
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Clinical trial abstract.*Start/ }));
+    const docPanel = screen.getByRole("tabpanel", { name: "Document" });
+    fireEvent.click(within(docPanel).getByRole("button", { name: "Disease: Disease" }));
+    fireEvent.keyDown(screen.getByRole("menu", { name: "Annotation actions" }), { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Delete" });
+
+    const dialog = screen.getByRole("alertdialog", { name: "Delete annotation?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete annotation" }));
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toBe("This annotation is referenced by a correction and cannot be deleted.");
+    expect(mocks.deleteAnnotation).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("shows relation-lock errors inline inside the delete dialog for keyboard Backspace", async () => {
+    const relationTask: AnnotationWorkbenchTask = {
+      ...entityTask,
+      id: 2,
+      annotation_type: "relation",
+      display_name: "Relations",
+      labels: [{ name: "Associated", color: "#4d6e5b", description: null }],
+      annotation_type_spec: {
+        ...entityTask.annotation_type_spec,
+        name: "relation",
+        requires_span: false,
+        requires_head_tail: true,
+        selection_mode: "head_tail",
+      },
+    };
+    const secondSpan: Annotation = {
+      ...lockedSpan,
+      id: 52,
+      start_offset: 8,
+      end_offset: 12,
+      text_span: "text",
+    };
+    const relation: Annotation = {
+      ...lockedSpan,
+      id: 61,
+      annotation_type: "relation",
+      label: "Associated",
+      start_offset: null,
+      end_offset: null,
+      text_span: null,
+      head_annotation_id: 51,
+      tail_annotation_id: 52,
+    };
+
+    render(
+      <Harness
+        personal
+        initialWorkbench={{
+          ...workbench,
+          project: {
+            ...project,
+            tasks: [entityTask, relationTask],
+            annotation_schema: {
+              labels: {
+                entity: entityTask.labels,
+                relation: relationTask.labels,
+              },
+            },
+          },
+          tasks: [entityTask, relationTask],
+          annotation_type_specs: [entityTask.annotation_type_spec, relationTask.annotation_type_spec],
+          annotations: [lockedSpan, secondSpan, relation],
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Clinical trial abstract.*Start/ }));
+    const docPanel = screen.getByRole("tabpanel", { name: "Document" });
+    fireEvent.click(within(docPanel).getByRole("button", { name: "Disease: Disease" }));
+    fireEvent.keyDown(screen.getByRole("menu", { name: "Annotation actions" }), { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Backspace" });
+
+    const dialog = screen.getByRole("alertdialog", { name: "Delete annotation?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete annotation" }));
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toBe("Delete the referencing relation from its own assignment before deleting this annotation.");
+    expect(mocks.deleteAnnotation).not.toHaveBeenCalled();
+  });
+});

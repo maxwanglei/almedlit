@@ -383,6 +383,105 @@ describe("AnnotatorWorkspace legacy API Unicode offsets", () => {
     expect(payload.end_offset).toBe(8);
     expect(Array.from(payload.text_span ?? "").join("")).toBe(payload.text_span);
   });
+
+  it("resolves Element start boundaries when Shift+ArrowRight extends from sentence start", async () => {
+    const text = "Trial enrolled.";
+    const { container } = render(<Harness text={text} sentences={[[0, text.length]]} />);
+    const body = sentenceBodies(container)[0];
+    const textNode = body.firstChild;
+    if (!textNode) throw new Error("Expected text node");
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    body.focus();
+
+    let focusOffset = 0;
+    const originalModify = (selection as { modify?: unknown }).modify;
+    Object.defineProperty(selection, "modify", {
+      configurable: true,
+      writable: true,
+      value: (alter: string, direction: string, granularity: string) => {
+        expect(alter).toBe("extend");
+        expect(direction).toBe("forward");
+        expect(granularity).toBe("character");
+        expect(selection.anchorNode).toBe(body);
+        expect(selection.anchorOffset).toBe(0);
+        focusOffset += 1;
+        const range = document.createRange();
+        range.setStart(body, 0);
+        range.setEnd(textNode, focusOffset);
+        Object.defineProperty(range, "getBoundingClientRect", {
+          value: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+        });
+        selection.removeAllRanges();
+        selection.addRange(range);
+      },
+    });
+
+    try {
+      for (let index = 0; index < 5; index += 1) {
+        fireEvent.keyDown(body, { key: "ArrowRight", shiftKey: true });
+        fireEvent.keyUp(body, { key: "ArrowRight", shiftKey: true });
+      }
+      fireEvent.click(screen.getByRole("button", { name: /^Disease\s*D$/ }));
+
+      await waitFor(() => expect(mocks.createAnnotation).toHaveBeenCalledWith(expect.objectContaining({
+        start_offset: 0,
+        end_offset: 5,
+        text_span: "Trial",
+      })));
+    } finally {
+      if (originalModify === undefined) {
+        Reflect.deleteProperty(selection, "modify");
+      } else {
+        Object.defineProperty(selection, "modify", {
+          configurable: true,
+          writable: true,
+          value: originalModify,
+        });
+      }
+    }
+  });
+
+  it.each([
+    {
+      name: "across sibling elements after a highlighted Unicode badge",
+      selectRange: (body: HTMLElement) => {
+        const range = document.createRange();
+        range.setStart(body, 2);
+        range.setEnd(body, 3);
+        return range;
+      },
+      expected: { start_offset: 9, end_offset: 16, text_span: "disease" },
+    },
+    {
+      name: "directly around a span badge inside an entity element",
+      selectRange: (body: HTMLElement) => {
+        const entity = body.querySelector<HTMLElement>(".aw-entity");
+        if (!entity) throw new Error("Expected entity element");
+        const range = document.createRange();
+        range.setStart(entity, 1);
+        range.setEnd(entity, 2);
+        return range;
+      },
+      expected: { start_offset: 5, end_offset: 8, text_span: "𝑛 😀" },
+    },
+  ])("resolves Element selection boundaries $name", async ({ selectRange, expected }) => {
+    const text = "Lead 𝑛 😀 disease";
+    const { container } = render(<Harness text={text}
+      sentences={[[0, Array.from(text).length]]}
+      annotations={[annotation({ start_offset: 5, end_offset: 8, text_span: "𝑛 😀" })]} />);
+    const body = sentenceBodies(container)[0];
+    const range = selectRange(body);
+    Object.defineProperty(range, "getBoundingClientRect", {
+      value: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+    });
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(body);
+    fireEvent.click(screen.getByRole("button", { name: /^Disease\s*D$/ }));
+
+    await waitFor(() => expect(mocks.createAnnotation).toHaveBeenCalledWith(expect.objectContaining(expected)));
+  });
 });
 
 it.each([{ ctrlKey: true }, { metaKey: true }])("preserves the browser copy shortcut with a pending C label selection (%j)", (modifier) => {
