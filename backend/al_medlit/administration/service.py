@@ -2,6 +2,8 @@ import hashlib
 import logging
 import secrets
 from collections.abc import Iterable
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import and_, func, or_, select
@@ -59,6 +61,20 @@ OPEN_TRAINING_EXPERIMENT_STATUSES = (
 )
 OPEN_INFERENCE_RUN_STATUSES = ("queued", "submitted", "running")
 UNUSABLE_PASSWORD_PREFIX = "!"
+
+
+@dataclass(frozen=True, slots=True)
+class _DetachedComputeProfile:
+    id: int
+    backend: str
+    config: dict
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingRemoteInferenceCancel:
+    run_id: int
+    external_job_id: str
+    profile: _DetachedComputeProfile
 
 
 def _aware(value: datetime) -> datetime:
@@ -472,8 +488,8 @@ def issue_password_reset_link(
     user = locked_users.get(user_id)
     if user is None:
         raise NotFoundError("User not found")
-    if not user.is_active or not _has_usable_password(user):
-        raise ConflictError("Password reset links require an active initialized account")
+    if not _has_usable_password(user):
+        raise ConflictError("Password reset links require an initialized account")
     return _issue_account_action_locked(
         db,
         actor_user_id=actor_user_id,
@@ -636,6 +652,7 @@ def _unassign_user_annotation_rounds(
     user_id: int,
     actor_user_id: int,
     now: datetime,
+    reason: str = "user_deactivated",
 ) -> list[int]:
     from al_medlit.workflow.models import AnnotationRound
 
@@ -671,7 +688,7 @@ def _unassign_user_annotation_rounds(
             target_user_id=user_id,
             workspace_id=workspace_id,
             details={
-                "reason": "user_deactivated",
+                "reason": reason,
                 "annotation_round_id": annotation_round.id,
                 "project_id": annotation_round.project_id,
                 "round_status": annotation_round.status,
@@ -902,23 +919,26 @@ def set_user_status(
             .with_for_update()
             .all()
         )
+        pending_remote_cancels: list[_PendingRemoteInferenceCancel] = []
         cancelled_inference_run_count = 0
         for inf_run in open_inference_runs:
+            profile = inf_run.compute_profile
             if (
                 inf_run.external_job_id is not None
-                and inf_run.compute_profile is not None
-                and inf_run.compute_profile.backend != "local"
+                and profile is not None
+                and profile.backend != "local"
             ):
-                try:
-                    build_compute_backend(inf_run.compute_profile).cancel(
-                        inf_run.external_job_id
+                pending_remote_cancels.append(
+                    _PendingRemoteInferenceCancel(
+                        run_id=inf_run.id,
+                        external_job_id=inf_run.external_job_id,
+                        profile=_DetachedComputeProfile(
+                            id=profile.id,
+                            backend=profile.backend,
+                            config=deepcopy(dict(profile.config or {})),
+                        ),
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Best-effort remote cancel failed for inference run %s: %s",
-                        inf_run.id,
-                        exc,
-                    )
+                )
             inf_run.status = "cancelled"
             inf_run.completed_at = now
             inf_run.failure_reason = "Inference owner deactivated"
@@ -946,6 +966,20 @@ def set_user_status(
                 "revoked_account_action_count": revoked_action_count,
             },
         )
+        db.flush()
+        detail = _user_detail(db, user.id)
+        # Commit DB state and release all locks before running SSH/Slurm cancel().
+        db.commit()
+        for pending in pending_remote_cancels:
+            try:
+                build_compute_backend(pending.profile).cancel(pending.external_job_id)
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort remote cancel failed for inference run %s: %s",
+                    pending.run_id,
+                    exc,
+                )
+        return detail
     else:
         if not _has_usable_password(user):
             raise ConflictError("Complete account activation before enabling this account")
@@ -985,7 +1019,7 @@ def preview_account_action(db: Session, token: str) -> AccountActionPreview:
     if action.purpose == ACCOUNT_ACTION_ACTIVATION:
         valid_state = not user.is_active and not _has_usable_password(user)
     else:
-        valid_state = user.is_active and _has_usable_password(user)
+        valid_state = _has_usable_password(user)
     if not valid_state:
         raise NotFoundError("Account action link is invalid or expired")
     return AccountActionPreview(
@@ -1023,7 +1057,7 @@ def complete_account_action(
         if user.is_active or _has_usable_password(user):
             raise NotFoundError("Account action link is invalid or expired")
         user.is_active = True
-    elif not user.is_active or not _has_usable_password(user):
+    elif not _has_usable_password(user):
         raise NotFoundError("Account action link is invalid or expired")
 
     if (

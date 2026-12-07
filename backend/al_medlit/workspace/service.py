@@ -467,13 +467,27 @@ def remove_member(
     from al_medlit.workflow.models import AnnotationRound, ReviewCase
 
     project_ids = db.query(Project.id).filter(Project.workspace_id == workspace_id)
-    round_ids = [round_id for (round_id,) in db.query(AnnotationRound.id).filter(
-        AnnotationRound.project_id.in_(project_ids),
-        AnnotationRound.status.in_(("draft", "open")),
-    ).all()]
+    round_ids = [
+        round_id
+        for round_id, annotator_user_ids in db.query(
+            AnnotationRound.id,
+            AnnotationRound.annotator_user_ids,
+        )
+        .filter(
+            AnnotationRound.project_id.in_(project_ids),
+            AnnotationRound.status.in_(("draft", "open")),
+        )
+        .order_by(AnnotationRound.id)
+        .all()
+        if user_id in (annotator_user_ids or [])
+    ]
     _unassign_user_annotation_rounds(
-        db, annotation_round_ids=round_ids, user_id=user_id,
-        actor_user_id=actor_user_id, now=datetime.now(UTC),
+        db,
+        annotation_round_ids=round_ids,
+        user_id=user_id,
+        actor_user_id=actor_user_id,
+        now=datetime.now(UTC),
+        reason="member_removed",
     )
     for case in db.query(ReviewCase).filter(
         ReviewCase.project_id.in_(project_ids),

@@ -1128,3 +1128,231 @@ def test_round_mutations_follow_canonical_lock_order_and_retry_transition_on_exp
     with pytest.raises(ConflictError, match="assignments changed"):
         round_service.transition_annotation_round(db, scope["project"].id, second_round.id, "open")
     assert always_expand_count == 3
+
+
+def test_deactivation_commits_db_state_before_remote_inference_cancel(
+    db, testing_session_factory, monkeypatch,
+):
+    from sqlalchemy import event
+    from test_inference_candidate_queries import _inference_scope
+
+    from al_medlit.administration import service
+    from al_medlit.auth.models import User
+    from al_medlit.inference.models import InferenceRun
+    from al_medlit.training import compute_profiles
+
+    scope = _inference_scope(db, run_status="running")
+    scope.run.compute_profile.backend = "ssh_slurm"
+    scope.run.compute_profile.config = {"host": "slurm.example.test"}
+    scope.run.external_job_id = "slurm-101"
+    second_run = InferenceRun(
+        project_id=scope.project.id,
+        corpus_snapshot_id=scope.run.corpus_snapshot_id,
+        checkpoint_id=scope.run.checkpoint_id,
+        compute_profile_id=scope.run.compute_profile_id,
+        name="Second remote run",
+        target_version_ids=scope.run.target_version_ids,
+        window_config={},
+        decoder_config={},
+        status="submitted",
+        idempotency_key="second-remote-run-key",
+        external_job_id="slurm-102",
+        created_by_user_id=scope.user.id,
+    )
+    db.add(second_run)
+    admin = _make_user(db, "ssh-cancel-admin", is_superuser=True)
+    db.commit()
+    target_user_id = scope.user.id
+    run_1_id = scope.run.id
+    run_2_id = second_run.id
+
+    engine = db.get_bind()
+    recording = False
+    recorded_queries: list[str] = []
+
+    def on_query(_conn, _cursor, statement, _params, _context, _executemany):
+        if recording:
+            recorded_queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", on_query)
+
+    cancel_observations: list[dict] = []
+    build_in_tx: list[bool] = []
+
+    class FakeRemoteBackend:
+        def cancel(self, external_job_id: str) -> None:
+            nonlocal recording
+            in_tx = db.in_transaction()
+            prev_recording = recording
+            recording = False
+            try:
+                with testing_session_factory() as other_db:
+                    committed_user = other_db.get(User, target_user_id)
+                    committed_run_1 = other_db.get(InferenceRun, run_1_id)
+                    committed_run_2 = other_db.get(InferenceRun, run_2_id)
+                    cancel_observations.append({
+                        "external_job_id": external_job_id,
+                        "in_tx": in_tx,
+                        "user_active": committed_user.is_active,
+                        "run_1_status": committed_run_1.status,
+                        "run_2_status": committed_run_2.status,
+                    })
+            finally:
+                recording = prev_recording
+            if external_job_id == "slurm-101":
+                raise RuntimeError("transient ssh error")
+
+    def checked_build_backend(profile):
+        nonlocal recording
+        build_in_tx.append(db.in_transaction())
+        recording = True
+        assert profile.backend == "ssh_slurm"
+        assert profile.config == {"host": "slurm.example.test"}
+        return FakeRemoteBackend()
+
+    monkeypatch.setattr(compute_profiles, "build_compute_backend", checked_build_backend)
+    try:
+        detail = service.set_user_status(
+            db,
+            actor_user_id=admin.id,
+            user_id=scope.user.id,
+            is_active=False,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", on_query)
+
+    assert detail.is_active is False
+    assert build_in_tx == [False, False]
+    assert recorded_queries == []
+    assert cancel_observations == [
+        {
+            "external_job_id": "slurm-101",
+            "in_tx": False,
+            "user_active": False,
+            "run_1_status": "cancelled",
+            "run_2_status": "cancelled",
+        },
+        {
+            "external_job_id": "slurm-102",
+            "in_tx": False,
+            "user_active": False,
+            "run_1_status": "cancelled",
+            "run_2_status": "cancelled",
+        },
+    ]
+
+
+def test_password_reset_works_for_deactivated_account_without_reactivating_or_setting_cookies(
+    client, db,
+):
+    from al_medlit.administration import service
+    from al_medlit.administration.schemas import AdminUserCreate
+    from al_medlit.auth.models import User
+
+    admin = _create_admin(db)
+    uninitialized = service.create_inactive_user(
+        db,
+        actor_user_id=admin.id,
+        data=AdminUserCreate(username="never-initialized-user"),
+    )
+    target = _make_user(
+        db,
+        "deactivated-reset-user",
+        password="old-secure-password",
+    )
+    db.commit()
+
+    # Uninitialized accounts still require activation rather than password reset.
+    uninit_reset = client.post(
+        f"/api/admin/users/{uninitialized.user.id}/password-reset-link",
+        headers=_headers(admin),
+    )
+    assert uninit_reset.status_code == 409
+
+    deactivated = client.patch(
+        f"/api/admin/users/{target.id}/status",
+        headers=_headers(admin),
+        json={"is_active": False},
+    )
+    assert deactivated.status_code == 200
+    assert deactivated.json()["is_active"] is False
+
+    issued = client.post(
+        f"/api/admin/users/{target.id}/password-reset-link",
+        headers=_headers(admin),
+    )
+    assert issued.status_code == 200
+    assert issued.json()["purpose"] == "password_reset"
+    raw_token = _token_from_action(issued.json())
+
+    preview_post = client.post(
+        "/api/account-actions/preview",
+        headers={"Authorization": ""},
+        json={"token": raw_token},
+    )
+    assert preview_post.status_code == 200
+    assert preview_post.json()["purpose"] == "password_reset"
+    assert preview_post.json()["username"] == "deactivated-reset-user"
+
+    preview_get = client.get(
+        f"/api/account-actions/{raw_token}",
+        headers={"Authorization": ""},
+    )
+    assert preview_get.status_code == 200
+
+    completed = client.post(
+        "/api/account-actions/complete",
+        headers={"Authorization": ""},
+        json={"token": raw_token, "password": "brand-new-secure-password"},
+    )
+    assert completed.status_code == 200
+    assert completed.json()["completed"] is True
+    assert completed.json()["purpose"] == "password_reset"
+    assert "al_medlit_session" not in completed.cookies
+    assert "al_medlit_csrf" not in completed.cookies
+    assert completed.headers.get("set-cookie") is None
+    assert client.get("/api/auth/me", headers={"Authorization": ""}).status_code == 401
+
+    db.expire_all()
+    refreshed = db.get(User, target.id)
+    assert refreshed is not None
+    assert refreshed.is_active is False
+    assert refreshed.session_version == 2
+
+    # Deprecated /{token} completion path also avoids minting cookies or reactivating.
+    issued_second = client.post(
+        f"/api/admin/users/{target.id}/password-reset-link",
+        headers=_headers(admin),
+    )
+    assert issued_second.status_code == 200
+    second_token = _token_from_action(issued_second.json())
+    completed_second = client.post(
+        f"/api/account-actions/{second_token}",
+        headers={"Authorization": ""},
+        json={"password": "final-new-secure-password"},
+    )
+    assert completed_second.status_code == 200
+    assert completed_second.headers.get("set-cookie") is None
+    assert client.get("/api/auth/me", headers={"Authorization": ""}).status_code == 401
+
+    # Deactivated user still cannot log in with the new password.
+    assert client.post(
+        "/api/auth/login",
+        json={"username": "deactivated-reset-user", "password": "final-new-secure-password"},
+    ).status_code == 401
+
+    # Once reactivated, only the new password works.
+    reactivated = client.patch(
+        f"/api/admin/users/{target.id}/status",
+        headers=_headers(admin),
+        json={"is_active": True},
+    )
+    assert reactivated.status_code == 200
+    assert client.post(
+        "/api/auth/login",
+        json={"username": "deactivated-reset-user", "password": "old-secure-password"},
+    ).status_code == 401
+    assert client.post(
+        "/api/auth/login",
+        json={"username": "deactivated-reset-user", "password": "final-new-secure-password"},
+    ).status_code == 200

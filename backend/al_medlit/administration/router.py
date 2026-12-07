@@ -198,9 +198,10 @@ def complete_account_action(
     db.commit()
     user = db.get(User, result.user_id)
     assert user is not None
-    set_session_cookies(
-        response,
-        user_id=user.id,
-        session_version=user.session_version,
-    )
+    if user.is_active:
+        set_session_cookies(
+            response,
+            user_id=user.id,
+            session_version=user.session_version,
+        )
     return result

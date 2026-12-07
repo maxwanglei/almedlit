@@ -2614,3 +2614,159 @@ def test_workspace_governance_operations_lock_actor_for_share_before_workspace(d
     recorded.clear()
     service.remove_member(db, workspace.id, target.id, actor_user_id=owner.id)
     assert recorded[:2] == [(User, True), (Workspace, False)]
+
+
+def test_remove_member_logs_member_removed_reason_and_skips_unrelated_rounds(db, monkeypatch):
+    from sqlalchemy.orm import Query
+
+    from al_medlit.administration.models import AdminAuditEvent
+    from al_medlit.project.models import Project
+    from al_medlit.workflow.models import (
+        AnnotationRound,
+        Dataset,
+        DatasetVersion,
+        TaskDefinition,
+        TaskVersion,
+    )
+    from al_medlit.workspace import service
+
+    owner = _make_user(db, "round-offboard-owner")
+    departing = _make_user(db, "round-offboard-departing")
+    remaining = _make_user(db, "round-offboard-remaining")
+    workspace_a = service.create_team_workspace(db, owner, name="Round Offboard Team A")
+    service.add_member(db, workspace_a.id, departing.id, role="annotator")
+    service.add_member(db, workspace_a.id, remaining.id, role="annotator")
+    workspace_b = service.create_team_workspace(db, owner, name="Round Offboard Team B")
+    service.add_member(db, workspace_b.id, departing.id, role="annotator")
+
+    def _round_prereqs(workspace_id: int, suffix: str):
+        project = Project(name=f"round-proj-{suffix}", workspace_id=workspace_id)
+        db.add(project)
+        db.flush()
+        task_def = TaskDefinition(project_id=project.id, key=f"task-{suffix}", name="Task")
+        dataset = Dataset(project_id=project.id, name=f"ds-{suffix}", source_type="test")
+        db.add_all([task_def, dataset])
+        db.flush()
+        task_ver = TaskVersion(
+            project_id=project.id,
+            task_definition_id=task_def.id,
+            version_number=1,
+            task_kind="classification",
+            content_hash=f"task-hash-{suffix}",
+        )
+        ds_ver = DatasetVersion(
+            project_id=project.id,
+            dataset_id=dataset.id,
+            version_number=1,
+            source_revision="v1",
+            source_format="jsonl",
+            content_hash=f"ds-hash-{suffix}",
+            item_count=0,
+        )
+        db.add_all([task_ver, ds_ver])
+        db.flush()
+        return project, task_ver, ds_ver
+
+    proj_a, task_a, ds_a = _round_prereqs(workspace_a.id, "a")
+    proj_b, task_b, ds_b = _round_prereqs(workspace_b.id, "b")
+
+    assigned_round = AnnotationRound(
+        project_id=proj_a.id,
+        name="Assigned Open Round",
+        sequence=1,
+        dataset_version_id=ds_a.id,
+        task_version_id=task_a.id,
+        assistance_policy="blind",
+        reannotation_mode="full_dataset",
+        annotator_user_ids=[departing.id, remaining.id],
+        status="open",
+    )
+    unrelated_round = AnnotationRound(
+        project_id=proj_a.id,
+        name="Unrelated Open Round",
+        sequence=2,
+        dataset_version_id=ds_a.id,
+        task_version_id=task_a.id,
+        assistance_policy="blind",
+        reannotation_mode="full_dataset",
+        annotator_user_ids=[remaining.id],
+        status="open",
+    )
+    closed_round = AnnotationRound(
+        project_id=proj_a.id,
+        name="Closed Round",
+        sequence=3,
+        dataset_version_id=ds_a.id,
+        task_version_id=task_a.id,
+        assistance_policy="blind",
+        reannotation_mode="full_dataset",
+        annotator_user_ids=[departing.id],
+        status="closed",
+    )
+    other_ws_round = AnnotationRound(
+        project_id=proj_b.id,
+        name="Other Workspace Open Round",
+        sequence=1,
+        dataset_version_id=ds_b.id,
+        task_version_id=task_b.id,
+        assistance_policy="blind",
+        reannotation_mode="full_dataset",
+        annotator_user_ids=[departing.id],
+        status="open",
+    )
+    db.add_all([assigned_round, unrelated_round, closed_round, other_ws_round])
+    db.commit()
+
+    locked_round_batches: list[list[int]] = []
+    original_all = Query.all
+
+    def tracking_all(query):
+        rows = original_all(query)
+        entity = query.column_descriptions[0].get("entity")
+        if entity is AnnotationRound and getattr(query, "_for_update_arg", None) is not None:
+            locked_round_batches.append([
+                row.id if isinstance(row, AnnotationRound) else row[0].id for row in rows
+            ])
+        return rows
+
+    monkeypatch.setattr(Query, "all", tracking_all)
+    service.remove_member(
+        db,
+        workspace_a.id,
+        departing.id,
+        actor_user_id=owner.id,
+    )
+    db.commit()
+
+    assert locked_round_batches == [[assigned_round.id]]
+    db.expire_all()
+    assert db.get(AnnotationRound, assigned_round.id).annotator_user_ids == [remaining.id]
+    assert db.get(AnnotationRound, unrelated_round.id).annotator_user_ids == [remaining.id]
+    assert db.get(AnnotationRound, closed_round.id).annotator_user_ids == [departing.id]
+    assert db.get(AnnotationRound, other_ws_round.id).annotator_user_ids == [departing.id]
+
+    events = (
+        db.query(AdminAuditEvent)
+        .filter(
+            AdminAuditEvent.event_type == "workflow.annotation_round_annotator_withdrawn",
+            AdminAuditEvent.target_user_id == departing.id,
+        )
+        .all()
+    )
+    assert len(events) == 1
+    assert events[0].workspace_id == workspace_a.id
+    assert events[0].details["annotation_round_id"] == assigned_round.id
+    assert events[0].details["reason"] == "member_removed"
+
+    # Removing a member with only unrelated rounds in the workspace skips locking AnnotationRound.
+    bystander = _make_user(db, "round-offboard-bystander")
+    service.add_member(db, workspace_a.id, bystander.id, role="annotator")
+    db.commit()
+    locked_round_batches.clear()
+    service.remove_member(
+        db,
+        workspace_a.id,
+        bystander.id,
+        actor_user_id=owner.id,
+    )
+    assert locked_round_batches == []
