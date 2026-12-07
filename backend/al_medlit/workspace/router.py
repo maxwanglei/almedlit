@@ -199,7 +199,13 @@ def apply_to_join(
     db: Session = Depends(get_db),
 ):
     ws = service.get_workspace_by_join_code(db, join_code)
-    req = service.create_join_request(db, ws.id, current_user.id, message=payload.message)
+    req = service.create_join_request(
+        db,
+        ws.id,
+        current_user.id,
+        message=payload.message,
+        expected_join_code=join_code,
+    )
     db.commit()
     db.refresh(req)
     return req
@@ -220,17 +226,22 @@ def _capabilities_read(db: Session, workspace_id: int) -> CapabilitiesRead:
     selected = cap.close_dependencies(
         cap.preset_keys(ws.capability_preset, ws.capability_overrides or [])
     )
+    deployment_profile = cap.normalize_deployment_profile(settings.deployment_profile)
     blocked: dict[str, str] = {}
     for key in selected - effective:
         capability = cap.CAPABILITIES[key]
-        if capability.requires_profile == "lab" and settings.deployment_profile != "lab":
+        if capability.requires_profile == "lab" and deployment_profile != "lab":
             blocked[key] = "requires the lab deployment profile"
         elif capability.requires_team and ws.kind != "team":
             blocked[key] = "available only in team workspaces"
 
     return CapabilitiesRead(
         preset=ws.capability_preset,
-        overrides=list(ws.capability_overrides or []),
+        overrides=(
+            list(ws.capability_overrides or [])
+            if ws.capability_preset == "custom"
+            else []
+        ),
         effective=sorted(effective),
         blocked=blocked,
     )

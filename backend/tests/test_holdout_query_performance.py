@@ -677,3 +677,120 @@ def test_protected_keys_for_dataset_version_multihop_avoids_unrelated_history(
     assert actual == {"leaf-derived"}
     assert not (loads.version_ids & unrelated_versions)
     assert not (loads.item_ids & (unrelated_protected | unrelated_learning))
+
+
+def test_historical_assignments_short_circuits_empty_identities_and_deduplicates_token_binds(
+    db, workflow_scope, workflow_data, testing_session_factory, test_engine
+):
+    import json
+
+    from al_medlit.workflow.services.holdout_queries import historical_assignments
+
+    project_id = workflow_scope.project.id
+    _history(
+        db, project_id, count=3, prefix="cte-hist", task_version_id=workflow_data.task_version.id
+    )
+    # Seed a malformed/null origins entry on a prepared version to confirm JSON safety.
+    malformed_ds = models.Dataset(
+        project_id=project_id, name="Malformed prov", source_type="generated"
+    )
+    db.add(malformed_ds)
+    db.flush()
+    malformed_v = models.DatasetVersion(
+        project_id=project_id,
+        dataset_id=malformed_ds.id,
+        version_number=1,
+        source_revision="malformed-v1",
+        source_format="other",
+        provenance={
+            "ingestion": "training_preparation_v1",
+            "items": {
+                "malformed-item": {"origins": None, "identity_tokens": None},
+            },
+        },
+        content_hash=_canonical_hash(["malformed-v1"]),
+        item_count=1,
+    )
+    db.add(malformed_v)
+    db.flush()
+    db.add(
+        models.DatasetItem(
+            project_id=project_id,
+            dataset_version_id=malformed_v.id,
+            stable_key="malformed-item",
+            payload={"text": "Malformed prov item"},
+            content_hash=_canonical_hash({"text": "Malformed prov item"}),
+        )
+    )
+    malformed_split = models.SplitMap(
+        project_id=project_id,
+        dataset_version_id=malformed_v.id,
+        name="malformed-split",
+        strategy="manual",
+        assignments={"malformed-item": "test"},
+        protected_splits=["test"],
+        content_hash=_canonical_hash(["malformed-split"]),
+    )
+    db.add(malformed_split)
+    db.flush()
+    db.add(
+        models.TrainingDatasetVersion(
+            project_id=project_id,
+            name="malformed-train",
+            dataset_version_id=malformed_v.id,
+            task_version_id=workflow_data.task_version.id,
+            split_map_id=malformed_split.id,
+            preparation_manifest={"kind": "training_preparation_v1"},
+            content_hash=_canonical_hash(["malformed-train"]),
+        )
+    )
+    db.commit()
+
+    captured: list[tuple[str, tuple | dict]] = []
+
+    def observe(_conn, _cursor, stmt, params, _ctx, _many):
+        if stmt.lstrip().upper().startswith("SELECT") or stmt.lstrip().upper().startswith("WITH"):
+            captured.append((stmt, params))
+
+    event.listen(test_engine, "before_cursor_execute", observe)
+    try:
+        with testing_session_factory() as fresh:
+            captured.clear()
+            assert (
+                list(
+                    historical_assignments(
+                        fresh,
+                        project_id,
+                        None,
+                        protected_only=True,
+                        identity_ids=set(),
+                        identity_tokens=set(),
+                    )
+                )
+                == []
+            )
+            assert captured == []
+
+        tokens = {f"content:{workflow_data.items['test-1'].content_hash}", "pmid:999999"}
+        expected_json = json.dumps(sorted(tokens))
+        with testing_session_factory() as fresh:
+            captured.clear()
+            rows = list(
+                historical_assignments(
+                    fresh,
+                    project_id,
+                    None,
+                    protected_only=True,
+                    identity_ids=set(),
+                    identity_tokens=tokens,
+                )
+            )
+            assert [r.item.stable_key for r in rows] == ["test-1"]
+            assert len(captured) == 1
+            stmt, params = captured[0]
+            assert "WITH " in stmt.upper()
+            param_values = list(params.values()) if isinstance(params, dict) else list(params)
+            assert param_values.count(expected_json) == 1
+    finally:
+        event.remove(test_engine, "before_cursor_execute", observe)
+

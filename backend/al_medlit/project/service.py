@@ -2,9 +2,9 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from al_medlit.annotation.models import Annotation
@@ -368,8 +368,26 @@ def _has_open_assignment_round(
     return query.order_by(TaskAssignment.id).with_for_update(of=TaskAssignment).first() is not None
 
 
+def _normalize_project_name(name: str | None) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError("Project name is required")
+    return name.strip()
+
+
+def _chunked(values: Iterable[int], size: int = 400) -> Iterable[list[int]]:
+    batch: list[int] = []
+    for value in values:
+        batch.append(value)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
 def create_project(db: Session, data: ProjectCreate) -> Project:
     payload = data.model_dump()
+    payload["name"] = _normalize_project_name(payload.get("name"))
     task_payloads = payload.pop("tasks", [])
     if task_payloads:
         normalized_tasks = [_normalize_task_payload(task_payload) for task_payload in task_payloads]
@@ -410,7 +428,7 @@ def list_projects(
     *,
     workspace_id: int | None = None,
 ) -> list[Project]:
-    query = db.query(Project)
+    query = db.query(Project).options(selectinload(Project.tasks))
     if workspace_id is not None:
         query = query.filter(Project.workspace_id == workspace_id)
     if user is not None and not user.is_superuser:
@@ -427,7 +445,9 @@ def list_projects(
         ]
         if not workspace_ids:
             return []
-        query = query.filter(Project.workspace_id.in_(workspace_ids))
+        query = query.filter(
+            or_(*(Project.workspace_id.in_(batch) for batch in _chunked(workspace_ids)))
+        )
     return query.order_by(Project.created_at.desc()).all()
 
 
@@ -441,18 +461,25 @@ def list_my_work_projects(
         project_id
         for (project_id,) in (
             db.query(TaskAssignment.project_id)
+            .join(Project, Project.id == TaskAssignment.project_id)
             .filter(
+                Project.workspace_id == workspace_id,
                 TaskAssignment.assignee_user_id == user.id,
                 TaskAssignment.status != "withdrawn",
             )
+            .distinct()
             .all()
         )
     }
 
     from al_medlit.workflow.models import AnnotationRound
 
-    for annotation_round in (
-        db.query(AnnotationRound)
+    for round_project_id, open_to_all, annotator_user_ids in (
+        db.query(
+            AnnotationRound.project_id,
+            AnnotationRound.open_to_all_annotators,
+            AnnotationRound.annotator_user_ids,
+        )
         .join(Project, Project.id == AnnotationRound.project_id)
         .filter(
             Project.workspace_id == workspace_id,
@@ -460,19 +487,17 @@ def list_my_work_projects(
         )
         .all()
     ):
-        if (
-            annotation_round.open_to_all_annotators
-            or user.id in annotation_round.annotator_user_ids
-        ):
-            legacy_project_ids.add(annotation_round.project_id)
+        if open_to_all or user.id in (annotator_user_ids or ()):
+            legacy_project_ids.add(round_project_id)
 
     if not legacy_project_ids:
         return []
     return (
         db.query(Project)
+        .options(selectinload(Project.tasks))
         .filter(
             Project.workspace_id == workspace_id,
-            Project.id.in_(legacy_project_ids),
+            or_(*(Project.id.in_(batch) for batch in _chunked(sorted(legacy_project_ids)))),
         )
         .order_by(Project.created_at.desc())
         .all()
@@ -496,18 +521,21 @@ def read_projects(db: Session, projects: Iterable[Project]) -> list[ProjectRead]
     if not projects:
         return []
     project_ids = [project.id for project in projects]
-    task_counts = dict(
-        db.query(TaskDefinition.project_id, func.count(TaskDefinition.id))
-        .filter(TaskDefinition.project_id.in_(project_ids))
-        .group_by(TaskDefinition.project_id)
-        .all()
-    )
-    round_counts = dict(
-        db.query(AnnotationRound.project_id, func.count(AnnotationRound.id))
-        .filter(AnnotationRound.project_id.in_(project_ids))
-        .group_by(AnnotationRound.project_id)
-        .all()
-    )
+    task_counts: dict[int, int] = {}
+    round_counts: dict[int, int] = {}
+    for batch in _chunked(project_ids):
+        task_counts.update(
+            db.query(TaskDefinition.project_id, func.count(TaskDefinition.id))
+            .filter(TaskDefinition.project_id.in_(batch))
+            .group_by(TaskDefinition.project_id)
+            .all()
+        )
+        round_counts.update(
+            db.query(AnnotationRound.project_id, func.count(AnnotationRound.id))
+            .filter(AnnotationRound.project_id.in_(batch))
+            .group_by(AnnotationRound.project_id)
+            .all()
+        )
     return [
         ProjectRead.model_validate(project).model_copy(
             update={
@@ -528,8 +556,8 @@ def update_project(db: Session, project_id: int, data: ProjectUpdate) -> Project
         raise NotFoundError("Project not found")
     updates = data.model_dump(exclude_unset=True)
 
-    if updates.get("name") is None and "name" in updates:
-        raise ValidationError("Project name is required")
+    if "name" in updates:
+        updates["name"] = _normalize_project_name(updates["name"])
     if (
         updates.get("annotation_validation_mode") is None
         and "annotation_validation_mode" in updates
@@ -539,11 +567,6 @@ def update_project(db: Session, project_id: int, data: ProjectUpdate) -> Project
         raise ValidationError("Project settings are required")
 
     next_name = updates.get("name")
-    if isinstance(next_name, str):
-        next_name = next_name.strip()
-        if not next_name:
-            raise ValidationError("Project name is required")
-        updates["name"] = next_name
     if next_name is not None and next_name != project.name:
         conflict_message = f"Project with name {next_name!r} already exists"
         existing = (
@@ -1487,40 +1510,76 @@ def get_project_progress(
     assignee_user_id: int | None = None,
 ) -> ProjectProgressRead:
     _get_required_project(db, project_id)
-    assignments = list_task_assignments(
-        db,
-        project_id,
-        assignee_user_id=assignee_user_id,
+    counts_query = (
+        db.query(
+            TaskAssignment.task_id,
+            TaskAssignment.document_id,
+            TaskAssignment.assignee_user_id,
+            TaskAssignment.annotator_id,
+            TaskAssignment.target_version_id,
+            TaskAssignment.status,
+            func.count(TaskAssignment.id),
+        )
+        .filter(
+            TaskAssignment.project_id == project_id,
+            TaskAssignment.status != "withdrawn",
+        )
     )
-    assignments = [assignment for assignment in assignments if assignment.status != "withdrawn"]
+    if assignee_user_id is not None:
+        counts_query = counts_query.filter(
+            TaskAssignment.assignee_user_id == assignee_user_id
+        )
+    grouped_counts = counts_query.group_by(
+        TaskAssignment.task_id,
+        TaskAssignment.document_id,
+        TaskAssignment.assignee_user_id,
+        TaskAssignment.annotator_id,
+        TaskAssignment.target_version_id,
+        TaskAssignment.status,
+    ).all()
     tasks_by_id = {
         task.id: task
         for task in db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
     }
 
-    by_status = Counter(assignment.status for assignment in assignments)
+    total = 0
+    by_status: Counter = Counter()
     by_task: dict[int, Counter] = defaultdict(Counter)
     by_document: dict[int, Counter] = defaultdict(Counter)
     by_annotator: dict[tuple[int, str], Counter] = defaultdict(Counter)
     by_target: dict[int, Counter] = defaultdict(Counter)
 
-    for assignment in assignments:
-        by_task[assignment.task_id][assignment.status] += 1
-        by_document[assignment.document_id][assignment.status] += 1
-        by_annotator[(assignment.assignee_user_id, assignment.annotator_id)][assignment.status] += 1
-        if assignment.target_version_id is not None:
-            by_target[assignment.target_version_id][assignment.status] += 1
+    for (
+        task_id,
+        document_id,
+        row_assignee_user_id,
+        annotator_id,
+        target_version_id,
+        assignment_status,
+        count,
+    ) in grouped_counts:
+        total += count
+        by_status[assignment_status] += count
+        by_task[task_id][assignment_status] += count
+        by_document[document_id][assignment_status] += count
+        by_annotator[(row_assignee_user_id, annotator_id)][assignment_status] += count
+        if target_version_id is not None:
+            by_target[target_version_id][assignment_status] += count
 
-    target_versions = {
-        version.id: version
-        for version in db.query(EvidenceTargetVersion)
-        .filter(EvidenceTargetVersion.id.in_(by_target))
-        .all()
-    }
+    target_versions: dict[int, EvidenceTargetVersion] = {}
+    if by_target:
+        for batch in _chunked(sorted(by_target)):
+            for version in (
+                db.query(EvidenceTargetVersion)
+                .options(joinedload(EvidenceTargetVersion.target))
+                .filter(EvidenceTargetVersion.id.in_(batch))
+                .all()
+            ):
+                target_versions[version.id] = version
 
     return ProjectProgressRead(
         project_id=project_id,
-        total=len(assignments),
+        total=total,
         by_status=dict(by_status),
         by_task=[
             {

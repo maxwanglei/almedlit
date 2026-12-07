@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
@@ -72,9 +73,35 @@ PRESETS: dict[str, set[str]] = {
 }
 
 
+def normalize_deployment_profile(profile: str | None) -> str:
+    """Return a canonical lowercase deployment profile identifier."""
+    return (profile or "").strip().lower()
+
+
+def validate_capability_selection(
+    preset: str,
+    overrides: Iterable[str] | None = None,
+) -> list[str]:
+    """Validate preset and overrides, rejecting overrides on non-custom presets."""
+    valid_presets = set(PRESETS) | {"custom"}
+    if preset not in valid_presets:
+        raise ValueError(f"Unknown preset '{preset}'")
+    deduped = list(dict.fromkeys(overrides or ()))
+    unknown = set(deduped) - set(CAPABILITIES)
+    if unknown:
+        raise ValueError(f"Unknown capability keys: {sorted(unknown)}")
+    if preset != "custom" and deduped:
+        raise ValueError("Capability overrides are supported only with the 'custom' preset")
+    return deduped if preset == "custom" else []
+
+
 def preset_keys(preset: str, overrides: list[str] | None = None) -> set[str]:
     if preset == "custom":
-        return set(overrides or [])
+        keys = set(overrides or [])
+        unknown = keys - set(CAPABILITIES)
+        if unknown:
+            raise ValueError(f"Unknown capability '{sorted(unknown)[0]}'")
+        return keys
     if preset not in PRESETS:
         raise ValueError(f"Unknown preset '{preset}'")
     return set(PRESETS[preset])
@@ -99,7 +126,7 @@ def close_dependencies(keys: set[str]) -> set[str]:
 def _profile_satisfies(required: str, profile: str) -> bool:
     if required == "any":
         return True
-    return profile == required
+    return normalize_deployment_profile(profile) == required
 
 
 def filter_by_environment(
@@ -108,10 +135,11 @@ def filter_by_environment(
     profile: str,
     workspace_kind: str,
 ) -> set[str]:
+    normalized_profile = normalize_deployment_profile(profile)
     out = set()
     for key in keys:
         capability = CAPABILITIES[key]
-        if not _profile_satisfies(capability.requires_profile, profile):
+        if not _profile_satisfies(capability.requires_profile, normalized_profile):
             continue
         if capability.requires_team and workspace_kind != "team":
             continue

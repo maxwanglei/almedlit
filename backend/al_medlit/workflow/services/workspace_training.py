@@ -3,7 +3,7 @@
 import re
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
@@ -21,9 +21,10 @@ from al_medlit.model_artifacts.models import (
 )
 from al_medlit.project.models import Project
 from al_medlit.workflow import access, models, schemas
-from al_medlit.workspace.models import Workspace
+from al_medlit.workspace.capability_service import effective_capabilities_for_workspace
 
 from .common import (
+    _chunked,
     _commit,
     _scoped,
 )
@@ -72,19 +73,53 @@ def _workspace_projects_with_modules(
     workspace_id: int,
     required_modules: set[str],
     project_id: int | None = None,
+    cursor: int | None = None,
 ) -> list[tuple[Project, set[str]]]:
-    if db.get(Workspace, workspace_id) is None:
-        raise NotFoundError("Workspace not found")
+    workspace_capabilities = effective_capabilities_for_workspace(db, workspace_id)
     query = db.query(Project).filter(Project.workspace_id == workspace_id)
     if project_id is not None:
         query = query.filter(Project.id == project_id)
+    if cursor is not None:
+        query = query.filter(Project.id < cursor)
     projects = query.order_by(Project.id.desc()).all()
     eligible: list[tuple[Project, set[str]]] = []
     for project in projects:
-        effective_modules = access.effective_project_modules(db, project.id)
+        selected = access.selected_project_modules(project)
+        available = {
+            module
+            for module in selected
+            if any(
+                capability in workspace_capabilities
+                for capability in access._WORKSPACE_REQUIREMENTS[module]
+            )
+        }
+        effective_modules = {
+            module
+            for module in available
+            if all(dependency in available for dependency in access._MODULE_DEPENDENCIES[module])
+        }
         if required_modules.intersection(effective_modules):
             eligible.append((project, effective_modules))
     return eligible
+
+
+def _grouped_project_counts(
+    db: Session,
+    model_type,
+    project_ids: list[int],
+) -> dict[int, int]:
+    """Return per-project row counts via chunked GROUP BY queries."""
+    counts: dict[int, int] = {}
+    for batch in _chunked(project_ids, 400):
+        rows = (
+            db.query(model_type.project_id, func.count(model_type.id))
+            .filter(model_type.project_id.in_(batch))
+            .group_by(model_type.project_id)
+            .all()
+        )
+        for project_id_val, total in rows:
+            counts[project_id_val] = int(total or 0)
+    return counts
 
 
 def list_workspace_training_contexts(
@@ -99,52 +134,45 @@ def list_workspace_training_contexts(
         db,
         workspace_id=workspace_id,
         project_id=project_id,
+        cursor=cursor,
         required_modules={"train"},
     )
-    if cursor is not None:
-        contexts = [
-            (project, effective_modules)
-            for project, effective_modules in contexts
-            if project.id < cursor
-        ]
     bounded_limit = min(max(limit, 1), 100)
     has_more = len(contexts) > bounded_limit
     contexts = contexts[:bounded_limit]
+    if not contexts:
+        return [], None
+
+    page_project_ids = [project.id for project, _effective_modules in contexts]
+    task_version_counts = _grouped_project_counts(db, models.TaskVersion, page_project_ids)
+    training_dataset_counts = _grouped_project_counts(
+        db, models.TrainingDatasetVersion, page_project_ids
+    )
+    storage_policy_counts = _grouped_project_counts(db, models.StoragePolicy, page_project_ids)
+
+    environment_counts: dict[int, tuple[int, int]] = {}
+    for batch in _chunked(page_project_ids, 400):
+        rows = (
+            db.query(
+                models.ExecutionEnvironment.project_id,
+                func.count(models.ExecutionEnvironment.id),
+                func.coalesce(
+                    func.sum(
+                        case((models.ExecutionEnvironment.status == "available", 1), else_=0)
+                    ),
+                    0,
+                ),
+            )
+            .filter(models.ExecutionEnvironment.project_id.in_(batch))
+            .group_by(models.ExecutionEnvironment.project_id)
+            .all()
+        )
+        for pid, total, available in rows:
+            environment_counts[pid] = (int(total or 0), int(available or 0))
+
     items = []
     for project, effective_modules in contexts:
-        task_version_count = (
-            db.query(func.count(models.TaskVersion.id))
-            .filter(models.TaskVersion.project_id == project.id)
-            .scalar()
-            or 0
-        )
-        training_dataset_version_count = (
-            db.query(func.count(models.TrainingDatasetVersion.id))
-            .filter(models.TrainingDatasetVersion.project_id == project.id)
-            .scalar()
-            or 0
-        )
-        environment_count = (
-            db.query(func.count(models.ExecutionEnvironment.id))
-            .filter(models.ExecutionEnvironment.project_id == project.id)
-            .scalar()
-            or 0
-        )
-        available_environment_count = (
-            db.query(func.count(models.ExecutionEnvironment.id))
-            .filter(
-                models.ExecutionEnvironment.project_id == project.id,
-                models.ExecutionEnvironment.status == "available",
-            )
-            .scalar()
-            or 0
-        )
-        storage_policy_count = (
-            db.query(func.count(models.StoragePolicy.id))
-            .filter(models.StoragePolicy.project_id == project.id)
-            .scalar()
-            or 0
-        )
+        env_total, env_available = environment_counts.get(project.id, (0, 0))
         items.append(
             {
                 "project_id": project.id,
@@ -159,11 +187,11 @@ def list_workspace_training_contexts(
                     for module in access.PROJECT_MODULES
                     if module in effective_modules
                 ],
-                "task_version_count": int(task_version_count),
-                "training_dataset_version_count": int(training_dataset_version_count),
-                "environment_count": int(environment_count),
-                "available_environment_count": int(available_environment_count),
-                "storage_policy_count": int(storage_policy_count),
+                "task_version_count": task_version_counts.get(project.id, 0),
+                "training_dataset_version_count": training_dataset_counts.get(project.id, 0),
+                "environment_count": env_total,
+                "available_environment_count": env_available,
+                "storage_policy_count": storage_policy_counts.get(project.id, 0),
             }
         )
     next_cursor = items[-1]["project_id"] if has_more and items else None
@@ -270,11 +298,15 @@ def list_workspace_training_runs(
             project_ids=list(projects),
             family=family,
         )
+        recipe_predicates = [
+            models.TrainingRun.recipe_version_id.in_(batch)
+            for batch in _chunked(matching_recipe_version_ids, 400)
+        ]
         query = query.filter(
             or_(
                 models.TrainingRun.output_model_version_id.in_(matching_versions),
                 models.TrainingRun.parent_model_version_id.in_(matching_versions),
-                models.TrainingRun.recipe_version_id.in_(matching_recipe_version_ids),
+                *recipe_predicates,
             )
         )
     bounded_limit = min(max(limit, 1), 100)
@@ -361,15 +393,19 @@ def list_workspace_training_runs(
         )
         if version_id is not None
     }
-    model_versions = {
-        record.id: record
-        for record in db.query(models.ModelVersion)
-        .filter(
-            models.ModelVersion.id.in_(model_version_ids),
-            models.ModelVersion.project_id.in_(list(projects)),
-        )
-        .all()
-    }
+    model_versions = (
+        {
+            record.id: record
+            for record in db.query(models.ModelVersion)
+            .filter(
+                models.ModelVersion.id.in_(model_version_ids),
+                models.ModelVersion.project_id.in_(list(projects)),
+            )
+            .all()
+        }
+        if model_version_ids
+        else {}
+    )
     base_model_asset_ids = {
         base_model_asset_id
         for run in runs
@@ -379,15 +415,19 @@ def list_workspace_training_runs(
         )
         and not isinstance(base_model_asset_id, bool)
     }
-    base_model_assets = {
-        asset.id: asset
-        for asset in db.query(BaseModelAsset)
-        .filter(
-            BaseModelAsset.id.in_(base_model_asset_ids),
-            BaseModelAsset.project_id.in_(list(projects)),
-        )
-        .all()
-    }
+    base_model_assets = (
+        {
+            asset.id: asset
+            for asset in db.query(BaseModelAsset)
+            .filter(
+                BaseModelAsset.id.in_(base_model_asset_ids),
+                BaseModelAsset.project_id.in_(list(projects)),
+            )
+            .all()
+        }
+        if base_model_asset_ids
+        else {}
+    )
     latest_evaluation_by_run: dict[int, models.ModelEvaluation] = {}
     for evaluation in (
         db.query(models.ModelEvaluation)
@@ -399,16 +439,17 @@ def list_workspace_training_runs(
             evaluation.training_run_id,
             evaluation,
         )
-    creators = {
-        record.id: record
-        for record in db.query(User)
-        .filter(
-            User.id.in_(
-                {run.created_by_user_id for run in runs if run.created_by_user_id is not None}
-            )
-        )
-        .all()
+    creator_ids = {
+        run.created_by_user_id for run in runs if run.created_by_user_id is not None
     }
+    creators = (
+        {
+            record.id: record
+            for record in db.query(User).filter(User.id.in_(creator_ids)).all()
+        }
+        if creator_ids
+        else {}
+    )
 
     items = []
     for run in runs:
@@ -597,38 +638,43 @@ def list_workspace_registered_models(
         db,
         latest_versions.values(),
     )
-    task_versions = {
-        record.id: record
-        for record in db.query(models.TaskVersion)
-        .filter(
-            models.TaskVersion.id.in_(
-                {version.task_version_id for version in latest_versions.values()}
-            ),
-            models.TaskVersion.project_id.in_(list(projects)),
-        )
-        .all()
-    }
-    task_definitions = {
-        record.id: record
-        for record in db.query(models.TaskDefinition)
-        .filter(
-            models.TaskDefinition.id.in_(
-                {task.task_definition_id for task in task_versions.values()}
+    latest_task_version_ids = {version.task_version_id for version in latest_versions.values()}
+    task_versions = (
+        {
+            record.id: record
+            for record in db.query(models.TaskVersion)
+            .filter(
+                models.TaskVersion.id.in_(latest_task_version_ids),
+                models.TaskVersion.project_id.in_(list(projects)),
             )
-        )
-        .all()
-    }
+            .all()
+        }
+        if latest_task_version_ids
+        else {}
+    )
+    task_definition_ids = {task.task_definition_id for task in task_versions.values()}
+    task_definitions = (
+        {
+            record.id: record
+            for record in db.query(models.TaskDefinition)
+            .filter(models.TaskDefinition.id.in_(task_definition_ids))
+            .all()
+        }
+        if task_definition_ids
+        else {}
+    )
     latest_evaluation_by_version: dict[int, models.ModelEvaluation] = {}
+    latest_version_ids = {version.id for version in latest_versions.values()}
     for evaluation in (
         db.query(models.ModelEvaluation)
         .filter(
-            models.ModelEvaluation.model_version_id.in_(
-                {version.id for version in latest_versions.values()}
-            ),
+            models.ModelEvaluation.model_version_id.in_(latest_version_ids),
             models.ModelEvaluation.project_id.in_(list(projects)),
         )
         .order_by(models.ModelEvaluation.id.desc())
         .all()
+        if latest_version_ids
+        else ()
     ):
         version = latest_versions_by_id.get(evaluation.model_version_id)
         if version is not None and version.project_id == evaluation.project_id:
@@ -636,20 +682,19 @@ def list_workspace_registered_models(
                 evaluation.model_version_id,
                 evaluation,
             )
-    creators = {
-        record.id: record
-        for record in db.query(User)
-        .filter(
-            User.id.in_(
-                {
-                    model.created_by_user_id
-                    for model in registered_models
-                    if model.created_by_user_id is not None
-                }
-            )
-        )
-        .all()
+    creator_ids = {
+        model.created_by_user_id
+        for model in registered_models
+        if model.created_by_user_id is not None
     }
+    creators = (
+        {
+            record.id: record
+            for record in db.query(User).filter(User.id.in_(creator_ids)).all()
+        }
+        if creator_ids
+        else {}
+    )
 
     items = []
     for registered_model in registered_models:

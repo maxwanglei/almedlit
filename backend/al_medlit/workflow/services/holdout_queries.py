@@ -55,10 +55,50 @@ def _json_entries(db: Session, value, *, array: bool = False):
     )
 
 
+def _safe_json_container(db: Session, root_col, *keys, kind: str, guard=None):
+    """Return a JSON object/array expression guarded against NULL or wrong JSON types."""
+    empty_pg = {} if kind == "object" else []
+    empty_sqlite = "{}" if kind == "object" else "[]"
+    if db.get_bind().dialect.name == "postgresql":
+        if keys:
+            guards, _parent, _last_k, leaf = _pg_json_nav(root_col, *keys)
+        else:
+            guards, leaf = [], root_col
+        cond = and_(*guards, func.jsonb_typeof(leaf) == kind)
+        if guard is not None:
+            cond = and_(guard, cond)
+        return case((cond, leaf), else_=literal(empty_pg, type_=JSONType()))
+    if keys:
+        path = _sqlite_json_path(*keys)
+        cond = func.json_type(root_col, path) == kind
+        val = func.json_extract(root_col, path)
+    else:
+        cond = func.json_type(root_col) == kind
+        val = root_col
+    if guard is not None:
+        cond = and_(guard, cond)
+    return case((cond, val), else_=literal(empty_sqlite))
+
+
+def _safe_json_object(db: Session, root_col, *keys, guard=None):
+    return _safe_json_container(db, root_col, *keys, kind="object", guard=guard)
+
+
+def _safe_json_array(db: Session, root_col, *keys, guard=None):
+    return _safe_json_container(db, root_col, *keys, kind="array", guard=guard)
+
+
 def _array_values(db: Session, values, *, integer: bool = False):
     entries = _json_entries(db, literal(list(values), type_=JSONType()), array=True)
     value = cast(entries.c.value, Integer) if integer else entries.c.value
     return select(value)
+
+
+def _cte_values(db: Session, name: str, values: list[str]):
+    """Materialize a list of scalar strings once per query as a named CTE."""
+    entries = _json_entries(db, literal(values, type_=JSONType()), array=True)
+    cte = select(entries.c.value.label("value")).cte(name)
+    return select(cte.c.value)
 
 
 def _has_value(db: Session, array, values):
@@ -128,20 +168,30 @@ def historical_assignments(
     with their usual Python identity rules. This keeps article matching portable
     without transferring every historical payload and per-version provenance map.
     """
+    if (
+        identity_ids is not None
+        and identity_tokens is not None
+        and not identity_ids
+        and not identity_tokens
+        and (mapped_inputs is None or not mapped_inputs[1])
+    ):
+        return
+
     split = models.SplitMap
     version = models.DatasetVersion
     item = models.DatasetItem
     owner = models.TrainingDatasetVersion
     owners = select(owner.id).where(owner.split_map_id == split.id).correlate(split)
-    task_definition = select(models.TaskVersion.task_definition_id).where(
-        models.TaskVersion.id == task_version_id,
-        models.TaskVersion.project_id == project_id,
-    ).scalar_subquery()
-    task_versions = select(models.TaskVersion.id).where(
-        models.TaskVersion.task_definition_id == task_definition,
-        models.TaskVersion.project_id == project_id,
-    )
-    task_owners = owners.where(owner.task_version_id.in_(task_versions))
+    if task_version_id is not None:
+        task_definition = select(models.TaskVersion.task_definition_id).where(
+            models.TaskVersion.id == task_version_id,
+            models.TaskVersion.project_id == project_id,
+        ).scalar_subquery()
+        task_versions = select(models.TaskVersion.id).where(
+            models.TaskVersion.task_definition_id == task_definition,
+            models.TaskVersion.project_id == project_id,
+        )
+        task_owners = owners.where(owner.task_version_id.in_(task_versions))
     trusted = (
         select(owner.id)
         .where(
@@ -154,14 +204,13 @@ def historical_assignments(
     )
     prepared = and_(version.provenance["ingestion"].as_string() == _PREPARATION_KIND, trusted)
     provenance = type_coerce(
-        case(
-            (prepared, _json_member(db, version.provenance["items"], item.stable_key)),
-            else_=literal({}, type_=JSONType()),
-        ),
+        _safe_json_object(db, version.provenance, "items", item.stable_key, guard=prepared),
         JSONType(),
     )
-    entries = _json_entries(db, split.assignments)
-    protected = _has_value(db, split.protected_splits, select(entries.c.value).correlate(entries))
+    safe_assignments = _safe_json_object(db, split.assignments)
+    safe_protected = _safe_json_array(db, split.protected_splits)
+    entries = _json_entries(db, safe_assignments)
+    protected = _has_value(db, safe_protected, select(entries.c.value).correlate(entries, split))
     input_field = owner.preprocessing["input_field"].as_string() if training_only else literal(None)
     query = (
         db.query(
@@ -209,80 +258,107 @@ def historical_assignments(
         query = query.filter(protected)
 
     if identity_ids is not None and identity_tokens is not None:
-        tokens = _array_values(db, sorted(identity_tokens))
-        ids = _array_values(db, sorted(str(value) for value in identity_ids))
-        dataset = cast(version.dataset_id, String)
-        group = func.coalesce(item.group_key, item.stable_key)
-        predicates = [
-            cast(item.id, String).in_(ids),
-            (literal("content:") + item.content_hash).in_(tokens),
-            (literal("source:") + dataset + ":item:" + item.stable_key).in_(tokens),
-            (literal("source:") + dataset + ":group:" + group).in_(tokens),
-            (
-                literal("project:")
-                + cast(item.project_id, String)
-                + ":document:"
-                + cast(item.payload["document_id"].as_string(), String)
-            ).in_(tokens),
-            _has_value(db, _json_member(db, provenance, "identity_tokens"), tokens),
-        ]
-        for value in (
-            item.payload["pmid"].as_string(),
-            item.payload["metadata"]["pmid"].as_string(),
-            item.payload["external_id"].as_string(),
-        ):
-            # Strip the same whitespace as Python str.strip(), including tabs.
-            predicates.append(
-                (literal("pmid:") + func.trim(cast(value, String), _IDENTITY_WHITESPACE)).in_(
-                    tokens
-                )
+        predicates = []
+        origin_predicates = []
+        ids = (
+            _cte_values(db, "identity_ids", sorted(str(value) for value in identity_ids))
+            if identity_ids
+            else None
+        )
+        tokens = (
+            _cte_values(db, "identity_tokens", sorted(identity_tokens))
+            if identity_tokens
+            else None
+        )
+        if ids is not None:
+            predicates.append(cast(item.id, String).in_(ids))
+        if tokens is not None:
+            dataset = cast(version.dataset_id, String)
+            group = func.coalesce(item.group_key, item.stable_key)
+            predicates.extend(
+                [
+                    (literal("content:") + item.content_hash).in_(tokens),
+                    (literal("source:") + dataset + ":item:" + item.stable_key).in_(tokens),
+                    (literal("source:") + dataset + ":group:" + group).in_(tokens),
+                    (
+                        literal("project:")
+                        + cast(item.project_id, String)
+                        + ":document:"
+                        + cast(item.payload["document_id"].as_string(), String)
+                    ).in_(tokens),
+                    _has_value(db, _safe_json_array(db, provenance, "identity_tokens"), tokens),
+                ]
             )
-        for value in (
-            item.payload["doi"].as_string(),
-            item.payload["metadata"]["doi"].as_string(),
-        ):
-            normalized_doi = func.lower(func.trim(cast(value, String), _IDENTITY_WHITESPACE))
-            for prefix in (
-                "https://doi.org/",
-                "http://doi.org/",
-                "https://dx.doi.org/",
-                "http://dx.doi.org/",
-                "doi:",
+            for value in (
+                item.payload["pmid"].as_string(),
+                item.payload["metadata"]["pmid"].as_string(),
+                item.payload["external_id"].as_string(),
             ):
-                normalized_doi = func.replace(normalized_doi, prefix, "")
-            predicates.append(
-                (literal("doi:") + func.trim(normalized_doi, _IDENTITY_WHITESPACE)).in_(tokens)
-            )
+                # Strip the same whitespace as Python str.strip(), including tabs.
+                predicates.append(
+                    (literal("pmid:") + func.trim(cast(value, String), _IDENTITY_WHITESPACE)).in_(
+                        tokens
+                    )
+                )
+            for value in (
+                item.payload["doi"].as_string(),
+                item.payload["metadata"]["doi"].as_string(),
+            ):
+                normalized_doi = func.lower(func.trim(cast(value, String), _IDENTITY_WHITESPACE))
+                for prefix in (
+                    "https://doi.org/",
+                    "http://doi.org/",
+                    "https://dx.doi.org/",
+                    "http://dx.doi.org/",
+                    "doi:",
+                ):
+                    normalized_doi = func.replace(normalized_doi, prefix, "")
+                predicates.append(
+                    (literal("doi:") + func.trim(normalized_doi, _IDENTITY_WHITESPACE)).in_(tokens)
+                )
+
         # Older prepared records can keep identities only on their origins.
-        origin_array = _json_member(db, provenance, "origins")
+        origin_array = _safe_json_array(db, provenance, "origins")
         if db.get_bind().dialect.name == "postgresql":
             origins = func.jsonb_array_elements(origin_array).table_valued(
                 "value", joins_implicitly=True
             )
+            origin = type_coerce(_safe_json_object(db, origins.c.value), JSONType())
+            origin_filters = []
         else:
-            origins = _json_entries(db, origin_array, array=True)
-        origin = type_coerce(origins.c.value, JSONType())
-        origin_ids = _json_member(db, origin, "dataset_item_id", text=True)
-        origin_key = (
-            literal("source:")
-            + _json_member(db, origin, "dataset_id", text=True)
-            + ":item:"
-            + _json_member(db, origin, "stable_key", text=True)
-        )
-        predicates.append(
-            select(1)
-            .select_from(origins)
-            .where(
-                or_(
-                    origin_ids.in_(ids),
-                    origin_key.in_(tokens),
-                    _has_value(db, _json_member(db, origin, "identity_tokens"), tokens),
-                )
+            origins = func.json_each(origin_array).table_valued(
+                "value", "type", joins_implicitly=True
             )
-            .correlate(item, version)
-            .exists()
-        )
-        if mapped_inputs is not None:
+            origin = type_coerce(
+                case((origins.c.type == "object", origins.c.value), else_=literal("{}")),
+                JSONType(),
+            )
+            origin_filters = [origins.c.type == "object"]
+        if ids is not None:
+            origin_ids = _json_member(db, origin, "dataset_item_id", text=True)
+            origin_predicates.append(origin_ids.in_(ids))
+        if tokens is not None:
+            origin_key = (
+                literal("source:")
+                + _json_member(db, origin, "dataset_id", text=True)
+                + ":item:"
+                + _json_member(db, origin, "stable_key", text=True)
+            )
+            origin_predicates.extend(
+                [
+                    origin_key.in_(tokens),
+                    _has_value(db, _safe_json_array(db, origin, "identity_tokens"), tokens),
+                ]
+            )
+        if origin_predicates:
+            predicates.append(
+                select(1)
+                .select_from(origins)
+                .where(*origin_filters, or_(*origin_predicates))
+                .correlate(item, version)
+                .exists()
+            )
+        if mapped_inputs is not None and mapped_inputs[1]:
             target, values = mapped_inputs
             # Legacy snapshots can retain the old input field alongside labels.
             # Checking both admits extra candidates; the Python check stays exact.
@@ -294,6 +370,8 @@ def historical_assignments(
                     ),
                 ]
             )
+        if not predicates:
+            return
         query = query.filter(or_(*predicates))
 
     for values in db.execute(query.statement):
@@ -620,24 +698,8 @@ def workflow_protected_document_exists(db: Session, document_model):
     item = aliased(models.DatasetItem)
     version = aliased(models.DatasetVersion)
     owner = aliased(models.TrainingDatasetVersion)
-    if db.get_bind().dialect.name == "postgresql":
-        safe_assignments = case(
-            (func.jsonb_typeof(split.assignments) == "object", split.assignments),
-            else_=literal({}, type_=JSONType()),
-        )
-        safe_protected = case(
-            (func.jsonb_typeof(split.protected_splits) == "array", split.protected_splits),
-            else_=literal([], type_=JSONType()),
-        )
-    else:
-        safe_assignments = case(
-            (func.json_type(split.assignments) == "object", split.assignments),
-            else_=literal("{}"),
-        )
-        safe_protected = case(
-            (func.json_type(split.protected_splits) == "array", split.protected_splits),
-            else_=literal("[]"),
-        )
+    safe_assignments = _safe_json_object(db, split.assignments)
+    safe_protected = _safe_json_array(db, split.protected_splits)
     entries = _json_entries(db, safe_assignments)
     is_protected_split = or_(
         entries.c.value == "test",

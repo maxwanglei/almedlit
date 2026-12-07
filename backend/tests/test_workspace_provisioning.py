@@ -2770,3 +2770,403 @@ def test_remove_member_logs_member_removed_reason_and_skips_unrelated_rounds(db,
         actor_user_id=owner.id,
     )
     assert locked_round_batches == []
+
+
+def test_capability_update_rejects_invalid_or_non_custom_overrides_and_clears_on_preset(
+    auth_client, auth_user, db
+):
+    from al_medlit.core.exceptions import ValidationError
+    from al_medlit.workspace import capability_service
+    from al_medlit.workspace.models import Workspace
+
+    ws_id = auth_user["workspace_id"]
+    ws = db.get(Workspace, ws_id)
+    assert ws is not None
+
+    # Set custom overrides first so we can confirm switching back clears them.
+    custom = auth_client.patch(
+        f"/api/workspaces/{ws_id}/capability",
+        json={"preset": "custom", "overrides": ["annotation", "training"]},
+    )
+    assert custom.status_code == 200, custom.text
+    assert custom.json()["overrides"] == ["annotation", "training"]
+
+    # Non-custom presets must reject both unknown and valid capability overrides.
+    for bad_overrides in (["training"], ["not_a_capability"]):
+        resp = auth_client.patch(
+            f"/api/workspaces/{ws_id}/capability",
+            json={"preset": "annotate", "overrides": bad_overrides},
+        )
+        assert resp.status_code == 422, resp.text
+        with pytest.raises(ValidationError):
+            capability_service.set_capability(
+                db,
+                ws_id,
+                preset="annotate",
+                overrides=bad_overrides,
+                actor_user_id=auth_user["id"],
+            )
+
+    # Switching to a named preset clears stored overrides.
+    switched = auth_client.patch(
+        f"/api/workspaces/{ws_id}/capability",
+        json={"preset": "annotate"},
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["preset"] == "annotate"
+    assert switched.json()["overrides"] == []
+    db.refresh(ws)
+    assert ws.capability_overrides == []
+
+    # Legacy DB rows with stale overrides under a non-custom preset read back empty overrides.
+    ws.capability_overrides = ["training", "stale_key"]
+    db.commit()
+    fetched = auth_client.get(f"/api/workspaces/{ws_id}/capabilities")
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["overrides"] == []
+
+
+def test_join_request_create_enforces_message_max_length_and_allows_empty(auth_client, db):
+    from al_medlit.auth.schemas import UserCreate
+    from al_medlit.auth.security import create_access_token
+    from al_medlit.auth.service import register_user
+    from al_medlit.workspace.schemas import JoinRequestCreate
+
+    ws = auth_client.post("/api/workspaces", json={"name": "Message Limit Team"}).json()
+    applicant = register_user(db, UserCreate(username="msg-applicant", password="pw"))
+    db.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(applicant.id)}"}
+
+    max_len = next(
+        meta.max_length
+        for meta in JoinRequestCreate.model_fields["message"].metadata
+        if hasattr(meta, "max_length")
+    )
+    too_long = auth_client.post(
+        f"/api/workspaces/by-code/{ws['join_code']}/join-requests",
+        json={"message": "x" * (max_len + 1)},
+        headers=headers,
+    )
+    assert too_long.status_code == 422
+
+    empty_msg = auth_client.post(
+        f"/api/workspaces/by-code/{ws['join_code']}/join-requests",
+        json={"message": ""},
+        headers=headers,
+    )
+    assert empty_msg.status_code == 200, empty_msg.text
+
+
+def test_apply_to_join_rechecks_join_code_under_workspace_lock(auth_client, db, monkeypatch):
+    from al_medlit.auth.schemas import UserCreate
+    from al_medlit.auth.security import create_access_token
+    from al_medlit.auth.service import register_user
+    from al_medlit.core.exceptions import NotFoundError
+    from al_medlit.workspace import service
+    from al_medlit.workspace.models import WorkspaceJoinRequest
+
+    ws = auth_client.post("/api/workspaces", json={"name": "Join Code Race Team"}).json()
+    old_code = ws["join_code"]
+    applicant = register_user(db, UserCreate(username="race-applicant", password="pw"))
+    db.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(applicant.id)}"}
+
+    real_lock = service.lock_workspace_for_update
+
+    def rotate_before_lock(session, workspace_id):
+        locked = real_lock(session, workspace_id)
+        if locked.join_code == old_code:
+            locked.join_code = "rotated-concurrently"
+            session.flush()
+        return locked
+
+    monkeypatch.setattr(service, "lock_workspace_for_update", rotate_before_lock)
+    resp = auth_client.post(
+        f"/api/workspaces/by-code/{old_code}/join-requests",
+        json={"message": "stale code"},
+        headers=headers,
+    )
+    assert resp.status_code == 404, resp.text
+    assert (
+        db.query(WorkspaceJoinRequest)
+        .filter(WorkspaceJoinRequest.workspace_id == ws["id"])
+        .count()
+        == 0
+    )
+
+    with pytest.raises(NotFoundError, match="join code"):
+        service.create_join_request(
+            db,
+            ws["id"],
+            applicant.id,
+            message="direct stale",
+            expected_join_code="wrong-code",
+        )
+
+
+def test_create_project_strips_and_rejects_blank_names(auth_client, auth_user, db):
+    from al_medlit.core.exceptions import ValidationError
+    from al_medlit.project import service as project_service
+    from al_medlit.project.schemas import ProjectCreate
+
+    ws_id = auth_user["workspace_id"]
+    for blank in (" ", "\t\n "):
+        resp = auth_client.post(
+            "/api/projects",
+            json={"name": blank, "workspace_id": ws_id},
+        )
+        assert resp.status_code == 422, resp.text
+        with pytest.raises(ValidationError, match="Project name is required"):
+            project_service.create_project(db, ProjectCreate(name=blank, workspace_id=ws_id))
+
+    created = auth_client.post(
+        "/api/projects",
+        json={"name": "  Trimmed Project  ", "workspace_id": ws_id},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["name"] == "Trimmed Project"
+
+    dup = auth_client.post(
+        "/api/projects",
+        json={"name": "Trimmed Project", "workspace_id": ws_id},
+    )
+    assert dup.status_code == 409
+
+
+def test_capabilities_normalize_deployment_profile(auth_client, db, monkeypatch):
+    from al_medlit.core import capabilities as cap
+    from al_medlit.core.config import settings
+
+    ws = auth_client.post("/api/workspaces", json={"name": "Normalized Profile Team"}).json()
+    upd = auth_client.patch(
+        f"/api/workspaces/{ws['id']}/capability",
+        json={"preset": "full", "overrides": []},
+    )
+    assert upd.status_code == 200, upd.text
+
+    assert "hpc_training" in cap.effective_capabilities(
+        {"hpc_training"},
+        profile=" LAB ",
+        workspace_kind="team",
+    )
+
+    monkeypatch.setattr(settings, "deployment_profile", " LAB ")
+    lab_caps = auth_client.get(f"/api/workspaces/{ws['id']}/capabilities")
+    assert lab_caps.status_code == 200, lab_caps.text
+    assert {"hpc_training", "llm_serving"}.issubset(set(lab_caps.json()["effective"]))
+    assert lab_caps.json()["blocked"] == {}
+
+    monkeypatch.setattr(settings, "deployment_profile", " Laptop ")
+    laptop_caps = auth_client.get(f"/api/workspaces/{ws['id']}/capabilities")
+    assert laptop_caps.status_code == 200, laptop_caps.text
+    assert "hpc_training" in laptop_caps.json()["blocked"]
+    assert "llm_serving" in laptop_caps.json()["blocked"]
+
+
+def test_me_response_and_project_reads_avoid_n_plus_one(
+    db, testing_session_factory, test_engine
+):
+    from sqlalchemy import event
+
+    from al_medlit.auth.models import User
+    from al_medlit.corpus import service as corpus_service
+    from al_medlit.corpus.schemas import DocumentCreate
+    from al_medlit.evidence.models import EvidenceTarget, EvidenceTargetVersion
+    from al_medlit.project import service as project_service
+    from al_medlit.project.models import Project, ProjectTask, TaskAssignment
+    from al_medlit.workspace import service
+
+    user = _make_user(db, "nplus1-user")
+    workspaces = [
+        service.create_team_workspace(db, user, name=f"N+1 Team {idx}")
+        for idx in range(6)
+    ]
+    projects: list[Project] = []
+    for ws_idx, ws in enumerate(workspaces):
+        for p_idx in range(2):
+            proj = Project(
+                name=f"N+1 Project {ws_idx}-{p_idx}",
+                workspace_id=ws.id,
+                annotation_schema={},
+                settings={},
+            )
+            db.add(proj)
+            db.flush()
+            task = ProjectTask(
+                project_id=proj.id,
+                annotation_type="evidence_block",
+                display_name="Evidence",
+                enabled=True,
+                sort_order=0,
+            )
+            db.add(task)
+            db.flush()
+            doc = corpus_service.create_document(
+                db, DocumentCreate(project_id=proj.id, text="Sentence one. Sentence two.")
+            )
+            tv_ids = []
+            for t_idx in range(4):
+                target = EvidenceTarget(
+                    project_id=proj.id,
+                    task_id=task.id,
+                    key=f"t-{t_idx}",
+                    name=f"Target {t_idx}",
+                    is_active=True,
+                    created_by_user_id=user.id,
+                )
+                db.add(target)
+                db.flush()
+                tv = EvidenceTargetVersion(
+                    target_id=target.id,
+                    version_number=1,
+                    text=f"Target prompt {t_idx}",
+                    created_by_user_id=user.id,
+                )
+                db.add(tv)
+                db.flush()
+                tv_ids.append(tv.id)
+                db.add(
+                    TaskAssignment(
+                        project_id=proj.id,
+                        task_id=task.id,
+                        document_id=doc.id,
+                        assignee_user_id=user.id,
+                        target_version_id=tv.id,
+                        assignment_scope_key=f"target:{tv.id}",
+                        annotator_id=user.username,
+                        status="assigned",
+                    )
+                )
+            projects.append(proj)
+    db.commit()
+
+    user_id = user.id
+    first_ws_id = workspaces[0].id
+    first_project_id = projects[0].id
+    statements: list[str] = []
+    loaded_assignments: list[int] = []
+
+    def capture(_conn, _cursor, stmt, _params, _ctx, _many):
+        if stmt.lstrip().upper().startswith("SELECT"):
+            statements.append(stmt)
+
+    def on_assignment_load(instance, _ctx):
+        loaded_assignments.append(instance.id)
+
+    event.listen(test_engine, "before_cursor_execute", capture)
+    event.listen(TaskAssignment, "load", on_assignment_load)
+    try:
+        with testing_session_factory() as fresh:
+            fresh_user = fresh.get(User, user_id)
+            statements.clear()
+            me = service.me_response(fresh, fresh_user)
+            assert len(me.memberships) == 6
+            assert len(statements) == 1, statements
+
+        with testing_session_factory() as fresh:
+            fresh_user = fresh.get(User, user_id)
+            statements.clear()
+            listed = project_service.read_projects(
+                fresh, project_service.list_projects(fresh, fresh_user)
+            )
+            assert len(listed) == 12
+            assert len(statements) <= 5, statements
+
+        with testing_session_factory() as fresh:
+            fresh_user = fresh.get(User, user_id)
+            statements.clear()
+            mine = project_service.read_projects(
+                fresh,
+                project_service.list_my_work_projects(
+                    fresh, fresh_user, workspace_id=first_ws_id
+                ),
+            )
+            assert len(mine) == 2
+            assert len(statements) <= 6, statements
+
+        with testing_session_factory() as fresh:
+            statements.clear()
+            loaded_assignments.clear()
+            progress = project_service.get_project_progress(fresh, first_project_id)
+            assert progress.total == 4
+            assert len(progress.by_target) == 4
+            assert loaded_assignments == []
+            assert len(statements) <= 4, statements
+    finally:
+        event.remove(test_engine, "before_cursor_execute", capture)
+        event.remove(TaskAssignment, "load", on_assignment_load)
+
+
+def test_list_workspace_training_contexts_uses_grouped_counts(
+    db, testing_session_factory, test_engine
+):
+    from sqlalchemy import event
+
+    from al_medlit.project.models import Project
+    from al_medlit.workflow import models as wf_models
+    from al_medlit.workflow.services.workspace_training import list_workspace_training_contexts
+    from al_medlit.workspace import service
+
+    owner = _make_user(db, "grouped-ctx-owner")
+    ws = service.create_team_workspace(db, owner, name="Grouped Contexts Team")
+    ws.capability_preset = "full"
+    db.flush()
+
+    expected_available = {}
+    for idx in range(6):
+        proj = Project(
+            name=f"Grouped Context Proj {idx}",
+            workspace_id=ws.id,
+            annotation_schema={},
+            settings={},
+        )
+        db.add(proj)
+        db.flush()
+        td = wf_models.TaskDefinition(project_id=proj.id, key=f"td-{idx}", name=f"TD {idx}")
+        db.add(td)
+        db.flush()
+        db.add(
+            wf_models.TaskVersion(
+                project_id=proj.id,
+                task_definition_id=td.id,
+                version_number=1,
+                task_kind="classification",
+                content_hash=f"tv-hash-{idx}",
+            )
+        )
+        is_available = idx % 2 == 0
+        db.add(
+            wf_models.ExecutionEnvironment(
+                project_id=proj.id,
+                name=f"env-{idx}",
+                environment_class="cpu",
+                status="available" if is_available else "unverified",
+                image_digest="a" * 64,
+                package_manifest={},
+            )
+        )
+        expected_available[proj.id] = 1 if is_available else 0
+    db.commit()
+
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, stmt, _params, _ctx, _many):
+        if stmt.lstrip().upper().startswith("SELECT"):
+            statements.append(stmt)
+
+    event.listen(test_engine, "before_cursor_execute", capture)
+    try:
+        with testing_session_factory() as fresh:
+            items, next_cursor = list_workspace_training_contexts(
+                fresh, workspace_id=ws.id, limit=10
+            )
+    finally:
+        event.remove(test_engine, "before_cursor_execute", capture)
+
+    assert next_cursor is None
+    assert len(items) == 6
+    assert {item["project_id"]: item["available_environment_count"] for item in items} == (
+        expected_available
+    )
+    assert len(statements) <= 8, statements
+

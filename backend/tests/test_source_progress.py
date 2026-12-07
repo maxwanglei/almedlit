@@ -193,3 +193,152 @@ def test_annotation_progress_handles_over_1000_submitted_items_on_sqlite(
 
     by_version = {entry["dataset_version_id"]: entry for entry in progress}
     assert by_version[version.id]["submitted"] == count
+
+
+def test_annotation_progress_uses_grouped_counts_and_skips_unrelated_decisions(
+    db, workflow_scope, workflow_data, testing_session_factory, test_engine
+):
+    from sqlalchemy import event
+
+    from al_medlit.workflow import models, schemas, service
+
+    scope, data = workflow_scope, workflow_data
+    other_task = service.create_task_version(
+        db,
+        schemas.TaskVersionCreate(
+            project_id=scope.project.id,
+            task_definition_id=data.task.id,
+            task_kind="classification",
+            input_schema={"text": "string"},
+            output_schema={"label": ["positive", "negative"]},
+        ),
+        scope.manager,
+    )
+
+    datasets = []
+    versions = []
+    for ds_idx in range(5):
+        ds = service.create_dataset(
+            db,
+            schemas.DatasetCreate(
+                project_id=scope.project.id,
+                name=f"Multi dataset {ds_idx}",
+                source_type="upload",
+            ),
+            scope.manager,
+        )
+        ver = service.create_dataset_version(
+            db,
+            schemas.DatasetVersionCreate(
+                project_id=scope.project.id,
+                dataset_id=ds.id,
+                source_revision=f"multi-{ds_idx}",
+                source_format="jsonl",
+                items=[
+                    schemas.DatasetItemCreate(
+                        stable_key="shared-key-0",
+                        payload={"text": f"Dataset {ds_idx} item 0"},
+                    ),
+                    schemas.DatasetItemCreate(
+                        stable_key="shared-key-1",
+                        payload={"text": f"Dataset {ds_idx} item 1"},
+                    ),
+                ],
+            ),
+            scope.manager,
+        )
+        datasets.append(ds)
+        versions.append(ver)
+
+    # Submit shared-key-0 only in dataset 0; create unsubmitted draft in dataset 1
+    # and a different-task submission in dataset 2.
+    round_0 = service.create_annotation_round(
+        db,
+        schemas.AnnotationRoundCreate(
+            project_id=scope.project.id,
+            name="Round 0",
+            dataset_version_id=versions[0].id,
+            task_version_id=data.task_version.id,
+            assistance_policy="blind",
+            reannotation_mode="full_dataset",
+            annotator_user_ids=[scope.annotator.id],
+        ),
+        scope.manager,
+    )
+    service.transition_annotation_round(db, scope.project.id, round_0.id, "open")
+    round_0_items = service.list_round_items(db, scope.project.id, round_0.id)
+    dec_0 = _decision(db, scope, round_0_items[0], scope.annotator)
+    _submit(db, scope, round_0, dec_0, scope.annotator)
+
+    round_1 = service.create_annotation_round(
+        db,
+        schemas.AnnotationRoundCreate(
+            project_id=scope.project.id,
+            name="Round 1 draft decision only",
+            dataset_version_id=versions[1].id,
+            task_version_id=data.task_version.id,
+            assistance_policy="blind",
+            reannotation_mode="full_dataset",
+            annotator_user_ids=[scope.annotator.id],
+        ),
+        scope.manager,
+    )
+    service.transition_annotation_round(db, scope.project.id, round_1.id, "open")
+    round_1_items = service.list_round_items(db, scope.project.id, round_1.id)
+    _decision(db, scope, round_1_items[0], scope.annotator)
+
+    round_2 = service.create_annotation_round(
+        db,
+        schemas.AnnotationRoundCreate(
+            project_id=scope.project.id,
+            name="Round 2 other task",
+            dataset_version_id=versions[2].id,
+            task_version_id=other_task.id,
+            assistance_policy="blind",
+            reannotation_mode="full_dataset",
+            annotator_user_ids=[scope.annotator.id],
+        ),
+        scope.manager,
+    )
+    service.transition_annotation_round(db, scope.project.id, round_2.id, "open")
+    round_2_items = service.list_round_items(db, scope.project.id, round_2.id)
+    dec_2 = _decision(db, scope, round_2_items[0], scope.annotator)
+    _submit(db, scope, round_2, dec_2, scope.annotator)
+    project_id = scope.project.id
+    task_version_id = data.task_version.id
+    version_ids = [v.id for v in versions]
+    db.commit()
+
+    statements: list[str] = []
+    loaded_decision_ids: list[int] = []
+
+    def capture(_conn, _cursor, stmt, _params, _ctx, _many):
+        if stmt.lstrip().upper().startswith("SELECT"):
+            statements.append(stmt)
+
+    def on_orm_load(instance, _ctx):
+        loaded_decision_ids.append(instance.id)
+
+    event.listen(test_engine, "before_cursor_execute", capture)
+    event.listen(models.RoundSubmission, "load", on_orm_load)
+    event.listen(models.RoundAnnotationDecision, "load", on_orm_load)
+    try:
+        with testing_session_factory() as fresh:
+            progress = annotation_progress(
+                fresh, project_id, task_version_id=task_version_id
+            )
+    finally:
+        event.remove(test_engine, "before_cursor_execute", capture)
+        event.remove(models.RoundSubmission, "load", on_orm_load)
+        event.remove(models.RoundAnnotationDecision, "load", on_orm_load)
+
+    by_version = {entry["dataset_version_id"]: entry["submitted"] for entry in progress}
+    assert by_version[version_ids[0]] == 1
+    assert by_version[version_ids[1]] == 0
+    assert by_version[version_ids[2]] == 0
+    assert by_version[version_ids[3]] == 0
+    assert by_version[version_ids[4]] == 0
+    assert loaded_decision_ids == []
+    assert any("GROUP BY" in stmt.upper() and "COUNT(" in stmt.upper() for stmt in statements)
+    assert len(statements) <= 5, statements
+

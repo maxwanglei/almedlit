@@ -8,7 +8,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, contains_eager, selectinload
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
@@ -20,6 +20,8 @@ from al_medlit.model_artifacts import service
 from al_medlit.model_artifacts.models import (
     ArtifactPackage,
     ArtifactPackageFile,
+    ArtifactPackageReference,
+    ArtifactPackageRetention,
     BaseModelAsset,
 )
 from al_medlit.model_artifacts.schemas import (
@@ -68,22 +70,54 @@ def list_artifact_packages(
 ):
     member = assert_project_member(db, current_user, project_id, min_role="trainer")
     enforce_capability(db, project_id=project_id, key="training")
-    query = db.query(ArtifactPackage).filter(ArtifactPackage.project_id == project_id)
+    is_manager = _manager_access(current_user, member)
+    query = (
+        db.query(ArtifactPackage)
+        .join(ArtifactPackage.retention)
+        .options(
+            contains_eager(ArtifactPackage.retention),
+            selectinload(ArtifactPackage.files),
+            selectinload(ArtifactPackage.outgoing_references).joinedload(
+                ArtifactPackageReference.target_package
+            ),
+        )
+        .filter(ArtifactPackage.project_id == project_id)
+    )
+    if not is_manager:
+        query = query.filter(
+            ArtifactPackageRetention.archived_at.is_(None),
+            ArtifactPackageRetention.purged_at.is_(None),
+        )
     if readiness:
         query = query.filter(ArtifactPackage.readiness == readiness)
     if model_family:
         query = query.filter(ArtifactPackage.model_family == model_family)
-    packages = query.order_by(ArtifactPackage.created_at.desc()).limit(limit).all()
-    packages = [
-        package
-        for package in packages
-        if service.artifact_package_visible_to_role(
-            db,
-            package,
-            is_manager=_manager_access(current_user, member),
-        )
-    ]
-    return [service.public_package_descriptor(package) for package in packages]
+    ordered_query = query.order_by(
+        ArtifactPackage.created_at.desc(),
+        ArtifactPackage.id.desc(),
+    )
+    # Apply visibility filtering before truncating to `limit` so hidden
+    # manager-only or restricted packages do not crowd out visible entries.
+    visible_packages: list[ArtifactPackage] = []
+    batch_size = min(max(limit, 50), 500)
+    offset = 0
+    while len(visible_packages) < limit:
+        batch = ordered_query.offset(offset).limit(batch_size).all()
+        if not batch:
+            break
+        for package in batch:
+            if service.artifact_package_visible_to_role(
+                db,
+                package,
+                is_manager=is_manager,
+            ):
+                visible_packages.append(package)
+                if len(visible_packages) >= limit:
+                    break
+        if len(batch) < batch_size:
+            break
+        offset += len(batch)
+    return [service.public_package_descriptor(package) for package in visible_packages]
 
 
 @router.get("/artifact-packages/{package_id}", response_model=ArtifactPackageRead)

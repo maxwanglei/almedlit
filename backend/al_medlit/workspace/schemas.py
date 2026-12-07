@@ -4,6 +4,7 @@ from typing import Self
 from pydantic import BaseModel, Field, model_validator
 
 from al_medlit.auth.schemas import ActionTokenRequest, SessionResponse, validate_public_password
+from al_medlit.core import capabilities as cap
 
 
 class InviteAcceptanceResponse(SessionResponse):
@@ -109,7 +110,7 @@ class InviteAccept(BaseModel):
 
 
 class JoinRequestCreate(BaseModel):
-    message: str | None = None
+    message: str | None = Field(default=None, max_length=2_000)
 
 
 class InviteTokenAccept(InviteAccept, ActionTokenRequest):
@@ -146,4 +147,9 @@ class CapabilitiesRead(BaseModel):
 
 class CapabilityUpdate(BaseModel):
     preset: str
-    overrides: list[str] = Field(default_factory=list)
+    overrides: list[str] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def validate_preset_and_overrides(self) -> Self:
+        self.overrides = cap.validate_capability_selection(self.preset, self.overrides)
+        return self

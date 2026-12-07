@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, contains_eager, joinedload
 
 from al_medlit.auth.models import User
 from al_medlit.auth.schemas import MembershipRead, MeResponse, UserRead
@@ -536,6 +536,7 @@ def me_response(db: Session, user: User) -> MeResponse:
     memberships = (
         db.query(WorkspaceMember)
         .join(Workspace)
+        .options(contains_eager(WorkspaceMember.workspace))
         .filter(WorkspaceMember.user_id == user.id)
         .order_by(WorkspaceMember.id)
         .all()
@@ -884,6 +885,7 @@ def create_join_request(
     user_id: int,
     *,
     message: str | None,
+    expected_join_code: str | None = None,
 ) -> WorkspaceJoinRequest:
     applicant = (
         db.query(User)
@@ -897,6 +899,11 @@ def create_join_request(
     # Serialize with approval and membership changes so an approved member
     # cannot race a second pending request into existence.
     workspace = lock_workspace_for_update(db, workspace_id)
+    if expected_join_code is not None and (
+        workspace.join_code is None
+        or not secrets.compare_digest(workspace.join_code, expected_join_code)
+    ):
+        raise NotFoundError("No workspace found for that join code")
     _require_team_workspace(workspace)
     if get_member(db, workspace_id, user_id) is not None:
         raise ConflictError("You are already a member of this workspace")

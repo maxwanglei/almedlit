@@ -14,7 +14,7 @@ def effective_capabilities_for_workspace(db: Session, workspace_id: int) -> set[
     selected = cap.preset_keys(ws.capability_preset, ws.capability_overrides or [])
     return cap.effective_capabilities(
         selected,
-        profile=settings.deployment_profile,
+        profile=cap.normalize_deployment_profile(settings.deployment_profile),
         workspace_kind=ws.kind,
     )
 
@@ -42,15 +42,12 @@ def set_capability(
         minimum_role="admin",
     )
 
-    valid_presets = set(cap.PRESETS) | {"custom"}
-    if preset not in valid_presets:
-        raise ValidationError(f"Unknown preset '{preset}'")
-    if preset == "custom":
-        unknown = set(overrides or []) - set(cap.CAPABILITIES)
-        if unknown:
-            raise ValidationError(f"Unknown capability keys: {sorted(unknown)}")
+    try:
+        validated_overrides = cap.validate_capability_selection(preset, overrides)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
 
     ws.capability_preset = preset
-    ws.capability_overrides = list(overrides or [])
+    ws.capability_overrides = validated_overrides
     db.flush()
     return ws

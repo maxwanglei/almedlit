@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from al_medlit.auth.models import User
+from al_medlit.auth.security import create_access_token
 from al_medlit.core.exceptions import ConflictError, ValidationError
 from al_medlit.core.storage import ObjectNotFoundError
 from al_medlit.lineage.models import LineageEdge
@@ -33,7 +34,7 @@ from al_medlit.model_artifacts.service import (
     verify_artifact_package,
 )
 from al_medlit.project.models import Project
-from al_medlit.workspace.models import Workspace
+from al_medlit.workspace.models import Workspace, WorkspaceMember
 
 
 def _workspace_project(db, *, suffix: str = "one", workspace=None):
@@ -1202,3 +1203,104 @@ def test_three_phase_reuse_blocks_concurrent_archive_during_phase2_verification(
             reservation_id=None,
         )
     assert archived_during_verify is True
+
+
+def test_list_artifact_packages_filters_trainer_visibility_before_limit(
+    db, client, object_storage
+):
+    manager, workspace, project = _workspace_project(db, suffix="list-visibility")
+    workspace.capability_preset = "full"
+    trainer = User(
+        username="artifact-visibility-trainer",
+        password_hash="not-used",
+        display_name="Trainer",
+    )
+    db.add(trainer)
+    db.flush()
+    db.add_all(
+        [
+            WorkspaceMember(workspace_id=workspace.id, user_id=manager.id, role="manager"),
+            WorkspaceMember(workspace_id=workspace.id, user_id=trainer.id, role="trainer"),
+        ]
+    )
+    db.commit()
+
+    visible_first = publish_artifact_package(
+        db,
+        object_storage,
+        project_id=project.id,
+        data=_neural_spec(
+            display_name="Visible older",
+            license_info={"access_mode": "downloadable"},
+        ),
+        files=_neural_files(),
+        actor_user_id=manager.id,
+    )
+    visible_second = publish_artifact_package(
+        db,
+        object_storage,
+        project_id=project.id,
+        data=_neural_spec(
+            display_name="Visible newer",
+            license_info={"access_mode": "execution_only"},
+        ),
+        files=_neural_files(),
+        actor_user_id=manager.id,
+    )
+    hidden_manager_only = publish_artifact_package(
+        db,
+        object_storage,
+        project_id=project.id,
+        data=_neural_spec(
+            display_name="Hidden manager only",
+            license_info={"access_mode": "manager_only"},
+        ),
+        files=_neural_files(),
+        actor_user_id=manager.id,
+    )
+    hidden_archived = publish_artifact_package(
+        db,
+        object_storage,
+        project_id=project.id,
+        data=_neural_spec(
+            display_name="Hidden archived",
+            license_info={"access_mode": "downloadable"},
+        ),
+        files=_neural_files(),
+        actor_user_id=manager.id,
+    )
+    request_artifact_package_archive(
+        db,
+        package=hidden_archived,
+        actor_user_id=manager.id,
+        reason="Retired before trainer list",
+    )
+    db.commit()
+
+    trainer_headers = {"Authorization": f"Bearer {create_access_token(trainer.id)}"}
+    manager_headers = {"Authorization": f"Bearer {create_access_token(manager.id)}"}
+
+    trainer_two = client.get(
+        f"/api/projects/{project.id}/artifact-packages",
+        params={"limit": 2},
+        headers=trainer_headers,
+    )
+    assert trainer_two.status_code == 200, trainer_two.text
+    assert [pkg["id"] for pkg in trainer_two.json()] == [visible_second.id, visible_first.id]
+
+    trainer_one = client.get(
+        f"/api/projects/{project.id}/artifact-packages",
+        params={"limit": 1},
+        headers=trainer_headers,
+    )
+    assert trainer_one.status_code == 200, trainer_one.text
+    assert [pkg["id"] for pkg in trainer_one.json()] == [visible_second.id]
+
+    manager_two = client.get(
+        f"/api/projects/{project.id}/artifact-packages",
+        params={"limit": 2},
+        headers=manager_headers,
+    )
+    assert manager_two.status_code == 200, manager_two.text
+    assert [pkg["id"] for pkg in manager_two.json()] == [hidden_archived.id, hidden_manager_only.id]
+
