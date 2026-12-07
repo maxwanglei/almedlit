@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from al_medlit.training.contracts import validate_safe_token_regex
+
 
 class EvidenceConventionalConfig(BaseModel):
     """Options shared by sentence-scoring and sequence baselines.
@@ -84,10 +86,5 @@ class EvidenceCRFConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_token_pattern(self):
-        import re
-
-        try:
-            re.compile(self.token_pattern)
-        except re.error as exc:
-            raise ValueError("token_pattern must be a valid regular expression") from exc
+        validate_safe_token_regex(self.token_pattern, field_name="token_pattern")
         return self

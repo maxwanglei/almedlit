@@ -7,10 +7,77 @@ send executable frontend code or HTML through a descriptor.
 
 from __future__ import annotations
 
+import re
+import re._constants as _re_constants
+import re._parser as _re_parser
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+
+
+def accumulation_group_size(
+    batch_number: int,
+    total_batches: int,
+    accumulation_steps: int,
+) -> int:
+    """Return the batch count in a 1-indexed gradient-accumulation window."""
+
+    group_start = ((batch_number - 1) // accumulation_steps) * accumulation_steps
+    return min(accumulation_steps, total_batches - group_start)
+
+
+def validate_safe_token_regex(
+    pattern: str,
+    *,
+    field_name: str = "token_pattern",
+    max_length: int = 256,
+) -> str:
+    """Reject empty, invalid, backreferencing, or catastrophic ReDoS token regexes."""
+
+    if not pattern or len(pattern) > max_length:
+        raise ValueError(f"{field_name} must be between 1 and {max_length} characters")
+    try:
+        re.compile(pattern)
+        parsed = _re_parser.parse(pattern)
+    except re.error as exc:
+        raise ValueError(f"{field_name} must be a valid regular expression") from exc
+
+    def _walk(nodes, *, in_repeat: bool) -> None:
+        for op, av in nodes:
+            if op in {
+                _re_constants.MAX_REPEAT,
+                _re_constants.MIN_REPEAT,
+                _re_constants.POSSESSIVE_REPEAT,
+            }:
+                _min_count, max_count, child = av
+                if in_repeat:
+                    raise ValueError(f"{field_name} cannot contain nested quantifiers")
+                repeats_multiple = (
+                    max_count == _re_constants.MAXREPEAT or max_count > 1
+                )
+                _walk(child, in_repeat=repeats_multiple)
+            elif op == _re_constants.BRANCH:
+                if in_repeat:
+                    raise ValueError(f"{field_name} cannot contain quantified alternations")
+                _, branches = av
+                for branch in branches:
+                    _walk(branch, in_repeat=in_repeat)
+            elif op == _re_constants.SUBPATTERN:
+                _, _, _, child = av
+                _walk(child, in_repeat=in_repeat)
+            elif op == _re_constants.ATOMIC_GROUP:
+                _walk(av, in_repeat=in_repeat)
+            elif op in {_re_constants.ASSERT, _re_constants.ASSERT_NOT}:
+                if in_repeat:
+                    raise ValueError(f"{field_name} cannot contain quantified lookarounds")
+                _, child = av
+                _walk(child, in_repeat=in_repeat)
+            elif op in {_re_constants.GROUPREF, _re_constants.GROUPREF_EXISTS}:
+                raise ValueError(f"{field_name} cannot contain backreferences")
+
+    _walk(parsed, in_repeat=False)
+    return pattern
 
 
 class ModelFamily(StrEnum):

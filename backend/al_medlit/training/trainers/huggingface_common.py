@@ -15,6 +15,7 @@ from typing import Any
 
 from al_medlit.core.archive import FORBIDDEN_PICKLE_SUFFIXES
 from al_medlit.core.exceptions import ValidationError
+from al_medlit.training.contracts import accumulation_group_size
 from al_medlit.training.recipe_registry import training_recipes
 from al_medlit.training.trainers.contracts import (
     TrainerPreflight,
@@ -358,6 +359,16 @@ def execute_torch_training(
         precision == "fp16" and device.type in {"cuda", "mps", "npu"}
     )
     autocast_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+
+    def autocast_context():
+        if not autocast_enabled:
+            return nullcontext()
+        return torch.autocast(
+            device_type=device.type,
+            dtype=autocast_dtype,
+            enabled=True,
+        )
+
     scaler = (
         torch.amp.GradScaler(device.type)
         if precision == "fp16" and device.type in {"cuda", "npu"}
@@ -370,19 +381,9 @@ def execute_torch_training(
     while remaining_batches > 0:
         epoch_batches = min(len(loader), remaining_batches)
         for batch_index, batch in enumerate(islice(loader, epoch_batches)):
-            group_start = (batch_index // accumulation) * accumulation
-            group_size = min(accumulation, epoch_batches - group_start)
+            group_size = accumulation_group_size(batch_index + 1, epoch_batches, accumulation)
             batch = _move_to_device(batch, device)
-            context = (
-                torch.autocast(
-                    device_type=device.type,
-                    dtype=autocast_dtype,
-                    enabled=True,
-                )
-                if autocast_enabled
-                else nullcontext()
-            )
-            with context:
+            with autocast_context():
                 loss = model(**batch).loss / group_size
             if not math.isfinite(float(loss.detach().cpu())):
                 raise ValidationError("Training produced a non-finite loss")
@@ -409,11 +410,7 @@ def execute_torch_training(
         with torch.no_grad():
             for batch in validation_loader:
                 batch = _move_to_device(batch, device)
-                with torch.autocast(
-                    device_type=device.type,
-                    dtype=autocast_dtype,
-                    enabled=autocast_enabled,
-                ):
+                with autocast_context():
                     evaluation_loss = float(model(**batch).loss.detach().cpu())
                 if not math.isfinite(evaluation_loss):
                     raise ValidationError("Validation produced a non-finite loss")

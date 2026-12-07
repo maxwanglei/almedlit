@@ -14,6 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from al_medlit.training.contracts import validate_safe_token_regex
 from al_medlit.training.model_types.evidence_neural.config import EvidenceNeuralConfig
 from al_medlit.training.model_types.evidence_neural.data import EvidenceTextDocument
 
@@ -42,10 +43,7 @@ class VocabularyPayload(BaseModel):
             raise ValueError("Vocabulary tokens must be unique")
         if any(not token or "\x00" in token for token in self.tokens):
             raise ValueError("Vocabulary contains an unsafe token")
-        try:
-            re.compile(self.tokenizer_pattern)
-        except re.error as exc:
-            raise ValueError("Vocabulary tokenizer_pattern is invalid") from exc
+        validate_safe_token_regex(self.tokenizer_pattern, field_name="tokenizer_pattern")
         return self
 
 

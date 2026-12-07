@@ -2577,3 +2577,313 @@ def test_materialize_feedback_run_ack_loss_preserves_worker_claim_without_503(
     assert result.status == "running"
     assert result.failure_code is None
     assert result.completed_at is None
+
+
+def test_training_input_excludes_validation_labels_without_declared_schema(db):
+    from al_medlit.training.run_execution import _load_pinned_run, _training_input
+    from al_medlit.training.trainers.huggingface_tasks import HuggingFaceSequenceTrainer
+
+    storage = MemoryObjectStorage()
+    scope = _training_run_fixture(
+        db,
+        storage=storage,
+        suffix="val-leakage",
+        plugin_key="huggingface_sequence",
+        recipe_key="transformer_sequence_classification",
+        environment_class="transformer-cpu",
+        with_base_model=True,
+    )
+    dynamic_task_def = service.create_task_definition(
+        db,
+        schemas.TaskDefinitionCreate(
+            project_id=scope.project.id,
+            key="dynamic-classification-val-leakage",
+            name="Dynamic Classification",
+        ),
+        scope.actor,
+    )
+    dynamic_task = service.create_task_version(
+        db,
+        schemas.TaskVersionCreate(
+            project_id=scope.project.id,
+            task_definition_id=dynamic_task_def.id,
+            task_kind="classification",
+            input_schema={"text": "string"},
+            output_schema={},
+            label_rules={},
+            metrics=["accuracy"],
+            trainer_compatibility=["huggingface_sequence"],
+        ),
+        scope.actor,
+    )
+    dataset = service.create_dataset(
+        db,
+        schemas.DatasetCreate(
+            project_id=scope.project.id,
+            name="Dynamic labels dataset",
+            source_type="public_registry",
+        ),
+        scope.actor,
+    )
+    dataset_version = service.create_dataset_version(
+        db,
+        schemas.DatasetVersionCreate(
+            project_id=scope.project.id,
+            dataset_id=dataset.id,
+            source_uri="hf://example/reviews-v2",
+            source_revision="2" * 40,
+            source_format="jsonl",
+            data_schema={"text": "string"},
+            provenance={"registry": "huggingface"},
+            license_info={"name": "apache-2.0"},
+            items=[
+                schemas.DatasetItemCreate(
+                    stable_key="train-pos",
+                    group_key="g-train-pos",
+                    payload={"text": "clear benefit"},
+                ),
+                schemas.DatasetItemCreate(
+                    stable_key="train-neg",
+                    group_key="g-train-neg",
+                    payload={"text": "no benefit"},
+                ),
+                schemas.DatasetItemCreate(
+                    stable_key="val-only",
+                    group_key="g-val-only",
+                    payload={"text": "ambiguous result"},
+                ),
+                schemas.DatasetItemCreate(
+                    stable_key="test-1",
+                    group_key="g-test-1",
+                    payload={"text": "held out"},
+                ),
+            ],
+        ),
+        scope.actor,
+    )
+    split_map = service.create_split_map(
+        db,
+        schemas.SplitMapCreate(
+            project_id=scope.project.id,
+            dataset_version_id=dataset_version.id,
+            name="leakage-splits",
+            strategy="grouped",
+            assignments={
+                "train-pos": "train",
+                "train-neg": "train",
+                "val-only": "validation",
+                "test-1": "test",
+            },
+            protected_splits=["test"],
+        ),
+        scope.actor,
+    )
+    label_set = service.create_label_set_version(
+        db,
+        schemas.LabelSetVersionCreate(
+            project_id=scope.project.id,
+            dataset_version_id=dataset_version.id,
+            task_version_id=dynamic_task.id,
+            name="leakage-labels",
+            source_kind="imported",
+            labels={
+                "train-pos": {"label": "positive"},
+                "train-neg": {"label": "negative"},
+                "val-only": {"label": "val_secret_class"},
+                "test-1": {"label": "positive"},
+            },
+        ),
+        scope.actor,
+    )
+    training_dataset = service.create_training_dataset_version(
+        db,
+        schemas.TrainingDatasetVersionCreate(
+            project_id=scope.project.id,
+            name="leakage-training-data",
+            dataset_version_id=dataset_version.id,
+            task_version_id=dynamic_task.id,
+            label_set_version_ids=[label_set.id],
+            split_map_id=split_map.id,
+            composition=[{"label_set_version_id": label_set.id, "policy": "inherit"}],
+            preprocessing={"normalization": "none"},
+        ),
+        scope.actor,
+    )
+    run = service.create_training_run(
+        db,
+        schemas.TrainingRunCreate(
+            project_id=scope.project.id,
+            registered_model_id=scope.registered.id,
+            task_version_id=dynamic_task.id,
+            training_dataset_version_id=training_dataset.id,
+            recipe_version_id=scope.recipe_version.id,
+            environment_id=scope.environment.id,
+            storage_policy_id=scope.storage_policy.id,
+            idempotency_key="run-val-leakage-dynamic",
+            evaluation_plan={"splits": ["validation"], "metrics": ["accuracy"]},
+            config=scope.run.config,
+            seed=17,
+            artifact_reservation_bytes=1024 * 1024,
+        ),
+        scope.actor,
+    )
+
+    pinned = _load_pinned_run(db, run)
+    training_input = _training_input(
+        db,
+        pinned,
+        {"target_field": "label"},
+        base_model=None,
+    )
+    assert training_input.label_vocabulary == ("negative", "positive")
+    assert "val_secret_class" not in training_input.label_vocabulary
+
+    with pytest.raises(ValidationError, match="val_secret_class"):
+        HuggingFaceSequenceTrainer().plan(
+            recipe_key="transformer_sequence_classification",
+            config={
+                "base_model_asset_id": 1,
+                "input_field": "text",
+                "target_field": "label",
+            },
+            training_input=training_input.model_copy(
+                update={"base_model_fingerprint": "a" * 64}
+            ),
+            seed=42,
+        )
+
+
+def test_promoted_candidate_retention_mutated_only_after_quota_lock(db, monkeypatch):
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.model_artifacts.models import ArtifactPackageRetention
+    from al_medlit.training import run_execution as run_execution_module
+
+    storage = MemoryObjectStorage()
+    scope = _training_run_fixture(
+        db,
+        storage=storage,
+        suffix="candidate-retention-order",
+        evaluation_plan={"splits": ["test"], "metrics": ["accuracy"]},
+    )
+    trainer = FakeTrainer(
+        key="sklearn_tfidf",
+        recipe_key="tfidf_logistic_regression",
+        runtime_class="classical-cpu",
+        output_name="model.skops",
+    )
+    trainers = TrainerPluginRegistry()
+    trainers.register(trainer)
+    evaluators = EvaluatorPluginRegistry()
+    evaluators.register(
+        FakeEvaluator(recipe_key="tfidf_logistic_regression", trainer=trainer)
+    )
+
+    published_kinds: list[str] = []
+    candidate_ids: list[int] = []
+
+    def tracking_publisher(session, pub_storage, **kwargs):
+        package = artifact_service.publish_artifact_package(
+            session, pub_storage, **kwargs
+        )
+        published_kinds.append(package.package_kind)
+        if package.package_kind == "model_candidate":
+            candidate_ids.append(package.id)
+        return package
+
+    quota_observations: list[dict] = []
+    original_lock_quota = artifact_quota.lock_workspace_artifact_quota
+
+    def spying_lock_quota(session, *, workspace_id):
+        if "trained_model" in published_kinds and candidate_ids:
+            dirty_types = {type(obj).__name__ for obj in session.dirty}
+            candidate_ret = (
+                session.query(ArtifactPackageRetention)
+                .filter(ArtifactPackageRetention.package_id == candidate_ids[0])
+                .one()
+            )
+            quota_observations.append(
+                {
+                    "dirty_types": dirty_types,
+                    "new_count": len(session.new),
+                    "pinned": candidate_ret.pinned,
+                    "retention_class": candidate_ret.retention_class,
+                }
+            )
+        return original_lock_quota(session, workspace_id=workspace_id)
+
+    monkeypatch.setattr(
+        artifact_quota, "lock_workspace_artifact_quota", spying_lock_quota
+    )
+
+    completed = execute_training_run(
+        db,
+        storage,
+        training_run_id=scope.run.id,
+        trainer_registry=trainers,
+        evaluator_registry=evaluators,
+        artifact_publisher=tracking_publisher,
+    )
+    assert completed.status == "succeeded"
+    assert quota_observations
+    first_after_promote = quota_observations[0]
+    assert first_after_promote == {
+        "dirty_types": set(),
+        "new_count": 0,
+        "pinned": True,
+        "retention_class": "candidate",
+    }
+
+    db.expire_all()
+    version = db.get(models.ModelVersion, completed.output_model_version_id)
+    promoted_pkg = db.get(ArtifactPackage, version.checkpoint_package_id)
+    candidate_pkg = db.get(ArtifactPackage, candidate_ids[0])
+    assert candidate_pkg.retention.pinned is False
+    assert candidate_pkg.retention.retention_class == promoted_pkg.retention.retention_class
+    assert candidate_pkg.retention.expires_at == promoted_pkg.retention.expires_at
+
+    # Failure in _ensure_model_version leaves candidate retention unmutated.
+    fail_storage = MemoryObjectStorage()
+    fail_scope = _training_run_fixture(
+        db,
+        storage=fail_storage,
+        suffix="candidate-retention-fail",
+        evaluation_plan={"splits": ["test"], "metrics": ["accuracy"]},
+    )
+    fail_trainer = FakeTrainer(
+        key="sklearn_tfidf",
+        recipe_key="tfidf_logistic_regression",
+        runtime_class="classical-cpu",
+        output_name="model.skops",
+    )
+    fail_trainers = TrainerPluginRegistry()
+    fail_trainers.register(fail_trainer)
+    fail_evaluators = EvaluatorPluginRegistry()
+    fail_evaluators.register(
+        FakeEvaluator(recipe_key="tfidf_logistic_regression", trainer=fail_trainer)
+    )
+
+    def broken_ensure_model_version(*_args, **_kwargs):
+        raise RuntimeError("model version persistence failed")
+
+    monkeypatch.setattr(
+        run_execution_module, "_ensure_model_version", broken_ensure_model_version
+    )
+    with pytest.raises(RuntimeError, match="model version persistence failed"):
+        execute_training_run(
+            db,
+            fail_storage,
+            training_run_id=fail_scope.run.id,
+            trainer_registry=fail_trainers,
+            evaluator_registry=fail_evaluators,
+        )
+    db.expire_all()
+    candidate_after_fail = (
+        db.query(ArtifactPackage)
+        .filter(
+            ArtifactPackage.project_id == fail_scope.project.id,
+            ArtifactPackage.package_kind == "model_candidate",
+        )
+        .one()
+    )
+    assert candidate_after_fail.retention.pinned is True
+    assert candidate_after_fail.retention.retention_class == "candidate"

@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from al_medlit.training.model_types.evidence_conventional.config import (
+    EvidenceCRFConfig,
     EvidenceRandomForestConfig,
     EvidenceSVMConfig,
 )
@@ -212,3 +213,37 @@ def test_crf_runner_packages_native_model_and_reloads_when_installed(tmp_path):
     )
     assert len(labels) == 2
     assert set(labels).issubset({"O", "B", "I"})
+
+
+@pytest.mark.parametrize(
+    "unsafe_pattern",
+    [
+        "",
+        r"(\w+)+",
+        r"([a-z]+)*",
+        r"(a|aa)+",
+        r"(a?a?)+",
+        r"(a{1,5}){2,}",
+        r"(a+)+?",
+        r"(a)\1+",
+        r"(?=(a+)+)\w+",
+        "a" * 300,
+    ],
+)
+def test_crf_config_rejects_unsafe_nested_quantifier_token_patterns(unsafe_pattern):
+    with pytest.raises(PydanticValidationError):
+        EvidenceCRFConfig(token_pattern=unsafe_pattern)
+
+
+@pytest.mark.parametrize(
+    "safe_pattern",
+    [
+        r"(?u)\b\w\w+\b",
+        r"[A-Za-z0-9_-]+",
+        r"\b(?:\w+-\w+|\w+)\b",
+        r"[A-Za-z]+(?:'[A-Za-z]+)?",
+    ],
+)
+def test_crf_config_accepts_safe_token_patterns(safe_pattern):
+    config = EvidenceCRFConfig(token_pattern=safe_pattern)
+    assert config.token_pattern == safe_pattern

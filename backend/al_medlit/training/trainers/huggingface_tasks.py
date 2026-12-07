@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.training.trainers.contracts import (
@@ -26,6 +28,56 @@ from al_medlit.training.trainers.huggingface_common import (
     validate_task_kind,
     write_json,
 )
+
+_PREFIX_SPACE_MODEL_TYPES = frozenset(
+    {
+        "bart",
+        "deberta",
+        "gpt2",
+        "gpt_neo",
+        "gpt_neox",
+        "gptj",
+        "led",
+        "longformer",
+        "roberta",
+    }
+)
+_PREFIX_SPACE_TOKENIZER_CLASSES = frozenset(
+    {
+        "BartTokenizer",
+        "BartTokenizerFast",
+        "DebertaTokenizer",
+        "DebertaTokenizerFast",
+        "GPT2Tokenizer",
+        "GPT2TokenizerFast",
+        "LEDTokenizer",
+        "LEDTokenizerFast",
+        "LongformerTokenizer",
+        "LongformerTokenizerFast",
+        "RobertaTokenizer",
+        "RobertaTokenizerFast",
+    }
+)
+
+
+def _needs_prefix_space_from_files(base_model_path: Path) -> bool:
+    for filename, key, allowed in (
+        ("config.json", "model_type", _PREFIX_SPACE_MODEL_TYPES),
+        ("tokenizer_config.json", "tokenizer_class", _PREFIX_SPACE_TOKENIZER_CLASSES),
+    ):
+        file_path = base_model_path / filename
+        if not file_path.is_file():
+            continue
+        try:
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, Mapping):
+            raw = str(payload.get(key) or "").strip()
+            candidate = raw.lower() if key == "model_type" else raw
+            if candidate in allowed:
+                return True
+    return False
 
 
 def _nonempty_text(row: Mapping, field: str, row_index: int) -> str:
@@ -445,11 +497,17 @@ class HuggingFaceTokenTrainer(_HuggingFaceTaskTrainer):
         output_contract = plan.manifest["output_contract"]
         labels = output_contract["labels"]
         label_to_id = output_contract["label_to_id"]
+        tokenizer_kwargs: dict[str, Any] = {
+            "local_files_only": True,
+            "trust_remote_code": False,
+            "use_fast": True,
+        }
+        needs_prefix_space = _needs_prefix_space_from_files(base_model_path)
+        if needs_prefix_space:
+            tokenizer_kwargs["add_prefix_space"] = True
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             base_model_path,
-            local_files_only=True,
-            trust_remote_code=False,
-            use_fast=True,
+            **tokenizer_kwargs,
         )
         model_config = transformers.AutoConfig.from_pretrained(
             base_model_path,
@@ -459,6 +517,16 @@ class HuggingFaceTokenTrainer(_HuggingFaceTaskTrainer):
             label2id=label_to_id,
             id2label={index: label for label, index in label_to_id.items()},
         )
+        config_model_type = str(getattr(model_config, "model_type", "") or "").strip().lower()
+        if not needs_prefix_space and (
+            config_model_type in _PREFIX_SPACE_MODEL_TYPES
+            or getattr(tokenizer, "add_prefix_space", None) is False
+        ):
+            tokenizer = transformers.AutoTokenizer.from_pretrained(
+                base_model_path,
+                **tokenizer_kwargs,
+                add_prefix_space=True,
+            )
         model = transformers.AutoModelForTokenClassification.from_pretrained(
             base_model_path,
             config=model_config,

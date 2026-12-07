@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from al_medlit.training.contracts import accumulation_group_size
 from al_medlit.training.model_types.evidence_neural.config import (
     EvidenceBiLSTMConfig,
     EvidenceCNNConfig,
@@ -385,8 +386,18 @@ def fit_neural_model(
             tensors = _collate(torch, batch, device=device, include_labels=True)
             output = bundle.model(**tensors)
             loss = output["loss"]
-            cumulative_loss += float(loss.detach().to("cpu"))
-            (loss / config.gradient_accumulation_steps).backward()
+            if loss is None:
+                raise RuntimeError("Neural training produced no loss")
+            loss_value = float(loss.detach().to("cpu"))
+            if not math.isfinite(loss_value):
+                raise RuntimeError("Neural training produced a non-finite loss")
+            cumulative_loss += loss_value
+            group_size = accumulation_group_size(
+                batch_number,
+                batch_count,
+                config.gradient_accumulation_steps,
+            )
+            (loss / group_size).backward()
             should_update = (
                 batch_number % config.gradient_accumulation_steps == 0
                 or batch_number == batch_count
@@ -622,14 +633,20 @@ def _mean_loss(torch, bundle, documents, *, device) -> float:
     with torch.no_grad():
         for batch in _batches(documents, bundle.config.batch_size):
             tensors = _collate(torch, batch, device=device, include_labels=True)
-            total += float(bundle.model(**tensors)["loss"].detach().to("cpu"))
+            loss = bundle.model(**tensors)["loss"]
+            if loss is None:
+                raise RuntimeError("Neural validation produced no loss")
+            loss_value = float(loss.detach().to("cpu"))
+            if not math.isfinite(loss_value):
+                raise RuntimeError("Neural validation produced a non-finite loss")
+            total += loss_value
             count += 1
     return total / count
 
 
 def _linear_schedule(step: int, total_steps: int, warmup_steps: int) -> float:
     if warmup_steps and step < warmup_steps:
-        return max(1e-12, step / warmup_steps)
+        return max(1e-12, (step + 1) / warmup_steps)
     remaining = total_steps - step
     decay_steps = max(1, total_steps - warmup_steps)
     return max(0.0, remaining / decay_steps)

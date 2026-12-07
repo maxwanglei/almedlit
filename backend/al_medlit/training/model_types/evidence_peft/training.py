@@ -15,6 +15,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from al_medlit.training.contracts import accumulation_group_size
 from al_medlit.training.evaluation.evidence import (
     EvidenceBlockEvaluator,
     EvidenceEvaluationContext,
@@ -163,7 +164,12 @@ def train_peft_adapter(
             loss = output.loss if hasattr(output, "loss") else output["loss"]
             if loss is None or not bool(torch.isfinite(loss)):
                 raise RuntimeError("PEFT training produced a non-finite loss")
-            (loss / config.gradient_accumulation_steps).backward()
+            group_size = accumulation_group_size(
+                batch_number,
+                batch_count,
+                config.gradient_accumulation_steps,
+            )
+            (loss / group_size).backward()
             epoch_loss += float(loss.detach().to("cpu"))
             supervised_tokens += token_count
             should_update = (

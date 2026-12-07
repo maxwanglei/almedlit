@@ -238,3 +238,48 @@ def test_real_torch_model_initialization_uses_execution_seed(task, monkeypatch, 
                 seed=42,
             )
     assert torch.equal(weights[0], weights[1])
+
+
+def test_real_torch_cpu_fp16_with_validation_skips_cpu_fp16_autocast(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    if getattr(torch.backends, "mps", None):
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    if getattr(torch, "npu", None):
+        monkeypatch.setattr(torch.npu, "is_available", lambda: False)
+
+    autocast_calls = []
+    original_autocast = torch.autocast
+
+    def spy_autocast(*args, **kwargs):
+        autocast_calls.append((args, kwargs))
+        return original_autocast(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "autocast", spy_autocast)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor([[0.5]], dtype=torch.float32))
+
+        def forward(self, x):
+            prediction = x @ self.weight
+            return SimpleNamespace(loss=(prediction.float() - 0.75).square().mean())
+
+    metrics = execute_torch_training(
+        torch=torch,
+        model=Model(),
+        train_rows=[{"x": 1.0}] * 2,
+        validation_rows=[{"x": 1.0}],
+        collator=lambda rows: {"x": torch.tensor([[row["x"]] for row in rows])},
+        config={
+            "epochs": 1,
+            "batch_size": 1,
+            "learning_rate": 0.01,
+            "gradient_accumulation_steps": 1,
+            "mixed_precision": "fp16",
+        },
+        seed=42,
+    )
+    assert autocast_calls == []
+    assert metrics["validation_loss"] is not None

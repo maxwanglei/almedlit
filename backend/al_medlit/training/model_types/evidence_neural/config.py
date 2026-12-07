@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from al_medlit.training.contracts import validate_safe_token_regex
 
 EvidenceDevice = Literal["auto", "cpu", "mps", "cuda", "ascend"]
 
@@ -53,10 +54,7 @@ class EvidenceNeuralConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_tokenizer_and_labels(self):
-        try:
-            re.compile(self.tokenizer_pattern)
-        except re.error as exc:
-            raise ValueError("tokenizer_pattern must be a valid regular expression") from exc
+        validate_safe_token_regex(self.tokenizer_pattern, field_name="tokenizer_pattern")
         if self.labels != ("O", "B", "I"):
             raise ValueError("Evidence-block v1 labels must be ordered as O, B, I")
         return self

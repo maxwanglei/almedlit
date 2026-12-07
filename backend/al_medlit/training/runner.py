@@ -26,6 +26,7 @@ from al_medlit.core.archive import (
     extract_zip_bounded,
 )
 from al_medlit.inference.scores import label_probabilities, synthetic_logits
+from al_medlit.training.contracts import accumulation_group_size
 
 RUNNER_SCHEMA_VERSION = "al-medlit-job-v1"
 RESULT_SCHEMA_VERSION = "al-medlit-job-result-v1"
@@ -932,11 +933,16 @@ def _train_real_checkpoint(
             loss = output["loss"]
             if loss is None or not torch.isfinite(loss):
                 raise RunnerError("Training produced a non-finite loss")
-            (loss / config.gradient_accumulation_steps).backward()
+            batch_number = batch_index // config.batch_size + 1
+            group_size = accumulation_group_size(
+                batch_number,
+                batches_per_epoch,
+                config.gradient_accumulation_steps,
+            )
+            (loss / group_size).backward()
             loss_value = float(loss.detach().cpu())
             losses.append(loss_value)
             epoch_losses.append(loss_value)
-            batch_number = batch_index // config.batch_size + 1
             if (
                 batch_number % config.gradient_accumulation_steps == 0
                 or batch_index + config.batch_size >= len(order)

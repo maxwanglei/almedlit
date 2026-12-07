@@ -631,7 +631,8 @@ def _training_input(
         label = composed.labels[stable_key]
         row[target_field] = _label_value(label, target_field)
         rows_by_split[split].append(row)
-        labels_used.append(label)
+        if split == "train":
+            labels_used.append(label)
     if not rows_by_split["train"]:
         raise ValidationError(
             "Training dataset has no labeled items assigned to the train split"
@@ -1911,6 +1912,7 @@ def execute_training_run(
             if retention not in _KNOWN_RETENTION_CLASSES:
                 retention = "indefinite"
             evaluation_result = None
+            promoted_candidate: ArtifactPackage | None = None
             if evaluation_requested:
                 candidate_package = artifact_publisher(
                     db,
@@ -2020,9 +2022,7 @@ def execute_training_run(
                         reservation_id=run.artifact_reservation_id,
                         keep_reservation_open=True,
                     )
-                    candidate_package.retention.pinned = False
-                    candidate_package.retention.retention_class = retention
-                    candidate_package.retention.expires_at = package.retention.expires_at
+                    promoted_candidate = candidate_package
                 else:
                     package = candidate_package
             else:
@@ -2070,6 +2070,10 @@ def execute_training_run(
                 pinned,
                 payload,
             )
+            if promoted_candidate is not None:
+                promoted_candidate.retention.pinned = False
+                promoted_candidate.retention.retention_class = retention
+                promoted_candidate.retention.expires_at = package.retention.expires_at
             evaluation = None
             if evaluation_result is not None:
                 evaluation = _record_protected_evaluation_result(
