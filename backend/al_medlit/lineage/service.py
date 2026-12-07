@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections import deque
 from collections.abc import Iterable
 from typing import Any
 
@@ -36,6 +37,17 @@ from al_medlit.lineage.schemas import (
 from al_medlit.project.models import Project, TaskAssignment
 from al_medlit.storage_reclaim import service as storage_reclaim_service
 from al_medlit.training.windowing import assign_grouped_splits
+
+_LINEAGE_IN_BATCH_SIZE = 400
+DEFAULT_LINEAGE_GRAPH_MAX_DEPTH = 16
+DEFAULT_LINEAGE_GRAPH_MAX_NODES = 500
+
+
+def _chunked[T](values: Iterable[T], size: int = _LINEAGE_IN_BATCH_SIZE) -> Iterable[list[T]]:
+    """Yield bounded slices so lineage IN(...) queries stay under SQLite parameter limits."""
+    items = list(values)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -296,7 +308,7 @@ def _derive_frozen_annotation_contents(
 
     for snapshot_document in snapshot_documents.values():
         for target_version_id in sorted(requested_targets):
-            assignment_query = db.query(TaskAssignment).filter(
+            base_assignment_query = db.query(TaskAssignment).filter(
                 TaskAssignment.project_id == project_id,
                 TaskAssignment.document_id == snapshot_document.document_id,
                 TaskAssignment.structure_version_id
@@ -305,10 +317,15 @@ def _derive_frozen_annotation_contents(
                 TaskAssignment.status.in_(_FROZEN_ASSIGNMENT_STATUSES),
             )
             if requested_guidelines:
-                assignment_query = assignment_query.filter(
-                    TaskAssignment.guideline_version_id.in_(requested_guidelines)
-                )
-            assignments = assignment_query.all()
+                assignments = []
+                for guideline_batch in _chunked(sorted(requested_guidelines), 400):
+                    assignments.extend(
+                        base_assignment_query.filter(
+                            TaskAssignment.guideline_version_id.in_(guideline_batch)
+                        ).all()
+                    )
+            else:
+                assignments = base_assignment_query.all()
             reviewer_ids = sorted({assignment.assignee_user_id for assignment in assignments})
             if not reviewer_ids:
                 continue
@@ -390,29 +407,40 @@ def _derive_frozen_annotation_contents(
             )
 
     items: list[AnnotationSetItemCreate] = []
-    gold_query = (
-        db.query(Annotation)
-        .join(EvidenceBlockAnnotation)
-        .filter(
-            Annotation.project_id == project_id,
-            Annotation.annotation_type == "evidence_block",
-            Annotation.status == "gold",
-            Annotation.document_id.in_(snapshot_documents),
-            EvidenceBlockAnnotation.target_version_id.in_(requested_targets),
-        )
+    gold_by_id: dict[int, Annotation] = {}
+    doc_batches = list(_chunked(sorted(snapshot_documents), 300))
+    target_batches = list(_chunked(sorted(requested_targets), 300))
+    guideline_batches = (
+        list(_chunked(sorted(requested_guidelines), 300)) if requested_guidelines else [None]
     )
-    if requested_guidelines:
-        gold_query = gold_query.filter(
-            Annotation.guideline_version_id.in_(requested_guidelines)
-        )
-    gold_annotations = (
-        gold_query.order_by(
-            Annotation.document_id,
-            EvidenceBlockAnnotation.target_version_id,
-            EvidenceBlockAnnotation.start_sentence_ordinal,
-            Annotation.id,
-        )
-        .all()
+    for doc_batch in doc_batches:
+        for target_batch in target_batches:
+            for guideline_batch in guideline_batches:
+                gold_query = (
+                    db.query(Annotation)
+                    .join(EvidenceBlockAnnotation)
+                    .filter(
+                        Annotation.project_id == project_id,
+                        Annotation.annotation_type == "evidence_block",
+                        Annotation.status == "gold",
+                        Annotation.document_id.in_(doc_batch),
+                        EvidenceBlockAnnotation.target_version_id.in_(target_batch),
+                    )
+                )
+                if guideline_batch is not None:
+                    gold_query = gold_query.filter(
+                        Annotation.guideline_version_id.in_(guideline_batch)
+                    )
+                for annotation in gold_query.all():
+                    gold_by_id[annotation.id] = annotation
+    gold_annotations = sorted(
+        gold_by_id.values(),
+        key=lambda ann: (
+            ann.document_id,
+            ann.evidence_block.target_version_id,
+            ann.evidence_block.start_sentence_ordinal,
+            ann.id,
+        ),
     )
     last_end_by_scope: dict[tuple[int, int, int], int] = {}
     for annotation in gold_annotations:
@@ -668,9 +696,18 @@ def register_export_artifact(
             raise ValidationError("An export must reference a corpus snapshot or annotation set")
         annotation_set = db.get(AnnotationSet, annotation_set_id) if annotation_set_id else None
         snapshot = db.get(CorpusSnapshot, corpus_snapshot_id) if corpus_snapshot_id else None
+        if annotation_set_id is not None and annotation_set is None:
+            raise ValidationError("Annotation set is not in project")
         if annotation_set is not None:
             if annotation_set.project_id != project_id:
                 raise ValidationError("Annotation set is not in project")
+            if (
+                corpus_snapshot_id is not None
+                and annotation_set.corpus_snapshot_id != corpus_snapshot_id
+            ):
+                raise ValidationError(
+                    "Annotation set does not belong to the requested corpus snapshot"
+                )
             snapshot = annotation_set.corpus_snapshot
             corpus_snapshot_id = snapshot.id
         if snapshot is None or snapshot.project_id != project_id:
@@ -796,52 +833,87 @@ def add_lineage_edge(
 
 
 def _is_reachable(db: Session, *, start_id: int, target_id: int) -> bool:
-    frontier = [start_id]
+    queue: deque[int] = deque([start_id])
     seen: set[int] = set()
-    while frontier:
-        current = frontier.pop()
-        if current == target_id:
-            return True
-        if current in seen:
-            continue
-        seen.add(current)
-        frontier.extend(
-            edge.downstream_artifact_id
-            for edge in db.query(LineageEdge)
-            .filter(LineageEdge.upstream_artifact_id == current)
-            .all()
-        )
+    while queue:
+        level_ids: list[int] = []
+        while queue:
+            current = queue.popleft()
+            if current == target_id:
+                return True
+            if current not in seen:
+                seen.add(current)
+                level_ids.append(current)
+        if not level_ids:
+            break
+        for batch in _chunked(level_ids):
+            for (downstream_id,) in (
+                db.query(LineageEdge.downstream_artifact_id)
+                .filter(LineageEdge.upstream_artifact_id.in_(batch))
+                .all()
+            ):
+                if downstream_id == target_id:
+                    return True
+                if downstream_id not in seen:
+                    queue.append(downstream_id)
     return False
 
 
-def lineage_graph(db: Session, artifact_id: int) -> tuple[list[LineageArtifact], list[LineageEdge]]:
+def lineage_graph(
+    db: Session,
+    artifact_id: int,
+    *,
+    max_depth: int = DEFAULT_LINEAGE_GRAPH_MAX_DEPTH,
+    max_nodes: int = DEFAULT_LINEAGE_GRAPH_MAX_NODES,
+) -> tuple[list[LineageArtifact], list[LineageEdge]]:
+    """Return bounded BFS connected lineage artifacts and edges around an artifact."""
+    if max_depth < 0:
+        raise ValidationError("max_depth must be non-negative")
+    if max_nodes < 1:
+        raise ValidationError("max_nodes must be at least 1")
     if db.get(LineageArtifact, artifact_id) is None:
         raise NotFoundError("Lineage artifact not found")
-    artifact_ids = {artifact_id}
-    frontier = [artifact_id]
+    artifact_ids: set[int] = {artifact_id}
+    level_ids: list[int] = [artifact_id]
     edges: dict[int, LineageEdge] = {}
-    while frontier:
-        current = frontier.pop()
-        adjacent = (
-            db.query(LineageEdge)
-            .filter(
-                (LineageEdge.upstream_artifact_id == current)
-                | (LineageEdge.downstream_artifact_id == current)
-            )
+    for _depth in range(max_depth):
+        if not level_ids or len(artifact_ids) >= max_nodes:
+            break
+        adjacent_by_id: dict[int, LineageEdge] = {}
+        for batch in _chunked(level_ids):
+            for edge in (
+                db.query(LineageEdge)
+                .filter(
+                    LineageEdge.upstream_artifact_id.in_(batch)
+                    | LineageEdge.downstream_artifact_id.in_(batch)
+                )
+                .order_by(LineageEdge.id)
+                .all()
+            ):
+                adjacent_by_id[edge.id] = edge
+        next_level: list[int] = []
+        for edge in sorted(adjacent_by_id.values(), key=lambda item: item.id):
+            new_nodes = [
+                candidate
+                for candidate in (edge.upstream_artifact_id, edge.downstream_artifact_id)
+                if candidate not in artifact_ids
+            ]
+            if len(artifact_ids) + len(new_nodes) > max_nodes:
+                continue
+            for candidate in new_nodes:
+                artifact_ids.add(candidate)
+                next_level.append(candidate)
+            edges[edge.id] = edge
+        level_ids = next_level
+    artifacts: list[LineageArtifact] = []
+    for batch in _chunked(sorted(artifact_ids)):
+        artifacts.extend(
+            db.query(LineageArtifact)
+            .filter(LineageArtifact.id.in_(batch))
+            .order_by(LineageArtifact.id)
             .all()
         )
-        for edge in adjacent:
-            edges[edge.id] = edge
-            for candidate in (edge.upstream_artifact_id, edge.downstream_artifact_id):
-                if candidate not in artifact_ids:
-                    artifact_ids.add(candidate)
-                    frontier.append(candidate)
-    artifacts = (
-        db.query(LineageArtifact)
-        .filter(LineageArtifact.id.in_(artifact_ids))
-        .order_by(LineageArtifact.id)
-        .all()
-    )
+    artifacts.sort(key=lambda artifact: artifact.id)
     return artifacts, sorted(edges.values(), key=lambda edge: edge.id)
 
 

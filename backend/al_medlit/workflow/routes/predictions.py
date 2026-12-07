@@ -183,9 +183,7 @@ def download_predictions(
     include_protected = has_assignment_bypass(
         current_user, assert_project_member(db, current_user, project_id)
     )
-    visible_total = service.visible_result_count(
-        db, run, include_protected=include_protected
-    )
+    rows = service.iter_result_rows(db, run, include_protected=include_protected)
 
     def chunks():
         buffer = io.StringIO(newline="")
@@ -193,17 +191,14 @@ def download_predictions(
         if format == "csv":
             writer.writeheader()
             yield buffer.getvalue()
-        for offset in range(0, visible_total, 200):
-            for row in service.result_rows(
-                db, run, offset=offset, limit=200, include_protected=include_protected
-            ):
-                if format == "jsonl":
-                    yield json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
-                else:
-                    buffer.seek(0)
-                    buffer.truncate(0)
-                    writer.writerow({key: _csv_cell(value) for key, value in row.items()})
-                    yield buffer.getvalue()
+        for row in rows:
+            if format == "jsonl":
+                yield json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+            else:
+                buffer.seek(0)
+                buffer.truncate(0)
+                writer.writerow({key: _csv_cell(value) for key, value in row.items()})
+                yield buffer.getvalue()
 
     return StreamingResponse(
         chunks(),

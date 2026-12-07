@@ -5,7 +5,7 @@ from collections import defaultdict
 from sqlalchemy.orm import Session
 
 from al_medlit.workflow import models
-from al_medlit.workflow.services.common import _scoped
+from al_medlit.workflow.services.common import _chunked, _scoped
 
 
 def annotation_progress(
@@ -77,20 +77,23 @@ def annotation_progress(
         dataset_version_ids = [
             version.id for version in versions if version.dataset_id == dataset_id
         ]
-        if not dataset_version_ids:
+        if not dataset_version_ids or not submitted_keys:
             continue
-        matched_rows = (
-            db.query(models.DatasetItem.dataset_version_id, models.DatasetItem.stable_key)
-            .filter(
-                models.DatasetItem.project_id == project_id,
-                models.DatasetItem.dataset_version_id.in_(dataset_version_ids),
-                models.DatasetItem.stable_key.in_(sorted(submitted_keys)),
-            )
-            .all()
-        )
         seen_per_version: dict[int, set[str]] = defaultdict(set)
-        for version_id, stable_key in matched_rows:
-            seen_per_version[version_id].add(stable_key)
+        sorted_keys = sorted(submitted_keys)
+        for version_batch in _chunked(dataset_version_ids, 400):
+            for key_batch in _chunked(sorted_keys, 400):
+                matched_rows = (
+                    db.query(models.DatasetItem.dataset_version_id, models.DatasetItem.stable_key)
+                    .filter(
+                        models.DatasetItem.project_id == project_id,
+                        models.DatasetItem.dataset_version_id.in_(version_batch),
+                        models.DatasetItem.stable_key.in_(key_batch),
+                    )
+                    .all()
+                )
+                for version_id, stable_key in matched_rows:
+                    seen_per_version[version_id].add(stable_key)
         for version_id, keys in seen_per_version.items():
             items_by_version[version_id] = len(keys)
     return [

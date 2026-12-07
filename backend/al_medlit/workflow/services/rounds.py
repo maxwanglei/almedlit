@@ -24,6 +24,7 @@ from al_medlit.workspace.models import WorkspaceMember
 from .common import (
     _actor_has_role,
     _canonical_hash,
+    _chunked,
     _commit,
     _next_sequence,
     _project,
@@ -34,6 +35,7 @@ from .common import (
     _validate_task_output,
 )
 from .feedback import create_feedback_decision
+from .holdout_queries import _array_values
 from .holdouts import lock_holdout_policy, validate_annotation_assistance
 from .workspace_training import (
     _workspace_projects_with_modules,
@@ -89,14 +91,17 @@ def _lock_and_validate_active_round_annotators(
 ) -> None:
     if not annotator_user_ids:
         return
-    annotators = (
-        db.query(User)
-        .filter(User.id.in_(sorted(set(annotator_user_ids))))
-        .order_by(User.id)
-        .populate_existing()
-        .with_for_update()
-        .all()
-    )
+    unique_ids = sorted(set(annotator_user_ids))
+    annotators: list[User] = []
+    for batch in _chunked(unique_ids):
+        annotators.extend(
+            db.query(User)
+            .filter(User.id.in_(batch))
+            .order_by(User.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
     active_annotator_ids = {user.id for user in annotators if user.is_active}
     inactive_or_missing = sorted(set(annotator_user_ids) - active_annotator_ids)
     if inactive_or_missing:
@@ -111,26 +116,30 @@ def _validate_locked_round_annotators(
     if not annotator_user_ids:
         return
     unique_ids = sorted(set(annotator_user_ids))
-    active_annotator_ids = {
-        user.id
-        for user in db.query(User)
-        .filter(User.id.in_(unique_ids))
-        .populate_existing()
-        .all()
-        if user.is_active
-    }
+    active_annotator_ids: set[int] = set()
+    member_user_ids: set[int] = set()
+    for batch in _chunked(unique_ids):
+        active_annotator_ids.update(
+            user.id
+            for user in db.query(User)
+            .filter(User.id.in_(batch))
+            .populate_existing()
+            .all()
+            if user.is_active
+        )
     if set(unique_ids) - active_annotator_ids:
         raise ValidationError("All round annotators must be active users")
-    member_user_ids = {
-        user_id
-        for (user_id,) in db.query(WorkspaceMember.user_id)
-        .filter(
-            WorkspaceMember.workspace_id == workspace_id,
-            WorkspaceMember.user_id.in_(unique_ids),
+    for batch in _chunked(unique_ids):
+        member_user_ids.update(
+            user_id
+            for (user_id,) in db.query(WorkspaceMember.user_id)
+            .filter(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.user_id.in_(batch),
+            )
+            .populate_existing()
+            .all()
         )
-        .populate_existing()
-        .all()
-    }
     if set(unique_ids) - member_user_ids:
         raise ValidationError("All round annotators must be project workspace members")
 
@@ -145,17 +154,19 @@ def _lock_round_annotators_and_workspace(
     workspace_service.lock_workspace_for_share(db, workspace_id)
     if annotator_user_ids:
         unique_ids = sorted(set(annotator_user_ids))
-        member_user_ids = {
-            user_id
-            for (user_id,) in db.query(WorkspaceMember.user_id)
-            .filter(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id.in_(unique_ids),
+        member_user_ids: set[int] = set()
+        for batch in _chunked(unique_ids):
+            member_user_ids.update(
+                user_id
+                for (user_id,) in db.query(WorkspaceMember.user_id)
+                .filter(
+                    WorkspaceMember.workspace_id == workspace_id,
+                    WorkspaceMember.user_id.in_(batch),
+                )
+                .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
+                .with_for_update()
+                .all()
             )
-            .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
-            .with_for_update()
-            .all()
-        }
         if set(unique_ids) - member_user_ids:
             raise ValidationError("All round annotators must be project workspace members")
 
@@ -200,20 +211,39 @@ def _document_entities_text(task: models.TaskVersion, item: models.DatasetItem) 
     return text
 
 
+def _dataset_items_for_selection(
+    db: Session,
+    *,
+    project_id: int,
+    dataset_version_id: int,
+    selection_set: models.SelectionSetVersion | None,
+) -> tuple[list[models.DatasetItem], set[int]]:
+    """Fetch dataset items for a round or validated selection set in bounded ID batches."""
+    base_query = db.query(models.DatasetItem).filter(
+        models.DatasetItem.project_id == project_id,
+        models.DatasetItem.dataset_version_id == dataset_version_id,
+    )
+    if selection_set is None:
+        return base_query.all(), set()
+    selected_ids = sorted({item["dataset_item_id"] for item in selection_set.items})
+    items: list[models.DatasetItem] = []
+    for batch in _chunked(selected_ids):
+        items.extend(base_query.filter(models.DatasetItem.id.in_(batch)).all())
+    return items, set(selected_ids)
+
+
 def _validate_document_entity_source(
     db: Session,
     task: models.TaskVersion,
     dataset: models.DatasetVersion,
     selection_set: models.SelectionSetVersion | None,
 ) -> None:
-    query = db.query(models.DatasetItem).filter(
-        models.DatasetItem.project_id == task.project_id,
-        models.DatasetItem.dataset_version_id == dataset.id,
+    items, selected_ids = _dataset_items_for_selection(
+        db,
+        project_id=task.project_id,
+        dataset_version_id=dataset.id,
+        selection_set=selection_set,
     )
-    if selection_set is not None:
-        selected_ids = {item["dataset_item_id"] for item in selection_set.items}
-        query = query.filter(models.DatasetItem.id.in_(selected_ids))
-    items = query.all()
     if selection_set is not None and {item.id for item in items} != selected_ids:
         raise ValidationError("Selected papers must belong to the pinned source dataset")
     document_ids: set[int] = set()
@@ -225,12 +255,14 @@ def _validate_document_entity_source(
                 raise ValidationError("Paper source document IDs must be positive integers")
             document_ids.add(document_id)
     if document_ids:
-        allowed_ids = {
-            document_id
-            for (document_id,) in db.query(Document.id)
-            .filter(Document.project_id == task.project_id, Document.id.in_(document_ids))
-            .all()
-        }
+        allowed_ids: set[int] = set()
+        for batch in _chunked(sorted(document_ids)):
+            allowed_ids.update(
+                document_id
+                for (document_id,) in db.query(Document.id)
+                .filter(Document.project_id == task.project_id, Document.id.in_(batch))
+                .all()
+            )
         if allowed_ids != document_ids:
             raise ValidationError("All referenced paper documents must belong to this project")
 
@@ -411,14 +443,12 @@ def create_annotation_round(
 
     if data.assistance_policy != "blind":
         lock_holdout_policy(db, data.project_id)
-        source_query = db.query(models.DatasetItem).filter(
-            models.DatasetItem.project_id == data.project_id,
-            models.DatasetItem.dataset_version_id == dataset.id,
+        source_items, selected_ids = _dataset_items_for_selection(
+            db,
+            project_id=data.project_id,
+            dataset_version_id=dataset.id,
+            selection_set=selection_set,
         )
-        if selection_set is not None:
-            selected_ids = {selected["dataset_item_id"] for selected in selection_set.items}
-            source_query = source_query.filter(models.DatasetItem.id.in_(selected_ids))
-        source_items = source_query.all()
         if selection_set is not None and len(source_items) != len(selected_ids):
             raise ValidationError("Selected items must belong to the round's pinned source dataset")
         validate_annotation_assistance(db, source_items, task.id, data.assistance_policy)
@@ -701,6 +731,13 @@ def list_workspace_round_work_contexts(
     if not project_ids:
         return []
 
+    if len(project_ids) <= 500:
+        project_filter = models.AnnotationRound.project_id.in_(project_ids)
+    else:
+        project_filter = models.AnnotationRound.project_id.in_(
+            _array_values(db, project_ids, integer=True)
+        )
+
     rounds = (
         db.query(
             models.AnnotationRound, Project, models.TaskVersion, models.TaskDefinition,
@@ -716,7 +753,7 @@ def list_workspace_round_work_contexts(
                    models.GuidelineRevision.id == models.AnnotationRound.guideline_revision_id)
         .outerjoin(models.Guideline, models.Guideline.id == models.GuidelineRevision.guideline_id)
         .filter(
-            models.AnnotationRound.project_id.in_(project_ids),
+            project_filter,
             models.AnnotationRound.status == "open",
         )
         .order_by(
@@ -844,6 +881,8 @@ def _resolve_round_history_annotator_id(
         and actor.id not in annotation_round.annotator_user_ids
     ):
         raise ForbiddenError("Current user is not assigned to this annotation round")
+    if annotation_round.status not in {"open", "closed"}:
+        raise ForbiddenError("Draft and cancelled rounds are accessible only to managers")
     return actor.id
 
 
@@ -1008,27 +1047,29 @@ def _lock_round_for_open_transition(
         candidate_ids = sorted(set(candidate.annotator_user_ids or []))
         project = _project(db, project_id)
         if candidate_ids:
-            (
-                db.query(User)
-                .filter(User.id.in_(candidate_ids))
-                .order_by(User.id)
-                .populate_existing()
-                .with_for_update()
-                .all()
-            )
+            for batch in _chunked(candidate_ids):
+                (
+                    db.query(User)
+                    .filter(User.id.in_(batch))
+                    .order_by(User.id)
+                    .populate_existing()
+                    .with_for_update()
+                    .all()
+                )
         workspace_service.lock_workspace_for_share(db, project.workspace_id)
         if candidate_ids:
-            (
-                db.query(WorkspaceMember)
-                .filter(
-                    WorkspaceMember.workspace_id == project.workspace_id,
-                    WorkspaceMember.user_id.in_(candidate_ids),
+            for batch in _chunked(candidate_ids):
+                (
+                    db.query(WorkspaceMember)
+                    .filter(
+                        WorkspaceMember.workspace_id == project.workspace_id,
+                        WorkspaceMember.user_id.in_(batch),
+                    )
+                    .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
+                    .populate_existing()
+                    .with_for_update()
+                    .all()
                 )
-                .order_by(WorkspaceMember.workspace_id, WorkspaceMember.user_id)
-                .populate_existing()
-                .with_for_update()
-                .all()
-            )
         locked_project = (
             db.query(Project)
             .filter(Project.id == project_id)
@@ -1319,12 +1360,10 @@ def create_round_submission(
         data.project_id, "Round item",
     )
     superseded_ids: set[int] = set()
-    for start in range(0, len(data.decision_ids), 500):
+    for batch in _chunked(data.decision_ids):
         superseded_ids.update(decision_id for (decision_id,) in db.query(
             models.RoundAnnotationDecision.supersedes_decision_id,
-        ).filter(models.RoundAnnotationDecision.supersedes_decision_id.in_(
-            data.decision_ids[start : start + 500],
-        )).all())
+        ).filter(models.RoundAnnotationDecision.supersedes_decision_id.in_(batch)).all())
     source_items = _scoped_many(
         db, models.DatasetItem,
         (item.dataset_item_id for item in items_by_id.values())

@@ -203,12 +203,57 @@ def ensure_trusted_training_recipe_version(
     return create_training_recipe_version(db, version_data, actor)
 
 
+def _minimum_device_memory_bytes(hardware_constraints: object) -> int:
+    """Validate and return minimum_device_memory_bytes as a non-negative integer."""
+    if not isinstance(hardware_constraints, dict):
+        raise ValidationError("Execution environment hardware_constraints must be a mapping")
+    if "minimum_device_memory_bytes" not in hardware_constraints:
+        return 0
+    value = hardware_constraints["minimum_device_memory_bytes"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValidationError(
+            "hardware_constraints.minimum_device_memory_bytes must be a non-negative integer"
+        )
+    return value
+
+
+def _validate_package_manifest_versions(
+    environment: models.ExecutionEnvironment,
+    report: RuntimeReadinessReport,
+    descriptor,
+    *,
+    error_cls: type[Exception],
+    mismatch_suffix: str,
+) -> None:
+    """Verify worker runtime dependency versions match the pinned environment manifest."""
+    for import_name, expected_version in environment.package_manifest.items():
+        distribution_name = descriptor.distributions.get(import_name, import_name)
+        actual_version = report.dependency_versions.get(import_name)
+        if actual_version is None:
+            matching_import = next(
+                (
+                    key
+                    for key, distribution in descriptor.distributions.items()
+                    if distribution == distribution_name
+                ),
+                None,
+            )
+            actual_version = (
+                report.dependency_versions.get(matching_import)
+                if matching_import is not None
+                else None
+            )
+        if str(actual_version) != str(expected_version):
+            raise error_cls(f"Worker package {distribution_name!r} {mismatch_suffix}")
+
+
 def create_execution_environment(
     db: Session, data: schemas.ExecutionEnvironmentCreate, actor: User
 ) -> models.ExecutionEnvironment:
     _project(db, data.project_id)
     if data.environment_class not in RUNTIME_PROFILES:
         raise ValidationError("Execution environment must use a supported runtime profile")
+    _minimum_device_memory_bytes(data.hardware_constraints)
     environment = models.ExecutionEnvironment(
         **data.model_dump(exclude={"image_digest"}),
         image_digest=f"sha256:{_normalized_sha256(data.image_digest)}",
@@ -270,30 +315,14 @@ def verify_execution_environment(
             validate_ready_runtime_report(report)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
-    for import_name, expected_version in environment.package_manifest.items():
-        distribution_name = descriptor.distributions.get(import_name, import_name)
-        actual_version = report.dependency_versions.get(import_name)
-        if actual_version is None:
-            matching_import = next(
-                (
-                    key
-                    for key, distribution in descriptor.distributions.items()
-                    if distribution == distribution_name
-                ),
-                None,
-            )
-            actual_version = (
-                report.dependency_versions.get(matching_import)
-                if matching_import is not None
-                else None
-            )
-        if str(actual_version) != str(expected_version):
-            raise ValidationError(
-                f"Worker package {distribution_name!r} does not match the pinned version"
-            )
-    minimum_memory = int(
-        environment.hardware_constraints.get("minimum_device_memory_bytes", 0) or 0
+    _validate_package_manifest_versions(
+        environment,
+        report,
+        descriptor,
+        error_cls=ValidationError,
+        mismatch_suffix="does not match the pinned version",
     )
+    minimum_memory = _minimum_device_memory_bytes(environment.hardware_constraints)
     if minimum_memory and int(report.device_memory_bytes or 0) < minimum_memory:
         raise ValidationError("Worker device memory is below the environment requirement")
     normalized_report = report.model_dump(mode="json")
@@ -331,28 +360,17 @@ def _validated_environment_readiness(
     ):
         raise ConflictError("Execution environment readiness attestation does not match")
     descriptor = RUNTIME_PROFILES[environment.environment_class]
-    for import_name, expected_version in environment.package_manifest.items():
-        distribution_name = descriptor.distributions.get(import_name, import_name)
-        actual_version = report.dependency_versions.get(import_name)
-        if actual_version is None:
-            matching_import = next(
-                (
-                    key
-                    for key, distribution in descriptor.distributions.items()
-                    if distribution == distribution_name
-                ),
-                None,
-            )
-            actual_version = (
-                report.dependency_versions.get(matching_import)
-                if matching_import is not None
-                else None
-            )
-        if str(actual_version) != str(expected_version):
-            raise ConflictError(f"Worker package {distribution_name!r} no longer matches its pin")
-    minimum_memory = int(
-        environment.hardware_constraints.get("minimum_device_memory_bytes", 0) or 0
+    _validate_package_manifest_versions(
+        environment,
+        report,
+        descriptor,
+        error_cls=ConflictError,
+        mismatch_suffix="no longer matches its pin",
     )
+    try:
+        minimum_memory = _minimum_device_memory_bytes(environment.hardware_constraints)
+    except ValidationError as exc:
+        raise ConflictError("Execution environment hardware constraints are invalid") from exc
     if minimum_memory and int(report.device_memory_bytes or 0) < minimum_memory:
         raise ConflictError("Worker device memory is below the environment requirement")
     return report

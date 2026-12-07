@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from al_medlit.auth.models import User
 from al_medlit.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     NotFoundError,
     ValidationError,
 )
@@ -62,12 +63,24 @@ def create_feedback_exposure(
 ) -> models.FeedbackExposure:
     lock_holdout_policy(db, data.project_id)
     item = _scoped(db, models.RoundItem, data.round_item_id, data.project_id, "Round item")
+    # Lock the item before its round, matching reveal_round_feedback and
+    # create_annotation_decision, so FK checks cannot deadlock with row locks.
+    db.query(models.RoundItem.id).filter(models.RoundItem.id == item.id).with_for_update(
+        read=True
+    ).one()
     annotation_round = _scoped(
         db,
         models.AnnotationRound,
         item.annotation_round_id,
         data.project_id,
         "Annotation round",
+    )
+    annotation_round = (
+        db.query(models.AnnotationRound)
+        .filter(models.AnnotationRound.id == annotation_round.id)
+        .populate_existing()
+        .with_for_update(read=True)
+        .one()
     )
     candidate = _scoped(
         db,
@@ -240,6 +253,11 @@ def create_feedback_decision(
         .with_for_update(read=True)
         .one()
     )
+    if (
+        not annotation_round.open_to_all_annotators
+        and actor.id not in annotation_round.annotator_user_ids
+    ):
+        raise ForbiddenError("Current user is not assigned to this annotation round")
     if annotation_round.status != "open":
         raise ConflictError(
             "Feedback decisions can only be recorded while the annotation round is open"

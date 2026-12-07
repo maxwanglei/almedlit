@@ -17,6 +17,7 @@ from al_medlit.workflow import models, schemas
 
 from .common import (
     _canonical_hash,
+    _chunked,
     _commit,
     _project,
     _scoped,
@@ -281,12 +282,18 @@ def compose_training_dataset_version(
         if not label_set.labels:
             raise ValidationError("The selected label set is empty")
         labeled_items = [item for item in items if item.stable_key in label_set.labels]
-        labeled_groups = {item.group_key or item.stable_key for item in labeled_items}
+
+    from .preparation import _prepared_provenance_items
+
+    provenance_items = _prepared_provenance_items(db, dataset_version)
+    group_key_by_item = _unified_group_keys(dataset_version, items, provenance_items)
+    if label_set is not None:
+        labeled_groups = {group_key_by_item[item.stable_key] for item in labeled_items}
         incomplete_groups = sorted({
-            item.group_key or item.stable_key
+            group_key_by_item[item.stable_key]
             for item in items
             if item.stable_key not in label_set.labels
-            and (item.group_key or item.stable_key) in labeled_groups
+            and group_key_by_item[item.stable_key] in labeled_groups
         })
         if incomplete_groups:
             raise ValidationError(
@@ -295,13 +302,9 @@ def compose_training_dataset_version(
                 + ", ".join(incomplete_groups[:5])
             )
 
-    from .preparation import _prepared_provenance_items
-
     split_constraints = source_split_constraints(
         db, dataset_version, items, data.task_version_id
     )
-    provenance_items = _prepared_provenance_items(db, dataset_version)
-    group_key_by_item = _unified_group_keys(dataset_version, items, provenance_items)
     if label_set is not None:
         assisted_keys = _assisted_training_keys(
             db,
@@ -526,13 +529,13 @@ def list_split_maps(
         return rows
 
     version_ids = sorted({row.dataset_version_id for row in rows})
-    versions = {
-        version.id: version
+    versions: dict[int, models.DatasetVersion] = {}
+    for batch in _chunked(version_ids):
         for version in db.query(models.DatasetVersion).filter(
             models.DatasetVersion.project_id == project_id,
-            models.DatasetVersion.id.in_(version_ids),
-        )
-    }
+            models.DatasetVersion.id.in_(batch),
+        ):
+            versions[version.id] = version
     protected_by_version = {
         version_id: protected_keys_for_dataset_version(db, version)
         for version_id, version in versions.items()

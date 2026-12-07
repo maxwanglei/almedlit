@@ -446,3 +446,265 @@ def test_add_lineage_edge_locks_project_and_handles_duplicate_integrity_error(
     assert recovered.downstream_artifact_id == second_downstream.id
     assert recovered.relationship_type == "exported_as"
     scope.db.commit()
+
+
+def test_lineage_graph_bounds_depth_and_nodes(frozen_scope):
+    from al_medlit.lineage.models import LineageArtifact
+    from al_medlit.lineage.service import add_lineage_edge, lineage_graph
+
+    scope = frozen_scope
+    chain = [
+        LineageArtifact(
+            project_id=scope.project.id,
+            artifact_type="corpus_snapshot",
+            schema_version="1.0",
+            content_hash=f"{index:064x}",
+            storage_key=f"projects/lineage/chain-{index}.json",
+            content_type="application/json",
+            size_bytes=10,
+            manifest={},
+        )
+        for index in range(25)
+    ]
+    scope.db.add_all(chain)
+    scope.db.flush()
+    for upstream, downstream in zip(chain, chain[1:], strict=False):
+        add_lineage_edge(
+            scope.db,
+            upstream_artifact_id=upstream.id,
+            downstream_artifact_id=downstream.id,
+            relationship_type="derived_from",
+        )
+    scope.db.commit()
+
+    depth_bounded_artifacts, depth_bounded_edges = lineage_graph(
+        scope.db, chain[0].id, max_depth=3, max_nodes=100
+    )
+    assert [a.id for a in depth_bounded_artifacts] == [a.id for a in chain[:4]]
+    assert len(depth_bounded_edges) == 3
+
+    node_bounded_artifacts, node_bounded_edges = lineage_graph(
+        scope.db, chain[0].id, max_depth=20, max_nodes=5
+    )
+    assert len(node_bounded_artifacts) == 5
+    bounded_ids = {a.id for a in node_bounded_artifacts}
+    assert all(
+        edge.upstream_artifact_id in bounded_ids and edge.downstream_artifact_id in bounded_ids
+        for edge in node_bounded_edges
+    )
+
+    default_artifacts, default_edges = lineage_graph(scope.db, chain[0].id)
+    assert len(default_artifacts) <= 17
+    assert len(default_edges) <= 16
+
+    with pytest.raises(ValidationError):
+        lineage_graph(scope.db, chain[0].id, max_depth=-1)
+    with pytest.raises(ValidationError):
+        lineage_graph(scope.db, chain[0].id, max_nodes=0)
+
+
+def test_register_export_artifact_rejects_mismatched_snapshot_and_missing_annotation_set(
+    frozen_scope,
+):
+    from al_medlit.lineage.service import register_export_artifact
+
+    scope = frozen_scope
+    _assignment(scope, scope.guidelines[0].id)
+    _coverage(scope, scope.guidelines[0].id, 0, 2)
+    aset = _freeze(scope, [scope.guidelines[0].id])
+
+    other_doc = corpus_service.create_document(
+        scope.db, DocumentCreate(project_id=scope.project.id, text="Other doc.")
+    )
+    other_struct = other_doc.active_structure_version
+    scope.db.commit()
+    other_snap = freeze_corpus_snapshot(
+        scope.db,
+        scope.storage,
+        project_id=scope.project.id,
+        data=CorpusSnapshotCreate(
+            name="other-snapshot",
+            documents=[
+                CorpusSnapshotDocumentCreate(
+                    document_id=other_doc.id,
+                    structure_version_id=other_struct.id,
+                    group_key=str(other_doc.id),
+                    source_hash=other_struct.source_hash,
+                )
+            ],
+        ),
+        actor_user_id=None,
+    )
+    import io
+
+    stored = scope.storage.put_stream("projects/export/mismatch.jsonl", io.BytesIO(b"{}\n"))
+    with pytest.raises(ValidationError, match="snapshot"):
+        register_export_artifact(
+            scope.db,
+            project_id=scope.project.id,
+            stored=stored,
+            format_key="evidence-blocks-v1",
+            file_name="mismatch.jsonl",
+            row_count=1,
+            actor_user_id=None,
+            corpus_snapshot_id=other_snap.id,
+            annotation_set_id=aset.id,
+        )
+    with pytest.raises(ValidationError, match="Annotation set"):
+        register_export_artifact(
+            scope.db,
+            project_id=scope.project.id,
+            stored=stored,
+            format_key="evidence-blocks-v1",
+            file_name="missing-aset.jsonl",
+            row_count=1,
+            actor_user_id=None,
+            corpus_snapshot_id=scope.snapshot.id,
+            annotation_set_id=999_999,
+        )
+
+
+def test_freeze_annotation_set_and_lineage_graph_handle_over_1000_ids_on_sqlite(
+    frozen_scope,
+):
+    import sqlite3
+
+    from al_medlit.corpus.models import Document, DocumentStructureVersion
+    from al_medlit.lineage.models import CorpusSnapshot, CorpusSnapshotDocument, LineageArtifact
+    from al_medlit.lineage.service import add_lineage_edge, lineage_graph
+
+    scope = frozen_scope
+    docs = [
+        Document(project_id=scope.project.id, text=f"Doc {idx}.", source="test", metadata_={})
+        for idx in range(1050)
+    ]
+    scope.db.add_all(docs)
+    scope.db.flush()
+    structs = [
+        DocumentStructureVersion(
+            document_id=doc.id,
+            version=1,
+            segmenter_name="test",
+            segmenter_version="1",
+            source_hash=f"{idx:064x}",
+            text_length=len(doc.text),
+            status="ready",
+        )
+        for idx, doc in enumerate(docs, start=100)
+    ]
+    scope.db.add_all(structs)
+    scope.db.flush()
+
+    snap_artifact = LineageArtifact(
+        project_id=scope.project.id,
+        artifact_type="corpus_snapshot",
+        schema_version="1.0",
+        content_hash="f" * 64,
+        storage_key="projects/lineage/big-snapshot.json",
+        content_type="application/json",
+        size_bytes=10,
+        manifest={},
+    )
+    scope.db.add(snap_artifact)
+    scope.db.flush()
+    big_snap = CorpusSnapshot(
+        project_id=scope.project.id,
+        artifact_id=snap_artifact.id,
+        name="big-snapshot",
+        split_strategy="document_grouped_80_10_10",
+        split_seed=42,
+        document_count=len(docs),
+        metadata_={},
+    )
+    scope.db.add(big_snap)
+    scope.db.flush()
+    scope.db.add_all(
+        [
+            CorpusSnapshotDocument(
+                snapshot_id=big_snap.id,
+                document_id=doc.id,
+                structure_version_id=struct.id,
+                split="train",
+                group_key=str(doc.id),
+                source_hash=struct.source_hash,
+            )
+            for doc, struct in zip(docs, structs, strict=True)
+        ]
+    )
+    scope.db.flush()
+
+    # Connect coverage + assignment to docs[0] so freeze_annotation_set reaches gold_query.
+    _assignment(scope, scope.guidelines[0].id)
+    _coverage(scope, scope.guidelines[0].id, 0, 0)
+    # Also attach docs[0] to big_snap with a sentence/coverage, or reuse scope.document in big_snap!
+    scope.db.add(
+        CorpusSnapshotDocument(
+            snapshot_id=big_snap.id,
+            document_id=scope.document.id,
+            structure_version_id=scope.structure.id,
+            split="train",
+            group_key=str(scope.document.id),
+            source_hash=scope.structure.source_hash,
+        )
+    )
+
+    # Also build a 1,050-node star graph for lineage_graph chunked artifact fetch.
+    hub = LineageArtifact(
+        project_id=scope.project.id,
+        artifact_type="corpus_snapshot",
+        schema_version="1.0",
+        content_hash="e" * 64,
+        storage_key="projects/lineage/hub.json",
+        content_type="application/json",
+        size_bytes=10,
+        manifest={},
+    )
+    leaves = [
+        LineageArtifact(
+            project_id=scope.project.id,
+            artifact_type="export",
+            schema_version="1.0",
+            content_hash=f"{idx:064x}",
+            storage_key=f"projects/lineage/leaf-{idx}.json",
+            content_type="application/json",
+            size_bytes=10,
+            manifest={},
+        )
+        for idx in range(5000, 6050)
+    ]
+    scope.db.add_all([hub, *leaves])
+    scope.db.flush()
+    for leaf in leaves:
+        add_lineage_edge(
+            scope.db,
+            upstream_artifact_id=hub.id,
+            downstream_artifact_id=leaf.id,
+            relationship_type="exported_as",
+        )
+    scope.db.commit()
+
+    raw_conn = scope.db.connection().connection.driver_connection
+    previous_limit = raw_conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    raw_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    try:
+        aset = freeze_annotation_set(
+            scope.db,
+            scope.storage,
+            project_id=scope.project.id,
+            data=AnnotationSetCreate(
+                name="big-frozen",
+                corpus_snapshot_id=big_snap.id,
+                target_version_ids=[scope.target.id],
+                guideline_version_ids=[scope.guidelines[0].id],
+            ),
+            actor_user_id=None,
+        )
+        assert aset.reviewed_region_count == 1
+
+        graph_artifacts, graph_edges = lineage_graph(
+            scope.db, hub.id, max_depth=2, max_nodes=1051
+        )
+        assert len(graph_artifacts) == 1051
+        assert len(graph_edges) == 1050
+    finally:
+        raw_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit)

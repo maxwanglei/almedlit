@@ -28,6 +28,7 @@ from al_medlit.workspace.models import WorkspaceMember
 MAX_DATASET_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_DATASET_UPLOAD_ITEMS = 100_000
 MAX_JSONL_LINE_BYTES = 1024 * 1024
+_IN_BATCH_SIZE = 500
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
     "all",
@@ -255,6 +256,15 @@ def _optional_package(db: Session, project_id: int, package_id: int | None) -> N
     _scoped(db, ArtifactPackage, package_id, project_id, "Artifact package")
 
 
+def _chunked[ValueT](
+    values: Iterable[ValueT], size: int = _IN_BATCH_SIZE
+) -> Iterable[list[ValueT]]:
+    """Yield bounded slices so IN(...) clauses stay safely under SQLite variable limits."""
+    items = list(values)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 def _scoped_many[ModelT](
     db: Session,
     model_type: type[ModelT],
@@ -264,11 +274,11 @@ def _scoped_many[ModelT](
 ) -> dict[int, ModelT]:
     ids = sorted(set(record_ids))
     records: dict[int, ModelT] = {}
-    for start in range(0, len(ids), 500):
-        batch = db.query(model_type).filter(
-            model_type.id.in_(ids[start : start + 500]), model_type.project_id == project_id,
+    for batch in _chunked(ids):
+        rows = db.query(model_type).filter(
+            model_type.id.in_(batch), model_type.project_id == project_id,
         ).all()
-        records.update({record.id: record for record in batch})
+        records.update({record.id: record for record in rows})
     if len(records) != len(ids):
         raise NotFoundError(f"{label} not found")
     return records

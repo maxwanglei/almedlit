@@ -419,3 +419,153 @@ def test_list_candidates_filters_before_bounded_paging_without_n_plus_one(db):
             user=scope.user,
             limit=inference_service.MAX_CANDIDATE_PAGE_SIZE + 1,
         )
+
+
+def test_download_predictions_uses_single_precomputation_and_keyset_pagination(
+    client, db, monkeypatch
+):
+    import json
+
+    from test_training_run_execution import (
+        FakeProbabilityModel,
+        MemoryObjectStorage,
+        _completed_tfidf_model,
+    )
+
+    from al_medlit.auth.security import create_access_token
+    from al_medlit.workflow import models, prediction_schemas, schemas, service
+    from al_medlit.workflow.services import predictions
+    from al_medlit.workflow.services.feedback_scoring import (
+        execute_feedback_scoring_run,
+        request_feedback_run_materialization,
+    )
+
+    monkeypatch.setenv("AL_MEDLIT_WORKER_IMAGE_DIGEST", "a" * 64)
+    storage = MemoryObjectStorage()
+    scope = _completed_tfidf_model(db, storage, suffix="download-keyset")
+    scope.project.settings = {"modules": ["data", "models", "annotate"]}
+    orig_items = (
+        db.query(models.DatasetItem)
+        .filter_by(dataset_version_id=scope.dataset.id)
+        .order_by(models.DatasetItem.id)
+        .all()
+    )
+    large_version = service.create_dataset_version(
+        db,
+        schemas.DatasetVersionCreate(
+            project_id=scope.project.id,
+            dataset_id=scope.dataset.dataset_id,
+            source_revision="large-download-rev",
+            source_format="jsonl",
+            items=[
+                schemas.DatasetItemCreate(
+                    stable_key=item.stable_key,
+                    group_key=item.group_key,
+                    payload=item.payload,
+                )
+                for item in orig_items
+            ]
+            + [
+                schemas.DatasetItemCreate(
+                    stable_key=f"dl-item-{idx:04d}",
+                    payload={"text": f"Abstract {idx} positive sample"},
+                )
+                for idx in range(420)
+            ],
+        ),
+        scope.actor,
+    )
+    db.commit()
+
+    run = predictions.create_prediction_run(
+        db,
+        scope.project.id,
+        prediction_schemas.PredictionRunCreate(
+            name="Keyset download predictions",
+            dataset_version_id=large_version.id,
+            model_version_id=scope.model_version.id,
+            request_key="keyset-download-req",
+        ),
+        scope.actor,
+    )
+    request_feedback_run_materialization(
+        db, project_id=scope.project.id, feedback_run_id=run.id, actor=scope.actor
+    )
+    run = execute_feedback_scoring_run(
+        db, storage, feedback_run_id=run.id, model_loader=lambda _: FakeProbabilityModel()
+    )
+    assert run.status == "completed"
+
+    protected_calls = 0
+    real_protected_candidate_item_ids = predictions._protected_candidate_item_ids
+
+    def spy_protected(*args, **kwargs):
+        nonlocal protected_calls
+        protected_calls += 1
+        return real_protected_candidate_item_ids(*args, **kwargs)
+
+    monkeypatch.setattr(predictions, "_protected_candidate_item_ids", spy_protected)
+
+    statements: list[tuple[str, tuple | dict]] = []
+
+    def capture(_connection, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append((statement, parameters))
+
+    def assert_keyset_queries() -> None:
+        candidate_queries = [
+            (stmt, params) for stmt, params in statements if "FROM feedback_candidates" in stmt
+        ]
+        assert len(candidate_queries) >= 3
+        for stmt, params in candidate_queries:
+            # SQLAlchemy compiles `.limit(n)` on SQLite as `LIMIT ? OFFSET ?` with offset=0.
+            if " OFFSET " in stmt.upper():
+                assert stmt.rstrip().upper().endswith("LIMIT ? OFFSET ?")
+                assert tuple(params)[-1] == 0
+        assert all("dataset_items.stable_key >" in stmt for stmt, _ in candidate_queries[1:])
+        assert not any("COUNT(" in stmt.upper() for stmt, _ in statements), statements
+
+    # First verify trainer (include_protected=False) download.
+    membership = db.query(WorkspaceMember).filter_by(
+        workspace_id=scope.workspace.id, user_id=scope.actor.id
+    ).one()
+    membership.role = "trainer"
+    db.commit()
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(scope.actor.id))}"}
+    bind = db.get_bind()
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        resp = client.get(
+            f"/api/projects/{scope.project.id}/prediction-runs/{run.id}/download?format=jsonl",
+            headers=headers,
+        )
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert resp.status_code == 200, resp.text
+    rows = [json.loads(line) for line in resp.text.splitlines()]
+    assert len(rows) > 400
+    assert protected_calls == 1
+    assert_keyset_queries()
+    keys = [(row["stable_key"], row["dataset_item_id"]) for row in rows]
+    assert keys == sorted(keys)
+    assert len(set(keys)) == len(keys)
+
+    # Also verify CSV download works with manager (include_protected=True).
+    membership.role = "manager"
+    db.commit()
+    protected_calls = 0
+    statements.clear()
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        csv_resp = client.get(
+            f"/api/projects/{scope.project.id}/prediction-runs/{run.id}/download?format=csv",
+            headers=headers,
+        )
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+    assert csv_resp.status_code == 200, csv_resp.text
+    assert protected_calls == 1
+    assert_keyset_queries()
+    assert len(csv_resp.text.splitlines()) == len(rows) + 2  # header + at least 1 protected item

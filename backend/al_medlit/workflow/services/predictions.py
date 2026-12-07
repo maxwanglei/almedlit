@@ -1,8 +1,9 @@
 """Standalone model predictions and explicit, transactional review handoff."""
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 
-from sqlalchemy import Integer, String, cast, select
+from sqlalchemy import Integer, String, and_, cast, or_, select
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
@@ -12,7 +13,7 @@ from al_medlit.workflow import models
 from al_medlit.workflow import prediction_schemas as schemas
 from al_medlit.workspace.models import WorkspaceMember
 
-from .common import _canonical_hash, _commit, _next_sequence, _scoped
+from .common import _canonical_hash, _chunked, _commit, _next_sequence, _scoped
 from .feedback_scoring import _validate_scoring_context
 from .holdout_queries import _array_values, _json_entries
 from .holdouts import protected_dataset_item_ids as _protected_items
@@ -152,11 +153,8 @@ def _output(db: Session, run: models.FeedbackRun) -> models.FeedbackSetVersion:
     return output
 
 
-def _submitted_items(
-    db: Session, run: models.FeedbackRun, item_ids: list[int] | None = None,
-) -> set[int]:
-    if item_ids is not None and not item_ids:
-        return set()
+def _submitted_keys(db: Session, run: models.FeedbackRun) -> set[str]:
+    """Return stable keys already submitted against the run's task and dataset lineage."""
     source_dataset_id = db.query(models.DatasetVersion.dataset_id).filter(
         models.DatasetVersion.id == run.dataset_version_id,
     ).scalar()
@@ -167,7 +165,7 @@ def _submitted_items(
     submitted_ids = select(cast(entries.c.value, Integer)).select_from(entries).correlate(
         models.RoundSubmission
     )
-    submitted_keys = {
+    return {
         stable_key
         for (stable_key,) in db.query(models.DatasetItem.stable_key)
         .join(
@@ -200,16 +198,32 @@ def _submitted_items(
         )
         .distinct()
     }
+
+
+def _submitted_items(
+    db: Session, run: models.FeedbackRun, item_ids: list[int] | None = None,
+) -> set[int]:
+    if item_ids is not None and not item_ids:
+        return set()
+    submitted_keys = _submitted_keys(db, run)
     if not submitted_keys:
         return set()
-    current_query = db.query(models.DatasetItem.id).filter(
-        models.DatasetItem.project_id == run.project_id,
-        models.DatasetItem.dataset_version_id == run.dataset_version_id,
-        models.DatasetItem.stable_key.in_(submitted_keys),
+    sorted_keys = sorted(submitted_keys)
+    id_batches = (
+        list(_chunked(sorted(set(item_ids)), 400)) if item_ids is not None else [None]
     )
-    if item_ids is not None:
-        current_query = current_query.filter(models.DatasetItem.id.in_(item_ids))
-    return {item_id for (item_id,) in current_query}
+    matched: set[int] = set()
+    for id_batch in id_batches:
+        for key_batch in _chunked(sorted_keys, 400):
+            current_query = db.query(models.DatasetItem.id).filter(
+                models.DatasetItem.project_id == run.project_id,
+                models.DatasetItem.dataset_version_id == run.dataset_version_id,
+                models.DatasetItem.stable_key.in_(key_batch),
+            )
+            if id_batch is not None:
+                current_query = current_query.filter(models.DatasetItem.id.in_(id_batch))
+            matched.update(item_id for (item_id,) in current_query)
+    return matched
 
 
 def _protected_candidate_item_ids(
@@ -279,6 +293,35 @@ def visible_result_count(
     ).count()
 
 
+def _input_field(db: Session, run: models.FeedbackRun) -> str:
+    """Resolve the model input payload field name for a prediction run."""
+    model = db.get(models.ModelVersion, run.model_version_id) if run.model_version_id else None
+    parameters = (model.parameters or {}) if model is not None else {}
+    return (parameters.get("fields") or {}).get("input_field", "text")
+
+
+def _format_result_row(
+    item: models.DatasetItem,
+    candidate: models.FeedbackCandidate,
+    *,
+    input_field: str,
+    already_submitted: bool,
+    protected: bool,
+) -> dict:
+    """Serialize one prediction candidate and dataset item pair for API/export output."""
+    return {
+        "dataset_item_id": item.id,
+        "stable_key": item.stable_key,
+        "title": str(item.payload.get("title") or item.stable_key),
+        "text": str(item.payload.get(input_field) or ""),
+        "prediction": candidate.output,
+        "confidence": candidate.score,
+        "uncertainty": (candidate.explanation or {}).get("uncertainty"),
+        "already_submitted": already_submitted,
+        "protected": protected,
+    }
+
+
 def result_page(
     db: Session,
     run: models.FeedbackRun,
@@ -313,23 +356,72 @@ def result_page(
         if include_protected
         else set()
     )
-    model = db.get(models.ModelVersion, run.model_version_id)
-    input_field = ((model.parameters or {}).get("fields") or {}).get("input_field", "text")
+    input_field = _input_field(db, run)
     rows = [
-        {
-            "dataset_item_id": item.id,
-            "stable_key": item.stable_key,
-            "title": str(item.payload.get("title") or item.stable_key),
-            "text": str(item.payload.get(input_field) or ""),
-            "prediction": candidate.output,
-            "confidence": candidate.score,
-            "uncertainty": (candidate.explanation or {}).get("uncertainty"),
-            "already_submitted": item.id in submitted,
-            "protected": item.id in protected,
-        }
+        _format_result_row(
+            item,
+            candidate,
+            input_field=input_field,
+            already_submitted=item.id in submitted,
+            protected=item.id in protected,
+        )
         for candidate, item in records
     ]
     return rows, visible_total
+
+
+def iter_result_rows(
+    db: Session,
+    run: models.FeedbackRun,
+    *,
+    include_protected: bool = True,
+    batch_size: int = 200,
+) -> Iterator[dict]:
+    """Precompute run metadata once, then stream rows via keyset pagination."""
+    output = _output(db, run)
+    protected_ids = _protected_candidate_item_ids(db, run, output)
+    submitted_keys = _submitted_keys(db, run)
+    input_field = _input_field(db, run)
+    base_query = _visible_results_query(
+        db,
+        run,
+        output,
+        include_protected=include_protected,
+        protected_ids=protected_ids,
+    ).order_by(models.DatasetItem.stable_key, models.DatasetItem.id)
+
+    def _generate() -> Iterator[dict]:
+        cursor: tuple[str, int] | None = None
+        while True:
+            page_query = base_query
+            if cursor is not None:
+                last_key, last_id = cursor
+                page_query = page_query.filter(
+                    or_(
+                        models.DatasetItem.stable_key > last_key,
+                        and_(
+                            models.DatasetItem.stable_key == last_key,
+                            models.DatasetItem.id > last_id,
+                        ),
+                    )
+                )
+            records = page_query.limit(batch_size).all()
+            if not records:
+                break
+            for candidate, item in records:
+                yield _format_result_row(
+                    item,
+                    candidate,
+                    input_field=input_field,
+                    already_submitted=item.stable_key in submitted_keys,
+                    protected=item.id in protected_ids,
+                )
+            if len(records) < batch_size:
+                break
+            last_item = records[-1][1]
+            cursor = (last_item.stable_key, last_item.id)
+
+    return _generate()
 
 
 def result_rows(
@@ -390,28 +482,33 @@ def create_review_round(
         if stored["request_hash"] != request_hash:
             raise ConflictError("Review request key was already used for another selection")
         return stored["result"]
-    items = (
-        db.query(models.DatasetItem)
-        .filter(
-            models.DatasetItem.id.in_(data.dataset_item_ids),
-            models.DatasetItem.project_id == project_id,
-            models.DatasetItem.dataset_version_id == run.dataset_version_id,
+    unique_item_ids = sorted(set(data.dataset_item_ids))
+    items: list[models.DatasetItem] = []
+    for batch in _chunked(unique_item_ids):
+        items.extend(
+            db.query(models.DatasetItem)
+            .filter(
+                models.DatasetItem.id.in_(batch),
+                models.DatasetItem.project_id == project_id,
+                models.DatasetItem.dataset_version_id == run.dataset_version_id,
+            )
+            .all()
         )
-        .all()
-    )
     if len(items) != len(data.dataset_item_ids):
         raise ValidationError("Every selected item must belong to this prediction dataset version")
-    candidate_ids = {
-        item_id
-        for (item_id,) in db.query(models.FeedbackCandidate.dataset_item_id)
-        .filter(
-            models.FeedbackCandidate.feedback_set_version_id == output.id,
-            models.FeedbackCandidate.project_id == project_id,
-            models.FeedbackCandidate.candidate_key == "primary",
-            models.FeedbackCandidate.dataset_item_id.in_(data.dataset_item_ids),
+    candidate_ids: set[int] = set()
+    for batch in _chunked(unique_item_ids):
+        candidate_ids.update(
+            item_id
+            for (item_id,) in db.query(models.FeedbackCandidate.dataset_item_id)
+            .filter(
+                models.FeedbackCandidate.feedback_set_version_id == output.id,
+                models.FeedbackCandidate.project_id == project_id,
+                models.FeedbackCandidate.candidate_key == "primary",
+                models.FeedbackCandidate.dataset_item_id.in_(batch),
+            )
+            .all()
         )
-        .all()
-    }
     if candidate_ids != set(data.dataset_item_ids):
         raise ValidationError("Each selected item must have a prediction in the pinned output")
     protected = _protected_items(db, items, run.task_version_id)

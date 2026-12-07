@@ -6,7 +6,19 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import String, and_, case, cast, func, literal, or_, select, true, type_coerce
+from sqlalchemy import (
+    Integer,
+    String,
+    and_,
+    case,
+    cast,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+    type_coerce,
+)
 from sqlalchemy.orm import Session, aliased
 
 from al_medlit.core.types import JSONType
@@ -43,9 +55,10 @@ def _json_entries(db: Session, value, *, array: bool = False):
     )
 
 
-def _array_values(db: Session, values):
+def _array_values(db: Session, values, *, integer: bool = False):
     entries = _json_entries(db, literal(list(values), type_=JSONType()), array=True)
-    return select(entries.c.value)
+    value = cast(entries.c.value, Integer) if integer else entries.c.value
+    return select(value)
 
 
 def _has_value(db: Session, array, values):

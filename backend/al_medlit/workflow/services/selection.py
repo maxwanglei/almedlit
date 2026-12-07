@@ -16,9 +16,11 @@ from al_medlit.workflow import access, models, schemas
 
 from .common import (
     _canonical_hash,
+    _chunked,
     _commit,
     _next_version,
     _scoped,
+    _scoped_many,
 )
 from .holdouts import lock_holdout_policy, protected_dataset_item_ids
 
@@ -175,13 +177,28 @@ def _unavailable_selection_item_ids(
 def _current_unavailable_items(
     db: Session, run: models.SelectionRun | models.FeedbackRun, unavailable: set[int],
 ) -> set[int]:
-    stable_keys = db.query(models.DatasetItem.stable_key).filter(
-        models.DatasetItem.id.in_(unavailable),
-    )
-    return {item_id for (item_id,) in db.query(models.DatasetItem.id).filter(
-        models.DatasetItem.dataset_version_id == run.dataset_version_id,
-        models.DatasetItem.stable_key.in_(stable_keys),
-    )}
+    if not unavailable:
+        return set()
+    stable_keys: set[str] = set()
+    for batch in _chunked(sorted(unavailable)):
+        stable_keys.update(
+            key
+            for (key,) in db.query(models.DatasetItem.stable_key).filter(
+                models.DatasetItem.id.in_(batch),
+            )
+        )
+    if not stable_keys:
+        return set()
+    result: set[int] = set()
+    for batch in _chunked(sorted(stable_keys)):
+        result.update(
+            item_id
+            for (item_id,) in db.query(models.DatasetItem.id).filter(
+                models.DatasetItem.dataset_version_id == run.dataset_version_id,
+                models.DatasetItem.stable_key.in_(batch),
+            )
+        )
+    return result
 
 
 def _eligible_selection_items(
@@ -1024,10 +1041,10 @@ def create_selection_set(
     ranks = [item.rank for item in data.items]
     if len(item_ids) != len(set(item_ids)) or len(ranks) != len(set(ranks)):
         raise ValidationError("Selection item IDs and ranks must be unique")
-    selected_items = [
-        _scoped(db, models.DatasetItem, item_id, data.project_id, "Dataset item")
-        for item_id in item_ids
-    ]
+    selected_by_id = _scoped_many(
+        db, models.DatasetItem, item_ids, data.project_id, "Dataset item"
+    )
+    selected_items = [selected_by_id[item_id] for item_id in item_ids]
     if any(item.dataset_version_id != run.dataset_version_id for item in selected_items):
         raise ValidationError("Selected items must belong to the selection dataset version")
 
