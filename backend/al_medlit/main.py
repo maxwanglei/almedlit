@@ -11,6 +11,7 @@ from al_medlit.administration.router import (
     admin_router,
 )
 from al_medlit.annotation.router import router as annotation_router
+from al_medlit.annotation.types import AnnotationValidationError
 from al_medlit.annotation_workbench.router import router as annotation_workbench_router
 from al_medlit.auth.dependencies import enforce_authentication
 from al_medlit.auth.logging import ActionTokenAccessFilter
@@ -85,6 +86,15 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.message},
+        )
+
+    @application.exception_handler(AnnotationValidationError)
+    async def _handle_annotation_validation_error(
+        _request: Request, exc: AnnotationValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": str(exc)},
         )
 
     @application.get("/health")

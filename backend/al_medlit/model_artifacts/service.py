@@ -1408,8 +1408,8 @@ def open_package_blob_stream(
 
     if blob is None or blob.status == "purged":
         raise ConflictError("Package file payload is no longer available")
-    stream = iter(storage.iter_bytes(blob.storage_key, chunk_size=chunk_size))
     try:
+        stream = iter(storage.iter_bytes(blob.storage_key, chunk_size=chunk_size))
         first_chunk = next(stream)
     except StopIteration:
         return iter(())

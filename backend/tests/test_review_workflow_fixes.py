@@ -175,3 +175,232 @@ def test_unprotected_doi_document_can_update_co_learning_patterns(db, workflow_s
 
     assert pattern.example_count == 1
     assert db.query(ErrorPattern).count() == 1
+
+
+def _setup_evidence_api_context(client, name: str) -> dict:
+    project_resp = client.post(
+        "/api/projects",
+        json={"name": name, "tasks": [{"annotation_type": "evidence_block"}], "settings": {}},
+    )
+    assert project_resp.status_code == 200, project_resp.text
+    project = project_resp.json()
+    task = project["tasks"][0]
+
+    guideline_resp = client.post(
+        "/api/guidelines",
+        json={
+            "project_id": project["id"],
+            "version_label": "v1",
+            "markdown": "Select sentence-aligned evidence.",
+        },
+    )
+    assert guideline_resp.status_code == 200, guideline_resp.text
+    guideline = guideline_resp.json()
+
+    document_resp = client.post(
+        "/api/documents",
+        json={
+            "project_id": project["id"],
+            "title": "Two-paragraph document",
+            "text": "Alpha improves outcomes.\n\nBeta is contextual. Gamma confirms benefit.",
+            "source": "manual",
+            "metadata_": {},
+        },
+    )
+    assert document_resp.status_code == 200, document_resp.text
+    document = document_resp.json()
+    structure_resp = client.get(f"/api/documents/{document['id']}/structure")
+    assert structure_resp.status_code == 200, structure_resp.text
+    structure = structure_resp.json()
+    assert len(structure["sentences"]) == 3
+
+    target_resp = client.post(
+        f"/api/projects/{project['id']}/evidence-targets",
+        json={
+            "task_id": task["id"],
+            "key": "benefit",
+            "name": "Treatment benefit",
+            "description": "Evidence of benefit",
+            "initial_version": {
+                "text": "Does the treatment improve outcomes?",
+                "guidance": "Select complete supporting sentences.",
+            },
+        },
+    )
+    assert target_resp.status_code == 200, target_resp.text
+    target = target_resp.json()
+    version = target["versions"][0]
+    activate_resp = client.post(
+        f"/api/projects/{project['id']}/evidence-targets/{target['id']}/activate",
+        json={"version_id": version["id"]},
+    )
+    assert activate_resp.status_code == 200, activate_resp.text
+
+    return {
+        "project": project,
+        "task": task,
+        "guideline": guideline,
+        "document": document,
+        "structure": structure,
+        "version": version,
+    }
+
+
+def _evidence_block_payload(ctx: dict, start_idx: int, end_idx: int) -> dict:
+    sentences = ctx["structure"]["sentences"]
+    return {
+        "project_id": ctx["project"]["id"],
+        "document_id": ctx["document"]["id"],
+        "annotation_type": "evidence_block",
+        "label": "supporting",
+        "guideline_version_id": ctx["guideline"]["id"],
+        "evidence_block": {
+            "structure_version_id": ctx["structure"]["structure_version"]["id"],
+            "target_version_id": ctx["version"]["id"],
+            "start_sentence_id": sentences[start_idx]["id"],
+            "end_sentence_id": sentences[end_idx]["id"],
+            "labels": ["supporting"],
+            "note": "note",
+            "boundary_policy": "sentence",
+        },
+    }
+
+
+def _update_task_settings(client, ctx: dict, **overrides) -> None:
+    resp = client.patch(
+        f"/api/projects/{ctx['project']['id']}/tasks/{ctx['task']['id']}",
+        json={"settings": {**ctx["task"]["settings"], **overrides}},
+    )
+    assert resp.status_code == 200, resp.text
+    ctx["task"] = resp.json()
+
+
+def test_evidence_undo_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-undo-422")
+    created = client.post("/api/annotations", json=_evidence_block_payload(ctx, 0, 1))
+    assert created.status_code == 200, created.text
+    annotation_id = created.json()["id"]
+
+    deleted = client.delete(
+        f"/api/annotations/{annotation_id}",
+        params={"expected_revision": 1},
+    )
+    assert deleted.status_code == 204, deleted.text
+    commands = client.get(
+        "/api/annotations/evidence-blocks/commands",
+        params={"project_id": ctx["project"]["id"], "document_id": ctx["document"]["id"]},
+    )
+    assert commands.status_code == 200, commands.text
+    delete_key = commands.json()[0]["command_group_key"]
+
+    _update_task_settings(client, ctx, multi_paragraph_allowed=False)
+    resp = client.post(f"/api/annotations/evidence-blocks/commands/{delete_key}/undo")
+    assert resp.status_code == 422, resp.text
+    assert "may not cross paragraphs" in resp.json()["detail"]
+
+
+def test_evidence_redo_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-redo-422")
+    created = client.post("/api/annotations", json=_evidence_block_payload(ctx, 0, 1))
+    assert created.status_code == 200, created.text
+    cmd_key = created.json()["evidence_block"]["last_command_group_key"]
+
+    undone = client.post(f"/api/annotations/evidence-blocks/commands/{cmd_key}/undo")
+    assert undone.status_code == 200, undone.text
+
+    _update_task_settings(client, ctx, multi_paragraph_allowed=False)
+    resp = client.post(f"/api/annotations/evidence-blocks/commands/{cmd_key}/redo")
+    assert resp.status_code == 422, resp.text
+    assert "may not cross paragraphs" in resp.json()["detail"]
+
+
+def test_evidence_merge_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-merge-422")
+    _update_task_settings(client, ctx, multi_paragraph_allowed=False)
+    first = client.post("/api/annotations", json=_evidence_block_payload(ctx, 0, 0))
+    second = client.post("/api/annotations", json=_evidence_block_payload(ctx, 1, 1))
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    first_id = first.json()["id"]
+    second_id = second.json()["id"]
+
+    resp = client.post(
+        "/api/annotations/evidence-blocks/merge",
+        json={
+            "annotation_ids": [first_id, second_id],
+            "expected_revisions": {str(first_id): 1, str(second_id): 1},
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    assert "may not cross paragraphs" in resp.json()["detail"]
+
+
+def test_evidence_split_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-split-422")
+    created = client.post("/api/annotations", json=_evidence_block_payload(ctx, 1, 2))
+    assert created.status_code == 200, created.text
+    annotation_id = created.json()["id"]
+
+    _update_task_settings(client, ctx, adjacency_allowed=False)
+    resp = client.post(
+        f"/api/annotations/{annotation_id}/split",
+        json={
+            "expected_revision": 1,
+            "split_before_sentence_id": ctx["structure"]["sentences"][2]["id"],
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    assert "Adjacent evidence blocks are disabled" in resp.json()["detail"]
+
+
+def test_evidence_mark_reviewed_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-mark-reviewed-422")
+    sentences = ctx["structure"]["sentences"]
+    resp = client.post(
+        f"/api/projects/{ctx['project']['id']}/documents/{ctx['document']['id']}/evidence-review-coverage/mark-reviewed",
+        json={
+            "target_version_id": ctx["version"]["id"],
+            "structure_version_id": ctx["structure"]["structure_version"]["id"],
+            "guideline_version_id": ctx["guideline"]["id"],
+            "start_sentence_id": sentences[1]["id"],
+            "end_sentence_id": sentences[0]["id"],
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    assert "must not follow" in resp.json()["detail"]
+
+
+def test_evidence_reopen_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-reopen-422")
+    sentences = ctx["structure"]["sentences"]
+    resp = client.post(
+        f"/api/projects/{ctx['project']['id']}/documents/{ctx['document']['id']}/evidence-review-coverage/reopen",
+        json={
+            "target_version_id": ctx["version"]["id"],
+            "structure_version_id": ctx["structure"]["structure_version"]["id"],
+            "guideline_version_id": ctx["guideline"]["id"],
+            "start_sentence_id": sentences[1]["id"],
+            "end_sentence_id": sentences[0]["id"],
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    assert "must not follow" in resp.json()["detail"]
+
+
+def test_evidence_adjudicate_validation_error_returns_422(client):
+    ctx = _setup_evidence_api_context(client, "evidence-adjudicate-422")
+    sentences = ctx["structure"]["sentences"]
+    resp = client.post(
+        f"/api/projects/{ctx['project']['id']}/documents/{ctx['document']['id']}/evidence-adjudication",
+        json={
+            "target_version_id": ctx["version"]["id"],
+            "structure_version_id": ctx["structure"]["structure_version"]["id"],
+            "guideline_version_id": ctx["guideline"]["id"],
+            "strategy": "custom",
+            "start_sentence_id": sentences[1]["id"],
+            "end_sentence_id": sentences[0]["id"],
+            "labels": ["supporting"],
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    assert "must not follow" in resp.json()["detail"]
