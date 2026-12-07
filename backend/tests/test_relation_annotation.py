@@ -699,3 +699,447 @@ def test_list_annotations_uses_document_member_when_project_id_omitted(client, d
         headers=ab_headers,
     )
     assert denied_view.status_code == 403
+
+
+def test_update_annotation_savepoint_relocks_newly_discovered_lower_id_dependent_relation(
+    client, db, monkeypatch
+):
+    import pytest
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Query
+
+    from al_medlit.annotation import service as annotation_service
+    from al_medlit.annotation.models import Annotation
+    from al_medlit.annotation.schemas import AnnotationUpdate
+    from al_medlit.annotation.types import AnnotationValidationError
+    from al_medlit.auth.models import User
+
+    project = _create_strict_constrained_project(
+        client, "savepoint-relock-dependent-relation"
+    )
+    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    dummy_drug = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=0,
+        end_offset=9,
+        text_span="Ibuprofen",
+    )
+    adverse = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="AdverseEvent",
+        start_offset=17,
+        end_offset=42,
+        text_span="gastrointestinal bleeding",
+    )
+    rel = _create_relation(
+        client,
+        project["id"],
+        document["id"],
+        label="causes",
+        head_id=dummy_drug["id"],
+        tail_id=adverse["id"],
+    )
+    assert rel.status_code == 200, rel.text
+    rel_id = rel.json()["id"]
+    target_drug = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=54,
+        end_offset=62,
+        text_span="patients",
+    )
+    assert rel_id < target_drug["id"]
+
+    tester = db.query(User).filter(User.id == target_drug["annotator_user_id"]).one()
+    db.commit()
+    db.expire_all()
+
+    # Keep an uncommitted outer-transaction change (simulating router User/Workspace locks)
+    # and confirm savepoint rollback inside update_annotation preserves it.
+    tester = db.query(User).filter(User.id == tester.id).with_for_update().one()
+    tester.display_name = "OuterTxnLockPreserved"
+    db.flush()
+
+    for_update_calls: list[dict] = []
+    real_with_for_update = Query.with_for_update
+    real_all = Query.all
+
+    def tracking_with_for_update(query, *args, **kwargs):
+        entity = query.column_descriptions[0].get("entity")
+        locked_q = real_with_for_update(query, *args, **kwargs)
+        locked_q._tracked_for_update_entity = entity
+        return locked_q
+
+    def tracking_all(query, *args, **kwargs):
+        entity = getattr(query, "_tracked_for_update_entity", None)
+        rows = real_all(query, *args, **kwargs)
+        if entity is Annotation:
+            for_update_calls.append(
+                {
+                    "ids": [row.id for row in rows],
+                    "sql": str(query.statement.compile(dialect=postgresql.dialect())),
+                }
+            )
+        return rows
+
+    monkeypatch.setattr(Query, "with_for_update", tracking_with_for_update)
+    monkeypatch.setattr(Query, "all", tracking_all)
+
+    savepoint_events: list[str] = []
+    injected = False
+    bind = db.get_bind()
+
+    def on_before_cursor(conn, cursor, statement, parameters, context, executemany):
+        upper = statement.strip().upper()
+        for prefix in ("SAVEPOINT", "ROLLBACK TO SAVEPOINT", "RELEASE SAVEPOINT"):
+            if upper.startswith(prefix):
+                savepoint_events.append(prefix)
+                break
+
+    def on_after_cursor(conn, cursor, statement, parameters, context, executemany):
+        nonlocal injected
+        if (
+            not injected
+            and "SELECT annotations.id" in statement
+            and "annotations.annotation_type =" in statement
+        ):
+            injected = True
+            raw_cursor = conn.connection.driver_connection.cursor()
+            try:
+                raw_cursor.execute(
+                    "UPDATE annotations SET head_annotation_id = ? WHERE id = ?",
+                    (target_drug["id"], rel_id),
+                )
+            finally:
+                raw_cursor.close()
+
+    event.listen(bind, "before_cursor_execute", on_before_cursor)
+    event.listen(bind, "after_cursor_execute", on_after_cursor)
+    try:
+        updated = annotation_service.update_annotation(
+            db,
+            target_drug["id"],
+            AnnotationUpdate(status="accepted"),
+            actor_user_id=tester.id,
+        )
+    finally:
+        event.remove(bind, "after_cursor_execute", on_after_cursor)
+        event.remove(bind, "before_cursor_execute", on_before_cursor)
+
+    assert injected is True
+    assert updated is not None
+    assert updated.status == "accepted"
+    assert savepoint_events == [
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+        "SAVEPOINT",
+        "RELEASE SAVEPOINT",
+    ]
+    assert [call["ids"] for call in for_update_calls] == [
+        [target_drug["id"]],
+        [rel_id, target_drug["id"]],
+    ]
+    assert all("ORDER BY annotations.id ASC FOR UPDATE" in call["sql"] for call in for_update_calls)
+    assert db.get(User, tester.id).display_name == "OuterTxnLockPreserved"
+
+    # Now rel depends on target_drug, so strict mode must reject changing Drug -> Disease.
+    with pytest.raises(AnnotationValidationError, match="head"):
+        annotation_service.update_annotation(
+            db,
+            target_drug["id"],
+            AnnotationUpdate(label="Disease"),
+            actor_user_id=tester.id,
+        )
+
+
+def test_update_annotation_savepoint_relocks_refreshed_lower_id_relation_endpoint(
+    client, db, monkeypatch
+):
+    import pytest
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Query
+
+    from al_medlit.annotation import service as annotation_service
+    from al_medlit.annotation.models import Annotation
+    from al_medlit.annotation.schemas import AnnotationUpdate
+    from al_medlit.annotation.types import AnnotationValidationError
+    from al_medlit.auth.models import User
+
+    project = _create_strict_constrained_project(
+        client, "savepoint-relock-relation-endpoint"
+    )
+    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    low_disease = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Disease",
+        start_offset=0,
+        end_offset=9,
+        text_span="Ibuprofen",
+    )
+    adverse = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="AdverseEvent",
+        start_offset=17,
+        end_offset=42,
+        text_span="gastrointestinal bleeding",
+    )
+    high_drug = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=54,
+        end_offset=62,
+        text_span="patients",
+    )
+    rel = _create_relation(
+        client,
+        project["id"],
+        document["id"],
+        label="treats",
+        head_id=high_drug["id"],
+        tail_id=adverse["id"],
+    )
+    assert rel.status_code == 200, rel.text
+    rel_id = rel.json()["id"]
+    assert low_disease["id"] < rel_id
+
+    tester = db.query(User).filter(User.id == rel.json()["annotator_user_id"]).one()
+    db.commit()
+    db.expire_all()
+
+    tester = db.query(User).filter(User.id == tester.id).with_for_update().one()
+    tester.display_name = "OuterRelTxnIntact"
+    db.flush()
+
+    for_update_calls: list[dict] = []
+    real_with_for_update = Query.with_for_update
+    real_all = Query.all
+
+    def tracking_with_for_update(query, *args, **kwargs):
+        entity = query.column_descriptions[0].get("entity")
+        locked_q = real_with_for_update(query, *args, **kwargs)
+        locked_q._tracked_for_update_entity = entity
+        return locked_q
+
+    def tracking_all(query, *args, **kwargs):
+        entity = getattr(query, "_tracked_for_update_entity", None)
+        rows = real_all(query, *args, **kwargs)
+        if entity is Annotation:
+            for_update_calls.append(
+                {
+                    "ids": [row.id for row in rows],
+                    "sql": str(query.statement.compile(dialect=postgresql.dialect())),
+                }
+            )
+        return rows
+
+    monkeypatch.setattr(Query, "with_for_update", tracking_with_for_update)
+    monkeypatch.setattr(Query, "all", tracking_all)
+
+    savepoint_events: list[str] = []
+    injected = False
+    bind = db.get_bind()
+
+    def on_before_cursor(conn, cursor, statement, parameters, context, executemany):
+        upper = statement.strip().upper()
+        for prefix in ("SAVEPOINT", "ROLLBACK TO SAVEPOINT", "RELEASE SAVEPOINT"):
+            if upper.startswith(prefix):
+                savepoint_events.append(prefix)
+                break
+
+    def on_after_cursor(conn, cursor, statement, parameters, context, executemany):
+        nonlocal injected
+        if (
+            not injected
+            and "FROM annotations" in statement
+            and "WHERE annotations.id = ?" in statement
+        ):
+            injected = True
+            raw_cursor = conn.connection.driver_connection.cursor()
+            try:
+                raw_cursor.execute(
+                    "UPDATE annotations SET head_annotation_id = ? WHERE id = ?",
+                    (low_disease["id"], rel_id),
+                )
+            finally:
+                raw_cursor.close()
+
+    event.listen(bind, "before_cursor_execute", on_before_cursor)
+    event.listen(bind, "after_cursor_execute", on_after_cursor)
+    try:
+        with pytest.raises(AnnotationValidationError, match="head"):
+            annotation_service.update_annotation(
+                db,
+                rel_id,
+                AnnotationUpdate(label="causes"),
+                actor_user_id=tester.id,
+            )
+    finally:
+        event.remove(bind, "after_cursor_execute", on_after_cursor)
+        event.remove(bind, "before_cursor_execute", on_before_cursor)
+
+    assert injected is True
+    assert savepoint_events == [
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+        "SAVEPOINT",
+        "RELEASE SAVEPOINT",
+    ]
+    assert [call["ids"] for call in for_update_calls] == [
+        sorted([adverse["id"], high_drug["id"], rel_id]),
+        sorted([low_disease["id"], adverse["id"], high_drug["id"], rel_id]),
+    ]
+    assert all("ORDER BY annotations.id ASC FOR UPDATE" in call["sql"] for call in for_update_calls)
+    assert (
+        db.query(User.display_name).filter(User.id == tester.id).scalar()
+        == "OuterRelTxnIntact"
+    )
+
+    # Missing explicit endpoint ID must still raise AnnotationValidationError (not ConflictError).
+    with pytest.raises(AnnotationValidationError, match="Referenced annotations not found"):
+        annotation_service.update_annotation(
+            db,
+            rel_id,
+            AnnotationUpdate(head_annotation_id=999999),
+            actor_user_id=tester.id,
+        )
+
+
+def test_update_annotation_savepoint_raises_conflict_after_three_shifting_attempts(
+    client, db
+):
+    import pytest
+    from sqlalchemy import event
+
+    from al_medlit.annotation import service as annotation_service
+    from al_medlit.annotation.schemas import AnnotationUpdate
+    from al_medlit.auth.models import User
+    from al_medlit.core.exceptions import ConflictError
+
+    project = _create_strict_constrained_project(client, "savepoint-max-attempts")
+    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    adverse = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="AdverseEvent",
+        start_offset=17,
+        end_offset=42,
+        text_span="gastrointestinal bleeding",
+    )
+    rel_ids = []
+    for idx in range(3):
+        dummy_drug = _create_entity_annotation(
+            client,
+            project["id"],
+            document["id"],
+            label="Drug",
+            start_offset=idx * 3,
+            end_offset=(idx * 3) + 3,
+            text_span=DOCUMENT_TEXT[idx * 3 : (idx * 3) + 3],
+        )
+        created_rel = _create_relation(
+            client,
+            project["id"],
+            document["id"],
+            label="causes",
+            head_id=dummy_drug["id"],
+            tail_id=adverse["id"],
+        )
+        assert created_rel.status_code == 200, created_rel.text
+        rel_ids.append(created_rel.json()["id"])
+
+    target_drug = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=54,
+        end_offset=62,
+        text_span="patients",
+    )
+    tester = db.query(User).filter(User.id == target_drug["annotator_user_id"]).one()
+    db.commit()
+    db.expire_all()
+
+    tester = db.query(User).filter(User.id == tester.id).with_for_update().one()
+    tester.display_name = "OuterShiftIntact"
+    db.flush()
+
+    shift_index = 0
+    savepoint_events: list[str] = []
+    bind = db.get_bind()
+
+    def inject_next_rel(conn):
+        nonlocal shift_index
+        if shift_index >= len(rel_ids):
+            return
+        rel_id = rel_ids[shift_index]
+        shift_index += 1
+        raw_cursor = conn.connection.driver_connection.cursor()
+        try:
+            raw_cursor.execute(
+                "UPDATE annotations SET head_annotation_id = ? WHERE id = ?",
+                (target_drug["id"], rel_id),
+            )
+        finally:
+            raw_cursor.close()
+
+    def on_before_cursor(conn, cursor, statement, parameters, context, executemany):
+        upper = statement.strip().upper()
+        for prefix in ("SAVEPOINT", "ROLLBACK TO SAVEPOINT", "RELEASE SAVEPOINT"):
+            if upper.startswith(prefix):
+                savepoint_events.append(prefix)
+                break
+
+    def on_after_cursor(conn, cursor, statement, parameters, context, executemany):
+        if (
+            shift_index == 0
+            and "SELECT annotations.id" in statement
+            and "annotations.annotation_type =" in statement
+        ):
+            inject_next_rel(conn)
+        elif statement.strip().upper().startswith("ROLLBACK TO SAVEPOINT"):
+            inject_next_rel(conn)
+
+    event.listen(bind, "before_cursor_execute", on_before_cursor)
+    event.listen(bind, "after_cursor_execute", on_after_cursor)
+    try:
+        with pytest.raises(ConflictError, match="consistent locking"):
+            annotation_service.update_annotation(
+                db,
+                target_drug["id"],
+                AnnotationUpdate(status="accepted"),
+                actor_user_id=tester.id,
+            )
+    finally:
+        event.remove(bind, "after_cursor_execute", on_after_cursor)
+        event.remove(bind, "before_cursor_execute", on_before_cursor)
+
+    assert shift_index == 3
+    assert savepoint_events == [
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+        "SAVEPOINT",
+        "ROLLBACK TO SAVEPOINT",
+    ]
+    assert (
+        db.query(User.display_name).filter(User.id == tester.id).scalar()
+        == "OuterShiftIntact"
+    )

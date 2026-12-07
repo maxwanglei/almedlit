@@ -13,6 +13,7 @@ from al_medlit.auth.tenancy import (
     annotation_reference_access_clause,
     resource_access_clause,
 )
+from al_medlit.core.database import begin_savepoint
 from al_medlit.core.events import event_bus
 from al_medlit.core.exceptions import ConflictError, ForbiddenError
 from al_medlit.corpus.models import Document, DocumentStructureVersion
@@ -30,7 +31,11 @@ def _validate_annotation_shape(values: dict) -> None:
 
 
 def _validate_relation_targets(
-    db: Session, values: dict, *, self_id: int | None = None
+    db: Session,
+    values: dict,
+    *,
+    self_id: int | None = None,
+    prelocked_targets: dict[int, Annotation] | None = None,
 ) -> None:
     target_fields = ("head_annotation_id", "tail_annotation_id")
     target_ids = {
@@ -51,21 +56,27 @@ def _validate_relation_targets(
                 f"{', '.join(self_referencing)}"
             )
 
-    locked_targets = {
-        annotation.id: annotation
-        for annotation in (
-            db.query(Annotation)
-            .filter(Annotation.id.in_(sorted(set(target_ids.values()))))
-            .order_by(Annotation.id)
-            .populate_existing()
-            .with_for_update()
-            .all()
-        )
-    }
-    targets = {
-        field: locked_targets.get(annotation_id)
-        for field, annotation_id in target_ids.items()
-    }
+    if prelocked_targets is not None:
+        targets = {
+            field: prelocked_targets.get(annotation_id)
+            for field, annotation_id in target_ids.items()
+        }
+    else:
+        locked_targets = {
+            annotation.id: annotation
+            for annotation in (
+                db.query(Annotation)
+                .filter(Annotation.id.in_(sorted(set(target_ids.values()))))
+                .order_by(Annotation.id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+        }
+        targets = {
+            field: locked_targets.get(annotation_id)
+            for field, annotation_id in target_ids.items()
+        }
     missing = [field for field, target in targets.items() if target is None]
     if missing:
         missing_list = ", ".join(sorted(missing))
@@ -199,10 +210,19 @@ def _validate_relation_uniqueness(
 
 
 def _validate_annotation_values(
-    db: Session, values: dict, *, self_id: int | None = None
+    db: Session,
+    values: dict,
+    *,
+    self_id: int | None = None,
+    prelocked_targets: dict[int, Annotation] | None = None,
 ) -> None:
     _validate_annotation_shape(values)
-    _validate_relation_targets(db, values, self_id=self_id)
+    _validate_relation_targets(
+        db,
+        values,
+        self_id=self_id,
+        prelocked_targets=prelocked_targets,
+    )
     _validate_relation_uniqueness(db, values, self_id=self_id)
 
 
@@ -211,6 +231,7 @@ def _validate_project_annotation_config(
     values: dict,
     *,
     endpoint_label_overrides: dict[int, str] | None = None,
+    prelocked_targets: dict[int, Annotation] | None = None,
 ) -> None:
     project = db.get(Project, values["project_id"])
     if project is None or project.annotation_validation_mode != "strict":
@@ -258,6 +279,8 @@ def _validate_project_annotation_config(
             continue
         if endpoint_label_overrides and annotation_id in endpoint_label_overrides:
             target_label = endpoint_label_overrides[annotation_id]
+        elif prelocked_targets is not None and annotation_id in prelocked_targets:
+            target_label = prelocked_targets[annotation_id].label
         else:
             target = db.get(Annotation, annotation_id)
             target_label = target.label if target is not None else "missing"
@@ -520,6 +543,111 @@ def list_annotations(
     return query.order_by(Annotation.created_at.desc()).all()
 
 
+def _query_dependent_relation_ids(
+    db: Session,
+    *,
+    project_id: int,
+    document_id: int,
+    target_annotation_id: int,
+) -> list[int]:
+    return [
+        row[0]
+        for row in db.query(Annotation.id)
+        .filter(
+            Annotation.project_id == project_id,
+            Annotation.document_id == document_id,
+            Annotation.annotation_type == "relation",
+            or_(
+                Annotation.head_annotation_id == target_annotation_id,
+                Annotation.tail_annotation_id == target_annotation_id,
+            ),
+        )
+        .order_by(Annotation.id.asc())
+        .all()
+    ]
+
+
+def _discover_related_annotation_ids(
+    db: Session,
+    *,
+    annotation: Annotation,
+    updates: dict,
+) -> set[int]:
+    if annotation.annotation_type != "relation":
+        return set(
+            _query_dependent_relation_ids(
+                db,
+                project_id=annotation.project_id,
+                document_id=annotation.document_id,
+                target_annotation_id=annotation.id,
+            )
+        )
+    return {
+        aid
+        for aid in (
+            annotation.head_annotation_id,
+            annotation.tail_annotation_id,
+            updates.get("head_annotation_id"),
+            updates.get("tail_annotation_id"),
+        )
+        if isinstance(aid, int) and not isinstance(aid, bool)
+    }
+
+
+def _lock_annotation_with_related(
+    db: Session,
+    *,
+    annotation_id: int,
+    candidate: Annotation,
+    updates: dict,
+    max_attempts: int = 3,
+) -> tuple[Annotation | None, dict[int, Annotation], set[int]]:
+    """Lock the target annotation and its related rows in ascending ID order.
+
+    Uses a savepoint retry loop so outer locks remain intact when newly
+    discovered lower-ID dependencies force a canonical re-lock.
+    """
+    lock_ids: set[int] = {
+        annotation_id,
+        *_discover_related_annotation_ids(db, annotation=candidate, updates=updates),
+    }
+    for _attempt in range(max_attempts):
+        savepoint = begin_savepoint(db)
+        try:
+            attempted_lock_ids = set(lock_ids)
+            locked_rows = {
+                row.id: row
+                for row in (
+                    db.query(Annotation)
+                    .filter(Annotation.id.in_(sorted(attempted_lock_ids)))
+                    .order_by(Annotation.id.asc())
+                    .populate_existing()
+                    .with_for_update()
+                    .all()
+                )
+            }
+            annotation = locked_rows.get(annotation_id)
+            if annotation is None:
+                savepoint.commit()
+                return None, {}, set()
+            actual_related_ids = _discover_related_annotation_ids(
+                db, annotation=annotation, updates=updates
+            )
+            missing_lock_ids = actual_related_ids - attempted_lock_ids
+            if not missing_lock_ids:
+                savepoint.commit()
+                return annotation, locked_rows, actual_related_ids
+            savepoint.rollback()
+            lock_ids |= missing_lock_ids
+        except Exception:
+            if savepoint.is_active:
+                savepoint.rollback()
+            raise
+    raise ConflictError(
+        "Concurrent annotation dependency changes prevented consistent locking; please retry"
+    )
+
+
 def update_annotation(
     db: Session,
     annotation_id: int,
@@ -560,47 +688,12 @@ def update_annotation(
             actor_user_id=actor_user_id,
             required_assignment_id=required_assignment_id,
         )
-    related_lock_ids: list[int] = []
-    if candidate.annotation_type != "relation":
-        related_lock_ids = [
-            row[0]
-            for row in db.query(Annotation.id)
-            .filter(
-                Annotation.project_id == candidate.project_id,
-                Annotation.document_id == candidate.document_id,
-                Annotation.annotation_type == "relation",
-                or_(
-                    Annotation.head_annotation_id == annotation_id,
-                    Annotation.tail_annotation_id == annotation_id,
-                ),
-            )
-            .order_by(Annotation.id.asc())
-            .all()
-        ]
-    else:
-        related_lock_ids = [
-            aid
-            for aid in (
-                candidate.head_annotation_id,
-                candidate.tail_annotation_id,
-                updates.get("head_annotation_id"),
-                updates.get("tail_annotation_id"),
-            )
-            if isinstance(aid, int) and not isinstance(aid, bool)
-        ]
-    lock_ids = sorted({annotation_id, *related_lock_ids})
-    locked_rows = {
-        row.id: row
-        for row in (
-            db.query(Annotation)
-            .filter(Annotation.id.in_(lock_ids))
-            .order_by(Annotation.id.asc())
-            .populate_existing()
-            .with_for_update()
-            .all()
-        )
-    }
-    annotation = locked_rows.get(annotation_id)
+    annotation, locked_rows, actual_related_ids = _lock_annotation_with_related(
+        db,
+        annotation_id=annotation_id,
+        candidate=candidate,
+        updates=updates,
+    )
     if annotation is None:
         return None
     if actor_user_id is not None:
@@ -634,25 +727,23 @@ def update_annotation(
         "tail_annotation_id": annotation.tail_annotation_id,
         **updates,
     }
-    _validate_annotation_values(db, merged_values, self_id=annotation.id)
-    _validate_project_annotation_config(db, merged_values)
+    _validate_annotation_values(
+        db,
+        merged_values,
+        self_id=annotation.id,
+        prelocked_targets=locked_rows,
+    )
+    _validate_project_annotation_config(
+        db,
+        merged_values,
+        prelocked_targets=locked_rows,
+    )
     if annotation.annotation_type != "relation":
-        dependent_relations = (
-            db.query(Annotation)
-            .filter(
-                Annotation.project_id == annotation.project_id,
-                Annotation.document_id == annotation.document_id,
-                Annotation.annotation_type == "relation",
-                or_(
-                    Annotation.head_annotation_id == annotation.id,
-                    Annotation.tail_annotation_id == annotation.id,
-                ),
-            )
-            .order_by(Annotation.id.asc())
-            .populate_existing()
-            .with_for_update()
-            .all()
-        )
+        dependent_relations = [
+            locked_rows[rid]
+            for rid in sorted(actual_related_ids)
+            if rid in locked_rows
+        ]
         for dependent in dependent_relations:
             _validate_project_annotation_config(
                 db,
@@ -665,6 +756,7 @@ def update_annotation(
                     "tail_annotation_id": dependent.tail_annotation_id,
                 },
                 endpoint_label_overrides={annotation.id: merged_values["label"]},
+                prelocked_targets=locked_rows,
             )
     document = db.get(Document, annotation.document_id)
     if document is not None:
