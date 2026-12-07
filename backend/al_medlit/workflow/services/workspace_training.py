@@ -1,6 +1,7 @@
 """Domain operations for the canonical learning workflow."""
 
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from sqlalchemy import and_, case, func, or_
@@ -28,6 +29,7 @@ from .common import (
     _commit,
     _scoped,
 )
+from .holdout_queries import _cte_values
 from .models import (
     _model_version_lineage_payloads,
 )
@@ -67,6 +69,14 @@ _SENSITIVE_TRAINING_CONFIG_FRAGMENTS = {
 
 
 
+def _int_id_filter(db: Session, name: str, values: Iterable[int]):
+    """Keep small ID sets inline and offload large sets to a single-bind CTE."""
+    sorted_ids = sorted(set(values))
+    if len(sorted_ids) > 100:
+        return _cte_values(db, name, sorted_ids, integer=True)
+    return sorted_ids
+
+
 def _workspace_projects_with_modules(
     db: Session,
     *,
@@ -84,20 +94,10 @@ def _workspace_projects_with_modules(
     projects = query.order_by(Project.id.desc()).all()
     eligible: list[tuple[Project, set[str]]] = []
     for project in projects:
-        selected = access.selected_project_modules(project)
-        available = {
-            module
-            for module in selected
-            if any(
-                capability in workspace_capabilities
-                for capability in access._WORKSPACE_REQUIREMENTS[module]
-            )
-        }
-        effective_modules = {
-            module
-            for module in available
-            if all(dependency in available for dependency in access._MODULE_DEPENDENCIES[module])
-        }
+        effective_modules = access.effective_project_modules_for_capabilities(
+            project,
+            workspace_capabilities,
+        )
         if required_modules.intersection(effective_modules):
             eligible.append((project, effective_modules))
     return eligible
@@ -238,16 +238,22 @@ def _training_recipe_run_identity(
 def _recipe_version_ids_for_family(
     db: Session,
     *,
-    project_ids: list[int],
+    project_ids,
     family: str,
 ) -> list[int]:
+    if isinstance(project_ids, (list, tuple, set)):
+        if not project_ids:
+            return []
+        project_filter = _int_id_filter(db, "recipe_project_ids", project_ids)
+    else:
+        project_filter = project_ids
     rows = (
         db.query(models.TrainingRecipeVersion, models.TrainingRecipe)
         .join(
             models.TrainingRecipe,
             models.TrainingRecipe.id == models.TrainingRecipeVersion.training_recipe_id,
         )
-        .filter(models.TrainingRecipeVersion.project_id.in_(project_ids))
+        .filter(models.TrainingRecipeVersion.project_id.in_(project_filter))
         .all()
     )
     return [
@@ -279,7 +285,8 @@ def list_workspace_training_runs(
     if not projects:
         return [], None
 
-    query = db.query(models.TrainingRun).filter(models.TrainingRun.project_id.in_(list(projects)))
+    project_filter = _int_id_filter(db, "eligible_project_ids", projects)
+    query = db.query(models.TrainingRun).filter(models.TrainingRun.project_id.in_(project_filter))
     if cursor is not None:
         query = query.filter(models.TrainingRun.id < cursor)
     if status is not None:
@@ -290,25 +297,25 @@ def list_workspace_training_runs(
         query = query.filter(models.TrainingRun.task_version_id == task_version_id)
     if family is not None:
         matching_versions = db.query(models.ModelVersion.id).filter(
-            models.ModelVersion.project_id.in_(list(projects)),
+            models.ModelVersion.project_id.in_(project_filter),
             models.ModelVersion.family == family,
         )
         matching_recipe_version_ids = _recipe_version_ids_for_family(
             db,
-            project_ids=list(projects),
+            project_ids=project_filter,
             family=family,
         )
-        recipe_predicates = [
-            models.TrainingRun.recipe_version_id.in_(batch)
-            for batch in _chunked(matching_recipe_version_ids, 400)
+        family_predicates = [
+            models.TrainingRun.output_model_version_id.in_(matching_versions),
+            models.TrainingRun.parent_model_version_id.in_(matching_versions),
         ]
-        query = query.filter(
-            or_(
-                models.TrainingRun.output_model_version_id.in_(matching_versions),
-                models.TrainingRun.parent_model_version_id.in_(matching_versions),
-                *recipe_predicates,
+        if matching_recipe_version_ids:
+            family_predicates.append(
+                models.TrainingRun.recipe_version_id.in_(
+                    _int_id_filter(db, "matching_recipe_ids", matching_recipe_version_ids)
+                )
             )
-        )
+        query = query.filter(or_(*family_predicates))
     bounded_limit = min(max(limit, 1), 100)
     runs = query.order_by(models.TrainingRun.id.desc()).limit(bounded_limit + 1).all()
     has_more = len(runs) > bounded_limit
@@ -399,7 +406,7 @@ def list_workspace_training_runs(
             for record in db.query(models.ModelVersion)
             .filter(
                 models.ModelVersion.id.in_(model_version_ids),
-                models.ModelVersion.project_id.in_(list(projects)),
+                models.ModelVersion.project_id.in_(project_filter),
             )
             .all()
         }
@@ -421,7 +428,7 @@ def list_workspace_training_runs(
             for asset in db.query(BaseModelAsset)
             .filter(
                 BaseModelAsset.id.in_(base_model_asset_ids),
-                BaseModelAsset.project_id.in_(list(projects)),
+                BaseModelAsset.project_id.in_(project_filter),
             )
             .all()
         }
@@ -557,8 +564,9 @@ def list_workspace_registered_models(
     if not projects:
         return [], None
 
+    project_filter = _int_id_filter(db, "eligible_project_ids", projects)
     query = db.query(models.RegisteredModel).filter(
-        models.RegisteredModel.project_id.in_(list(projects))
+        models.RegisteredModel.project_id.in_(project_filter)
     )
     latest_version_numbers = (
         db.query(
@@ -566,7 +574,7 @@ def list_workspace_registered_models(
             models.ModelVersion.registered_model_id.label("registered_model_id"),
             func.max(models.ModelVersion.version_number).label("version_number"),
         )
-        .filter(models.ModelVersion.project_id.in_(list(projects)))
+        .filter(models.ModelVersion.project_id.in_(project_filter))
         .group_by(
             models.ModelVersion.project_id,
             models.ModelVersion.registered_model_id,
@@ -622,7 +630,7 @@ def list_workspace_registered_models(
         )
         .filter(
             models.ModelVersion.registered_model_id.in_(registered_model_ids),
-            models.ModelVersion.project_id.in_(list(projects)),
+            models.ModelVersion.project_id.in_(project_filter),
         )
         .all()
     )
@@ -645,7 +653,7 @@ def list_workspace_registered_models(
             for record in db.query(models.TaskVersion)
             .filter(
                 models.TaskVersion.id.in_(latest_task_version_ids),
-                models.TaskVersion.project_id.in_(list(projects)),
+                models.TaskVersion.project_id.in_(project_filter),
             )
             .all()
         }
@@ -669,7 +677,7 @@ def list_workspace_registered_models(
         db.query(models.ModelEvaluation)
         .filter(
             models.ModelEvaluation.model_version_id.in_(latest_version_ids),
-            models.ModelEvaluation.project_id.in_(list(projects)),
+            models.ModelEvaluation.project_id.in_(project_filter),
         )
         .order_by(models.ModelEvaluation.id.desc())
         .all()

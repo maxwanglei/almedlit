@@ -2,7 +2,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -432,22 +432,11 @@ def list_projects(
     if workspace_id is not None:
         query = query.filter(Project.workspace_id == workspace_id)
     if user is not None and not user.is_superuser:
-        workspace_ids = [
-            member_workspace_id
-            for (member_workspace_id,) in (
-                db.query(WorkspaceMember.workspace_id)
-                .filter(
-                    WorkspaceMember.user_id == user.id,
-                    WorkspaceMember.role.in_(("trainer", "manager", "admin")),
-                )
-                .all()
-            )
-        ]
-        if not workspace_ids:
-            return []
-        query = query.filter(
-            or_(*(Project.workspace_id.in_(batch) for batch in _chunked(workspace_ids)))
+        member_workspaces = db.query(WorkspaceMember.workspace_id).filter(
+            WorkspaceMember.user_id == user.id,
+            WorkspaceMember.role.in_(("trainer", "manager", "admin")),
         )
+        query = query.filter(Project.workspace_id.in_(member_workspaces))
     return query.order_by(Project.created_at.desc()).all()
 
 
@@ -492,16 +481,19 @@ def list_my_work_projects(
 
     if not legacy_project_ids:
         return []
-    return (
-        db.query(Project)
-        .options(selectinload(Project.tasks))
-        .filter(
-            Project.workspace_id == workspace_id,
-            or_(*(Project.id.in_(batch) for batch in _chunked(sorted(legacy_project_ids)))),
+    projects: list[Project] = []
+    for batch in _chunked(sorted(legacy_project_ids)):
+        projects.extend(
+            db.query(Project)
+            .options(selectinload(Project.tasks))
+            .filter(
+                Project.workspace_id == workspace_id,
+                Project.id.in_(batch),
+            )
+            .all()
         )
-        .order_by(Project.created_at.desc())
-        .all()
-    )
+    projects.sort(key=lambda project: (project.created_at, project.id), reverse=True)
+    return projects
 
 
 def get_project(db: Session, project_id: int) -> Project | None:

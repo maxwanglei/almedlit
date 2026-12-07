@@ -901,7 +901,10 @@ def create_join_request(
     workspace = lock_workspace_for_update(db, workspace_id)
     if expected_join_code is not None and (
         workspace.join_code is None
-        or not secrets.compare_digest(workspace.join_code, expected_join_code)
+        or not secrets.compare_digest(
+            workspace.join_code.encode("utf-8"),
+            expected_join_code.encode("utf-8"),
+        )
     ):
         raise NotFoundError("No workspace found for that join code")
     _require_team_workspace(workspace)

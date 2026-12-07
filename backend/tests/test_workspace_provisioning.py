@@ -2902,6 +2902,14 @@ def test_apply_to_join_rechecks_join_code_under_workspace_lock(auth_client, db, 
             message="direct stale",
             expected_join_code="wrong-code",
         )
+    with pytest.raises(NotFoundError, match="join code"):
+        service.create_join_request(
+            db,
+            ws["id"],
+            applicant.id,
+            message="non-ascii code",
+            expected_join_code="non-ascii-\u00e9",
+        )
 
 
 def test_create_project_strips_and_rejects_blank_names(auth_client, auth_user, db):
@@ -3169,4 +3177,237 @@ def test_list_workspace_training_contexts_uses_grouped_counts(
         expected_available
     )
     assert len(statements) <= 8, statements
+
+
+def test_sqlite_variable_limit_handles_over_1000_workspaces_projects_and_training_recipes(
+    db, testing_session_factory
+):
+    import sqlite3
+
+    from al_medlit.project.models import Project
+    from al_medlit.project.service import list_my_work_projects, list_projects
+    from al_medlit.workflow import models as wf_models
+    from al_medlit.workflow.services.workspace_training import (
+        list_workspace_registered_models,
+        list_workspace_training_runs,
+    )
+    from al_medlit.workspace import models as ws_models
+
+    member = _make_user(db, "sqlite-limit-member")
+    workspaces = [
+        ws_models.Workspace(
+            kind="team",
+            name=f"Limit WS {idx}",
+            created_by=member.id,
+            join_code=f"limit-code-{idx}",
+            capability_preset="full",
+            capability_overrides=[],
+        )
+        for idx in range(1005)
+    ]
+    db.add_all(workspaces)
+    db.flush()
+
+    db.add_all(
+        [
+            ws_models.WorkspaceMember(
+                workspace_id=ws.id,
+                user_id=member.id,
+                role="trainer",
+            )
+            for ws in workspaces
+        ]
+    )
+
+    big_ws = workspaces[0]
+    other_ws = workspaces[-1]
+    other_proj = Project(
+        name="Other WS Target Project",
+        workspace_id=other_ws.id,
+        annotation_schema={},
+        settings={},
+    )
+    big_projects = [
+        Project(
+            name=f"Scale Project {idx}",
+            workspace_id=big_ws.id,
+            annotation_schema={},
+            settings={},
+        )
+        for idx in range(1005)
+    ]
+    db.add(other_proj)
+    db.add_all(big_projects)
+    db.flush()
+
+    target_proj = big_projects[-1]
+    ds = wf_models.Dataset(
+        project_id=target_proj.id, name="Scale DS", source_type="upload"
+    )
+    db.add(ds)
+    db.flush()
+    dv = wf_models.DatasetVersion(
+        project_id=target_proj.id,
+        dataset_id=ds.id,
+        version_number=1,
+        source_revision="v1",
+        source_format="jsonl",
+        content_hash="dv-scale-hash",
+        item_count=0,
+    )
+    td = wf_models.TaskDefinition(project_id=target_proj.id, key="scale-td", name="Scale TD")
+    db.add_all([dv, td])
+    db.flush()
+    tv = wf_models.TaskVersion(
+        project_id=target_proj.id,
+        task_definition_id=td.id,
+        version_number=1,
+        task_kind="classification",
+        content_hash="tv-scale-hash",
+    )
+    sm = wf_models.SplitMap(
+        project_id=target_proj.id,
+        dataset_version_id=dv.id,
+        name="scale-split",
+        strategy="manual",
+        assignments={},
+        protected_splits=["test"],
+        content_hash="sm-scale-hash",
+    )
+    db.add_all([tv, sm])
+    db.flush()
+
+    db.add_all(
+        [
+            wf_models.AnnotationRound(
+                project_id=proj.id,
+                name=f"Open Round {idx}",
+                sequence=1,
+                dataset_version_id=dv.id,
+                task_version_id=tv.id,
+                open_to_all_annotators=True,
+                status="open",
+            )
+            for idx, proj in enumerate(big_projects)
+        ]
+    )
+
+    recipes = [
+        wf_models.TrainingRecipe(
+            project_id=proj.id,
+            key=f"custom-recipe-{idx}",
+            name=f"Custom Recipe {idx}",
+        )
+        for idx, proj in enumerate(big_projects)
+    ]
+    db.add_all(recipes)
+    db.flush()
+
+    recipe_versions = [
+        wf_models.TrainingRecipeVersion(
+            project_id=recipe.project_id,
+            training_recipe_id=recipe.id,
+            version_number=1,
+            trainer_plugin_key="sklearn_logreg",
+            trainer_plugin_version="1.0",
+            environment_class="cpu",
+            content_hash=f"trv-scale-hash-{idx}",
+        )
+        for idx, recipe in enumerate(recipes)
+    ]
+    db.add_all(recipe_versions)
+
+    tdv = wf_models.TrainingDatasetVersion(
+        project_id=target_proj.id,
+        name="scale-tdv",
+        dataset_version_id=dv.id,
+        task_version_id=tv.id,
+        split_map_id=sm.id,
+        content_hash="tdv-scale-hash",
+    )
+    env = wf_models.ExecutionEnvironment(
+        project_id=target_proj.id,
+        name="scale-cpu",
+        environment_class="cpu",
+        status="available",
+        image_digest="a" * 64,
+        package_manifest={},
+    )
+    storage = wf_models.StoragePolicy(
+        project_id=target_proj.id,
+        name="scale-local",
+        backend="local",
+        artifact_prefix="scale",
+        is_default=True,
+    )
+    reg_model = wf_models.RegisteredModel(
+        project_id=target_proj.id,
+        name="Scale Registered Model",
+    )
+    db.add_all([tdv, env, storage, reg_model])
+    db.flush()
+
+    model_ver = wf_models.ModelVersion(
+        project_id=target_proj.id,
+        registered_model_id=reg_model.id,
+        version_number=1,
+        task_version_id=tv.id,
+        training_dataset_version_id=tdv.id,
+        family="custom",
+        framework="scikit-learn",
+        training_method="custom",
+        recipe_key=recipes[-1].key,
+        recipe_version="1",
+        runtime_digest="b" * 64,
+        code_digest="c" * 64,
+        content_hash="mv-scale-hash",
+    )
+    db.add(model_ver)
+    db.flush()
+
+    run = wf_models.TrainingRun(
+        project_id=target_proj.id,
+        registered_model_id=reg_model.id,
+        task_version_id=tv.id,
+        training_dataset_version_id=tdv.id,
+        recipe_version_id=recipe_versions[-1].id,
+        environment_id=env.id,
+        storage_policy_id=storage.id,
+        idempotency_key="scale-run-1",
+        launch_hash="d" * 64,
+        status="succeeded",
+        output_model_version_id=model_ver.id,
+    )
+    db.add(run)
+    db.commit()
+
+    sqlite_conn = db.connection().connection.dbapi_connection
+    previous_limit = sqlite_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    try:
+        with testing_session_factory() as fresh:
+            listed = list_projects(fresh, member)
+            assert len(listed) == 1006
+            assert other_proj.id in {p.id for p in listed}
+
+            work_projects = list_my_work_projects(fresh, member, workspace_id=big_ws.id)
+            assert len(work_projects) == 1005
+
+            runs, next_run_cursor = list_workspace_training_runs(
+                fresh,
+                workspace_id=big_ws.id,
+                family="custom",
+            )
+            assert next_run_cursor is None
+            assert [r["id"] for r in runs] == [run.id]
+
+            reg_models, next_model_cursor = list_workspace_registered_models(
+                fresh,
+                workspace_id=big_ws.id,
+                family="custom",
+            )
+            assert next_model_cursor is None
+            assert [m["id"] for m in reg_models] == [reg_model.id]
+    finally:
+        sqlite_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit)
+
 

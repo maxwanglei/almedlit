@@ -79,13 +79,12 @@ def close_project_module_dependencies(selected: set[str]) -> set[str]:
     return result
 
 
-def effective_project_modules(db: Session, project_id: int) -> set[str]:
-    project = _project(db, project_id)
+def effective_project_modules_for_capabilities(
+    project: Project,
+    workspace_capabilities: set[str],
+) -> set[str]:
+    """Resolve effective modules for a project from precomputed workspace capabilities."""
     selected = selected_project_modules(project)
-    workspace_capabilities = effective_capabilities_for_workspace(
-        db,
-        project.workspace_id,
-    )
     available = {
         module
         for module in selected
@@ -99,6 +98,15 @@ def effective_project_modules(db: Session, project_id: int) -> set[str]:
         for module in available
         if all(dependency in available for dependency in _MODULE_DEPENDENCIES[module])
     }
+
+
+def effective_project_modules(db: Session, project_id: int) -> set[str]:
+    project = _project(db, project_id)
+    workspace_capabilities = effective_capabilities_for_workspace(
+        db,
+        project.workspace_id,
+    )
+    return effective_project_modules_for_capabilities(project, workspace_capabilities)
 
 
 def module_configuration(db: Session, project_id: int) -> dict:

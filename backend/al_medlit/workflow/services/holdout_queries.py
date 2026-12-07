@@ -94,10 +94,11 @@ def _array_values(db: Session, values, *, integer: bool = False):
     return select(value)
 
 
-def _cte_values(db: Session, name: str, values: list[str]):
-    """Materialize a list of scalar strings once per query as a named CTE."""
+def _cte_values(db: Session, name: str, values: list[Any], *, integer: bool = False):
+    """Materialize a list of scalar values once per query as a named CTE."""
     entries = _json_entries(db, literal(values, type_=JSONType()), array=True)
-    cte = select(entries.c.value.label("value")).cte(name)
+    value = cast(entries.c.value, Integer) if integer else entries.c.value
+    cte = select(value.label("value")).cte(name)
     return select(cte.c.value)
 
 
@@ -323,7 +324,7 @@ def historical_assignments(
             origins = func.jsonb_array_elements(origin_array).table_valued(
                 "value", joins_implicitly=True
             )
-            origin = type_coerce(_safe_json_object(db, origins.c.value), JSONType())
+            origin = _safe_json_object(db, type_coerce(origins.c.value, JSONType()))
             origin_filters = []
         else:
             origins = func.json_each(origin_array).table_valued(
