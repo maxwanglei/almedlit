@@ -160,12 +160,14 @@ export default function ProjectPlatform({
 
   let content: React.ReactElement;
   switch (tab) {
-    case "data":
+    case "data": {
+      const canImportFlow = sourceTab === "source" && params.get("flow") === "import" && canManageSources;
+      const canAnnotateFromSource = canManageAnnotation && effectiveModules.has("annotate");
       content = (
-        params.get("flow") === "import" ? <SourceDatasetSetup key={project.id} projectId={project.id} projectName={project.name} data={data} currentUserId={currentUserId}
-          datasetId={queryId("datasetId")} datasetVersionId={queryId("datasetVersionId")} initialTaskVersionId={queryId("taskVersionId")} canAnnotate={canManageAnnotation && effectiveModules.has("annotate")} canInfer={canInfer}
+        canImportFlow ? <SourceDatasetSetup key={`${project.id}:${currentUserId ?? "anon"}`} projectId={project.id} projectName={project.name} data={data} currentUserId={currentUserId}
+          datasetId={queryId("datasetId")} datasetVersionId={queryId("datasetVersionId")} initialTaskVersionId={queryId("taskVersionId")} canAnnotate={canAnnotateFromSource} canInfer={canInfer}
           onRefresh={onRefresh} onImported={onDocumentsImported} onNavigate={onNavigate} /> : <>
-          {queryId("taskVersionId") ? <p role="status">Choose a source collection below for the selected annotation task.</p> : null}
+          {sourceTab === "source" && canAnnotateFromSource && queryId("taskVersionId") ? <p role="status">Choose a source collection below for the selected annotation task.</p> : null}
           <DataScreen
           data={data}
           legacyDocumentCount={documents.length}
@@ -173,7 +175,7 @@ export default function ProjectPlatform({
           activeTab={sourceTab}
           onTabChange={(next) => onNavigate(`/projects/${project.id}/data?tab=${next}`)}
           onImport={canManageSources ? openImport : undefined}
-          onAnnotate={canManageAnnotation && effectiveModules.has("annotate") ? (dataset, version) => onNavigate(`/projects/${project.id}/data?tab=source&flow=import&datasetId=${dataset.id}&datasetVersionId=${version.id}${queryId("taskVersionId") ? `&taskVersionId=${queryId("taskVersionId")}` : ""}`) : undefined}
+          onAnnotate={canAnnotateFromSource ? (dataset, version) => onNavigate(`/projects/${project.id}/data?tab=source&flow=import&datasetId=${dataset.id}&datasetVersionId=${version.id}${queryId("taskVersionId") ? `&taskVersionId=${queryId("taskVersionId")}` : ""}`) : undefined}
           onPredict={canInfer ? (version) => onNavigate(`/projects/${project.id}/inference?datasetVersionId=${version.id}`) : undefined}
           onCreateTraining={effectiveModules.has("train") ? () => onNavigate(`/training/data?projectId=${project.id}&flow=prepare`) : undefined}
           onTrain={(version) => onNavigate(`/training/new?projectId=${project.id}&trainingDatasetVersionId=${version.id}`)}
@@ -189,6 +191,7 @@ export default function ProjectPlatform({
         /></>
       );
       break;
+    }
     case "inference":
       content = <InferenceScreen projectId={project.id} data={data} currentUserId={currentUserId} canReview={canManageAnnotation && effectiveModules.has("annotate")} onOpenRound={onOpenRound} onNavigate={onNavigate} onRefresh={onRefresh} onImport={canManageSources ? () => openImport() : () => onDialogChange("dataset")} onOpenModels={canPerform(access, "models:read") ? () => onNavigate(`/models?projectId=${project.id}`) : undefined} />;
       break;

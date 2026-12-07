@@ -398,3 +398,82 @@ it("preserves a new session's draft when navigation changes the session after a 
   expect(sessionStorage.getItem("al-medlit:source-setup:7:new")).toBe("new session's source draft");
   expect(onRefresh).not.toHaveBeenCalled();
 });
+
+it("does not leak collection draft state into another collection's sessionStorage when switching routes", async () => {
+  const user = userEvent.setup();
+  const secondVersion = { id: 24, dataset_id: 22, version_number: 1, item_count: 1, provenance: {} } as unknown as DatasetVersion;
+  const data = {
+    ...EMPTY_PLATFORM_PROJECT_DATA,
+    datasets: [
+      { id: 12, project_id: 7, name: "First corpus", description: null, source_type: "project_corpus" as const, purposes: ["annotation" as const] },
+      { id: 22, project_id: 7, name: "Second corpus", description: null, source_type: "project_corpus" as const, purposes: ["inference" as const] },
+    ],
+    datasetVersions: [secondVersion],
+    taskDefinitions: [{ id: 21, project_id: 7, key: "rel", name: "Relevance", description: null }],
+    taskVersions: [classificationTask(31)],
+  };
+  sessionStorage.setItem(
+    "al-medlit:source-setup:7:22",
+    JSON.stringify({ userId: 9, name: "Second corpus", datasetId: 22, version: secondVersion, documentIds: [99], message: "Second saved" }),
+  );
+  const props = {
+    projectId: 7,
+    projectName: "Tucatinib",
+    data,
+    currentUserId: 9,
+    canAnnotate: true,
+    canInfer: true,
+    onRefresh: async () => undefined,
+    onNavigate: vi.fn(),
+  };
+
+  const rendered = render(<SourceDatasetSetup {...props} datasetId={12} />);
+  await user.click(screen.getByRole("button", { name: "Import selected papers" }));
+  expect(JSON.parse(sessionStorage.getItem("al-medlit:source-setup:7:12")!).documentIds).toEqual([42, 43]);
+
+  const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+  try {
+    rendered.rerender(<SourceDatasetSetup {...props} datasetId={22} datasetVersionId={24} />);
+    await screen.findByRole("heading", { name: "Source dataset saved" });
+    const writesToSecond = setItemSpy.mock.calls
+      .filter(([key]) => key === "al-medlit:source-setup:7:22")
+      .map(([, value]) => JSON.parse(value) as { documentIds?: number[] });
+    expect(writesToSecond.some((entry) => entry.documentIds?.includes(42))).toBe(false);
+    const secondStored = JSON.parse(sessionStorage.getItem("al-medlit:source-setup:7:22")!);
+    expect(secondStored.documentIds).toEqual([99]);
+    expect(secondStored.name).toBe("Second corpus");
+    expect(secondStored.version.id).toBe(24);
+  } finally {
+    setItemSpy.mockRestore();
+  }
+});
+
+it("resets an unsaved new draft when navigating to an existing collection", async () => {
+  const user = userEvent.setup();
+  const existingVersion = { id: 13, dataset_id: 12, version_number: 1, item_count: 2, provenance: {} } as unknown as DatasetVersion;
+  const data = {
+    ...sourceData([classificationTask(31)]),
+    datasetVersions: [existingVersion],
+  };
+  const props = {
+    projectId: 7,
+    projectName: "Tucatinib",
+    data,
+    currentUserId: 9,
+    canAnnotate: true,
+    canInfer: false,
+    onRefresh: async () => undefined,
+    onNavigate: vi.fn(),
+  };
+
+  const rendered = render(<SourceDatasetSetup {...props} />);
+  await user.click(screen.getByRole("button", { name: "Import selected papers" }));
+  await screen.findByText(/2 papers are ready/);
+
+  rendered.rerender(<SourceDatasetSetup {...props} datasetId={12} datasetVersionId={13} />);
+  await screen.findByRole("heading", { name: "Source dataset saved" });
+  expect(screen.queryByText(/2 papers are ready/)).toBeNull();
+  const stored = JSON.parse(sessionStorage.getItem("al-medlit:source-setup:7:12")!);
+  expect(stored.documentIds).toEqual([]);
+  expect(stored.name).toBe("Tucatinib papers");
+});

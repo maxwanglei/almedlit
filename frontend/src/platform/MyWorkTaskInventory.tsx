@@ -113,10 +113,13 @@ export default function MyWorkTaskInventory({ project, contexts, canReadAllTasks
           </div>
         </article>;
       })}
-      {documentTasks.map((task) => <article className="paper-task-row" key={`document-task-${task.id}`}>
-        <div className="paper-task-summary"><h3>{task.display_name}</h3><span className="paper-task-status" data-status="ready">Document annotation task</span></div>
-        <div className="paper-task-actions"><PlatformRouteLink className="paper-task-action" href={`/my-work?project=${projectId}&view=annotate&task=${task.id}`} onNavigate={() => onNavigate(`/my-work?project=${projectId}&view=annotate&task=${task.id}`)}>Open {task.display_name}</PlatformRouteLink></div>
-      </article>)}
+      {documentTasks.map((task) => {
+        const taskPath = `/my-work?project=${projectId}&view=annotate&task=${task.id}&tool=${task.annotation_type === "evidence_block" ? "evidence" : "legacy"}`;
+        return <article className="paper-task-row" key={`document-task-${task.id}`}>
+          <div className="paper-task-summary"><h3>{task.display_name}</h3><span className="paper-task-status" data-status="ready">Document annotation task</span></div>
+          <div className="paper-task-actions"><PlatformRouteLink className="paper-task-action" href={taskPath} onNavigate={() => onNavigate(taskPath)}>Open {task.display_name}</PlatformRouteLink></div>
+        </article>;
+      })}
     </div>
     {!loading && !error && savedTaskCount === 0 ? <p>{canReadAllTasks ? "No annotation tasks have been saved for this project." : "No annotation rounds are assigned to you for this project."}</p> : null}
   </section>;

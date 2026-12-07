@@ -92,6 +92,8 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
   const savedRoundId = useRef<number | null>(resumeAnnotation ? restored?.roundId ?? null : null);
   const savedRoundTaskVersionId = useRef(resumeAnnotation ? restored?.roundTaskVersionId ?? restored?.taskVersion?.id : undefined);
   const savedRoundDatasetVersionId = useRef(resumeAnnotation ? restored?.roundDatasetVersionId ?? restored?.version?.id : undefined);
+  const savedVersionId = useRef<number | null>(version?.id ?? null);
+  const skipNextDraftSave = useRef(false);
   const previousRoute = useRef({ datasetId, datasetVersionId });
   const labelValues = [...new Set(labels.split(",").map((label) => label.trim()).filter(Boolean))];
   const selectedTask = createdTask && (!taskId || createdTask.id === taskId) ? createdTask : data.taskVersions.find((item) => item.id === taskId);
@@ -116,30 +118,55 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
   useEffect(() => {
     const priorRoute = previousRoute.current;
     previousRoute.current = { datasetId, datasetVersionId };
-    const changedCollection = Boolean(priorRoute.datasetId && priorRoute.datasetId !== datasetId);
-    const changedSavedVersion = Boolean(priorRoute.datasetVersionId && priorRoute.datasetVersionId !== datasetVersionId);
+    const nextCollectionId = datasetId ?? null;
+    const nextVersionId = datasetVersionId ?? null;
+    const changedCollection =
+      priorRoute.datasetId !== datasetId &&
+      (Boolean(priorRoute.datasetId) || savedDatasetId.current !== nextCollectionId);
+    const changedSavedVersion =
+      priorRoute.datasetVersionId !== datasetVersionId &&
+      (Boolean(priorRoute.datasetVersionId) || savedVersionId.current !== nextVersionId);
     if (!changedCollection && !changedSavedVersion) return;
     // Back/forward and "Add papers" can reuse this mounted component. A saved round
     // only belongs to its original source version, never to the new selection.
+    if (changedCollection) skipNextDraftSave.current = true;
     const resumedVersion = datasetVersionId && restored?.version?.id === datasetVersionId ? restored.version : null;
-    savedDatasetId.current = datasetId ?? null;
+    const nextVersion = data.datasetVersions.find((item) => item.id === datasetVersionId) ?? resumedVersion;
+    savedDatasetId.current = datasetId ?? restored?.datasetId ?? null;
+    savedVersionId.current = nextVersion?.id ?? null;
     savedTaskDefinitionId.current = resumedVersion ? restored?.taskDefinitionId ?? null : null;
     savedRoundId.current = resumedVersion ? restored?.roundId ?? null : null;
     savedRoundTaskVersionId.current = resumedVersion ? restored?.roundTaskVersionId ?? restored?.taskVersion?.id : undefined;
     savedRoundDatasetVersionId.current = resumedVersion ? restored?.roundDatasetVersionId ?? restored?.version?.id : undefined;
-    setVersion(data.datasetVersions.find((item) => item.id === datasetVersionId) ?? resumedVersion);
+    roundCreationAttempt.current = null;
+    setVersion(nextVersion);
     setCreatedTask(resumedVersion ? restored?.taskVersion ?? null : null);
     setDocumentIds(restored?.version && !datasetVersionId ? [] : restored?.documentIds ?? []);
     setMessage(restored?.version && !datasetVersionId ? null : restored?.message ?? null);
     setName(restored?.name ?? existing?.name ?? `${projectName} papers`);
+    if (changedCollection) {
+      setPurposes(existing?.purposes?.length ? existing.purposes : [canAnnotate ? "annotation" : "inference"]);
+      setTaskId(initialTaskVersionId ?? (resumedVersion ? restored?.selectedTaskId ?? restored?.taskVersion?.id : undefined) ?? latestTasks.find(supportsPaperAnnotation)?.id ?? 0);
+      setTaskMode(restored?.taskMode ?? "classification");
+      setTaskName(restored?.taskName ?? "Paper relevance");
+      setLabels(restored?.labels ?? "");
+      setTouched(false);
+    }
     setError(null);
-  }, [datasetId, datasetVersionId, data.datasetVersions, existing?.name, projectName, restored]);
+  }, [canAnnotate, datasetId, datasetVersionId, data.datasetVersions, existing?.name, existing?.purposes, initialTaskVersionId, latestTasks, projectName, restored]);
   useEffect(() => {
     if (!datasetVersionId) return;
     const selected = data.datasetVersions.find((item) => item.id === datasetVersionId);
-    if (selected) setVersion(selected);
+    if (selected) {
+      savedVersionId.current = selected.id;
+      setVersion(selected);
+    }
   }, [data.datasetVersions, datasetVersionId]);
   useEffect(() => {
+    if (skipNextDraftSave.current) {
+      skipNextDraftSave.current = false;
+      return;
+    }
     saveDraft(sessionGeneration, projectId, { ...(activeUserId !== null ? { userId: activeUserId } : {}), name, documentIds, taskName, labels, datasetId: savedDatasetId.current, version, taskDefinitionId: savedTaskDefinitionId.current, taskVersion: createdTask, roundId: savedRoundId.current, message, selectedTaskId: taskId, taskMode, roundTaskVersionId: savedRoundTaskVersionId.current, roundDatasetVersionId: savedRoundDatasetVersionId.current });
   }, [projectId, storageKey, activeUserId, name, documentIds, taskName, labels, version, createdTask, message, taskId, taskMode, sessionGeneration]);
   useEffect(() => {
@@ -218,6 +245,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
       // Persist the completed step before navigation or a parent refresh can remount us.
       persistDraft({ name, documentIds, taskName, labels, datasetId: created.dataset_id, version: created, message: success, selectedTaskId: taskId, taskMode });
       if (!mounted.current) return;
+      savedVersionId.current = created.id;
       setVersion(created);
       setCreatedTask(null);
       setMessage(success);

@@ -1,7 +1,7 @@
 import { NativeInput, NativeTextarea } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import { X } from "lucide-react";
 
@@ -91,6 +91,27 @@ export default function ProjectsWorkspace({
   const [template, setTemplate] = useState<ProjectTemplate>("annotation");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const submitRequestIdRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submitRequestIdRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    submitRequestIdRef.current += 1;
+    setDialogOpen(false);
+    setName("");
+    setNameTouched(false);
+    setDescription("");
+    setTemplate("annotation");
+    setBusy(false);
+    setError(null);
+  }, [workspaceId]);
   const effectiveCapabilities = useMemo(
     () => new Set(capabilities),
     [capabilities],
@@ -127,7 +148,7 @@ export default function ProjectsWorkspace({
   }
 
   async function submit(): Promise<void> {
-    if (workspaceId === null || !name.trim()) {
+    if (busy || workspaceId === null || !name.trim()) {
       return;
     }
     const selectedTemplate = TEMPLATES.find((item) => item.id === template);
@@ -135,28 +156,41 @@ export default function ProjectsWorkspace({
       setError("This project template is not enabled for the workspace.");
       return;
     }
+    const targetWorkspaceId = workspaceId;
+    const requestId = ++submitRequestIdRef.current;
+    const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
+      requestId === submitRequestIdRef.current &&
+      workspaceIdRef.current === targetWorkspaceId;
     setBusy(true);
     setError(null);
     try {
       const created = await createProject({
-        workspace_id: workspaceId,
+        workspace_id: targetWorkspaceId,
         name: name.trim(),
         description: description.trim() || null,
         settings: {
           modules: selectedTemplate.modules,
         },
       });
+      if (!isCurrentRequest()) return;
       onProjectCreated(created);
+      if (!isCurrentRequest()) return;
       setDialogOpen(false);
       setName("");
+      setNameTouched(false);
       setDescription("");
       setTemplate("annotation");
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "Could not create project",
-      );
+      if (isCurrentRequest()) {
+        setError(
+          caught instanceof Error ? caught.message : "Could not create project",
+        );
+      }
     } finally {
-      setBusy(false);
+      if (isCurrentRequest()) {
+        setBusy(false);
+      }
     }
   }
 

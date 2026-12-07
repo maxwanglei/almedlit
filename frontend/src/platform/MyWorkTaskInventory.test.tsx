@@ -157,4 +157,55 @@ describe("My Work saved task inventory", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     await screen.findByText("drug name annoation");
   });
+
+  it("includes the matching tool query parameter when opening document annotation tasks", () => {
+    const navigate = vi.fn();
+    const docProject = {
+      id: 1,
+      workflow_task_count: 0,
+      tasks: [
+        {
+          id: 41,
+          project_id: 1,
+          annotation_type: "evidence_block" as const,
+          display_name: "Evidence extraction",
+          description: null,
+          enabled: true,
+          sort_order: 0,
+          labels: [],
+          settings: {},
+        },
+        {
+          id: 42,
+          project_id: 1,
+          annotation_type: "entity" as const,
+          display_name: "Legacy entities",
+          description: null,
+          enabled: true,
+          sort_order: 1,
+          labels: [],
+          settings: {},
+        },
+      ],
+    };
+    render(
+      <MyWorkTaskInventory
+        project={docProject}
+        contexts={[]}
+        canReadAllTasks={false}
+        canManage={false}
+        onNavigate={navigate}
+      />,
+    );
+
+    const evidenceLink = screen.getByRole("link", { name: "Open Evidence extraction" });
+    expect(evidenceLink.getAttribute("href")).toBe("/my-work?project=1&view=annotate&task=41&tool=evidence");
+    fireEvent.click(evidenceLink);
+    expect(navigate).toHaveBeenLastCalledWith("/my-work?project=1&view=annotate&task=41&tool=evidence");
+
+    const legacyLink = screen.getByRole("link", { name: "Open Legacy entities" });
+    expect(legacyLink.getAttribute("href")).toBe("/my-work?project=1&view=annotate&task=42&tool=legacy");
+    fireEvent.click(legacyLink);
+    expect(navigate).toHaveBeenLastCalledWith("/my-work?project=1&view=annotate&task=42&tool=legacy");
+  });
 });

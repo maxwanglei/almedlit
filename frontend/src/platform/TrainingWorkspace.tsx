@@ -273,6 +273,17 @@ function TrainingRuns({
   const [runToCancel, setRunToCancel] = useState<WorkspaceTrainingRun | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loadRequestIdRef = useRef(0);
+  const cancelRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelRequestIdRef.current += 1;
+    };
+  }, []);
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
   const filterWorkspaceRef = useRef(workspaceId);
@@ -282,27 +293,32 @@ function TrainingRuns({
       nextFilters: WorkspaceTrainingFilters,
       append = false,
     ): Promise<void> => {
+      const targetWorkspaceId = workspaceId;
       const requestId = ++loadRequestIdRef.current;
+      const isCurrentRequest = (): boolean =>
+        mountedRef.current &&
+        requestId === loadRequestIdRef.current &&
+        workspaceIdRef.current === targetWorkspaceId;
       setLoading(true);
       setError(null);
       try {
         const result = await listWorkspaceTrainingRuns(
-          workspaceId,
+          targetWorkspaceId,
           nextFilters,
           projectsRef.current,
         );
-        if (requestId !== loadRequestIdRef.current) return;
+        if (!isCurrentRequest()) return;
         appliedFilters.current = nextFilters;
         setPage((current) => ({
           items: append ? [...current.items, ...result.items] : result.items,
           next_cursor: result.next_cursor,
         }));
       } catch (caught) {
-        if (requestId === loadRequestIdRef.current) {
+        if (isCurrentRequest()) {
           setError(errorMessage(caught, "Unable to load training runs."));
         }
       } finally {
-        if (requestId === loadRequestIdRef.current) {
+        if (isCurrentRequest()) {
           setLoading(false);
         }
       }
@@ -311,13 +327,19 @@ function TrainingRuns({
   );
 
   useEffect(() => {
+    const workspaceChanged = filterWorkspaceRef.current !== workspaceId;
     const nextFilters: WorkspaceTrainingFilters = {
-      ...(filterWorkspaceRef.current === workspaceId ? currentFilters.current : {}),
+      ...(workspaceChanged ? {} : currentFilters.current),
       projectId: initialProjectId ?? undefined,
       cursor: undefined,
       limit: 50,
     };
     filterWorkspaceRef.current = workspaceId;
+    if (workspaceChanged) {
+      cancelRequestIdRef.current += 1;
+      setRunToCancel(null);
+      setBusyRunId(null);
+    }
     setFilters(nextFilters);
     setPage({
       items: [],
@@ -332,11 +354,23 @@ function TrainingRuns({
     };
   }, [initialProjectId, load, workspaceId]);
 
+  useEffect(() => () => {
+    cancelRequestIdRef.current += 1;
+  }, [workspaceId]);
+
   async function cancel(run: WorkspaceTrainingRun): Promise<void> {
+    if (busyRunId !== null) return;
+    const targetWorkspaceId = workspaceId;
+    const requestId = ++cancelRequestIdRef.current;
+    const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
+      requestId === cancelRequestIdRef.current &&
+      workspaceIdRef.current === targetWorkspaceId;
     setBusyRunId(run.id);
     setError(null);
     try {
       const updated = await cancelTrainingRun(run.project_id, run.id);
+      if (!isCurrentRequest()) return;
       setRunToCancel(null);
       setPage((current) => ({
         ...current,
@@ -345,9 +379,13 @@ function TrainingRuns({
         ),
       }));
     } catch (caught) {
-      setError(errorMessage(caught, "Unable to cancel this training run."));
+      if (isCurrentRequest()) {
+        setError(errorMessage(caught, "Unable to cancel this training run."));
+      }
     } finally {
-      setBusyRunId(null);
+      if (isCurrentRequest()) {
+        setBusyRunId(null);
+      }
     }
   }
 
@@ -631,6 +669,19 @@ function NewTraining({
   const [projectDescription, setProjectDescription] = useState("");
   const contextsRequestIdRef = useRef(0);
   const projectDataRequestIdRef = useRef(0);
+  const mutationRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      mutationRequestIdRef.current += 1;
+    };
+  }, []);
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
   const selectedContextRef = useRef(initialProjectId ?? 0);
   const launchAttempt = useRef<{ signature: string; attempt: TrainingLaunchAttempt } | null>(null);
 
@@ -673,6 +724,8 @@ function NewTraining({
   }, [initialProjectId, projects, workspaceId]);
 
   useEffect(() => {
+    mutationRequestIdRef.current += 1;
+    launchAttempt.current = null;
     setContexts([]);
     setContextsWorkspaceId(null);
     selectedContextRef.current = initialProjectId ?? 0;
@@ -685,6 +738,9 @@ function NewTraining({
     setProjectDescription("");
     setError(null);
     setBusy(false);
+    return () => {
+      mutationRequestIdRef.current += 1;
+    };
   }, [initialDatasetId, initialProjectId, workspaceId]);
 
   useEffect(() => {
@@ -762,20 +818,31 @@ function NewTraining({
   );
 
   async function createProject(): Promise<void> {
+    if (busy) return;
     if (!projectName.trim()) {
       setError("Enter a name for the training-only project.");
       return;
     }
+    const targetWorkspaceId = workspaceId;
+    const startedSession = getSessionGeneration();
+    const requestId = ++mutationRequestIdRef.current;
+    const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
+      requestId === mutationRequestIdRef.current &&
+      workspaceIdRef.current === targetWorkspaceId &&
+      startedSession === getSessionGeneration();
     setBusy(true);
     setError(null);
     try {
       const project = await createTrainingOnlyProject(
-        workspaceId,
+        targetWorkspaceId,
         projectName,
         projectDescription,
       );
+      if (!isCurrentRequest()) return;
       selectedContextRef.current = project.id;
       await onProjectCreated?.(project);
+      if (!isCurrentRequest()) return;
       setContexts((current) => [
         ...current.filter((item) => item.project_id !== project.id),
         {
@@ -797,30 +864,54 @@ function NewTraining({
       setProjectName("");
       setProjectDescription("");
     } catch (caught) {
-      setError(
-        errorMessage(caught, "Unable to create the training-only project."),
-      );
+      if (isCurrentRequest()) {
+        setError(
+          errorMessage(caught, "Unable to create the training-only project."),
+        );
+      }
     } finally {
-      setBusy(false);
+      if (isCurrentRequest()) {
+        setBusy(false);
+      }
     }
   }
 
   async function launch(draft: TrainingLaunchDraft): Promise<void> {
+    if (busy) return;
     if (!projectId) throw new Error("Choose a training context first.");
+    const targetWorkspaceId = workspaceId;
+    const targetProjectId = projectId;
+    const startedSession = getSessionGeneration();
+    const requestId = ++mutationRequestIdRef.current;
+    const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
+      requestId === mutationRequestIdRef.current &&
+      workspaceIdRef.current === targetWorkspaceId &&
+      projectIdRef.current === targetProjectId &&
+      startedSession === getSessionGeneration();
     setBusy(true);
     setError(null);
     try {
-      const signature = JSON.stringify({ projectId, draft });
+      const signature = JSON.stringify({
+        workspaceId: targetWorkspaceId,
+        projectId: targetProjectId,
+        draft,
+      });
       if (launchAttempt.current?.signature !== signature) {
         launchAttempt.current = { signature, attempt: { key: crypto.randomUUID(), modelId: null, recipeVersionId: null } };
       }
-      const run = await launchTrainingRun(projectId, draft, data, launchAttempt.current.attempt);
+      const run = await launchTrainingRun(targetProjectId, draft, data, launchAttempt.current.attempt);
+      if (!isCurrentRequest()) return;
       onNavigate(`/training/runs/${run.id}`);
     } catch (caught) {
-      const message = errorMessage(caught, "Unable to launch training.");
-      setError(message);
+      if (isCurrentRequest()) {
+        const message = errorMessage(caught, "Unable to launch training.");
+        setError(message);
+      }
     } finally {
-      setBusy(false);
+      if (isCurrentRequest()) {
+        setBusy(false);
+      }
     }
   }
 
@@ -1881,14 +1972,27 @@ function TrainingRunDetail({
   const [evaluations, setEvaluations] = useState<ModelEvaluation[]>([]);
   const [evaluationError, setEvaluationError] = useState<string | null>(null);
   const loadRequestIdRef = useRef(0);
+  const cancelRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadRequestIdRef.current += 1;
+      cancelRequestIdRef.current += 1;
+    };
+  }, []);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
 
   const load = useCallback(async (background = false): Promise<void> => {
     const requestId = ++loadRequestIdRef.current;
     const isCurrentRequest = (): boolean =>
-      requestId === loadRequestIdRef.current;
+      mountedRef.current && requestId === loadRequestIdRef.current;
     if (!runId) {
       if (isCurrentRequest()) {
         setRun(null);
+        setEvaluations([]);
         setLoading(false);
         setError(null);
       }
@@ -1900,7 +2004,7 @@ function TrainingRunDetail({
       const result = await findWorkspaceTrainingRun(
         workspaceId,
         runId,
-        projects,
+        projectsRef.current,
       );
       if (!isCurrentRequest()) return;
       setRun(result);
@@ -1912,6 +2016,8 @@ function TrainingRunDetail({
         } catch (caught) {
           if (isCurrentRequest()) setEvaluationError(errorMessage(caught, "Evaluation details could not be loaded."));
         }
+      } else {
+        setEvaluations([]);
       }
     } catch (caught) {
       if (isCurrentRequest()) {
@@ -1922,7 +2028,7 @@ function TrainingRunDetail({
         setLoading(false);
       }
     }
-  }, [projects, runId, workspaceId]);
+  }, [runId, workspaceId]);
 
   useEffect(() => {
     setRun(null);
@@ -1930,9 +2036,11 @@ function TrainingRunDetail({
     setEvaluationError(null);
     setConfirmCancel(false);
     setBusy(false);
+    setError(null);
     void load();
     return () => {
       loadRequestIdRef.current += 1;
+      cancelRequestIdRef.current += 1;
     };
   }, [load, workspaceId]);
 
@@ -1950,17 +2058,28 @@ function TrainingRunDetail({
   }, [busy, load, runStatus]);
 
   async function cancel(): Promise<void> {
-    if (!run) return;
-    const requestId = ++loadRequestIdRef.current;
+    if (!run || busy) return;
+    const targetRunId = run.id;
+    const cancelRequestId = ++cancelRequestIdRef.current;
+    loadRequestIdRef.current += 1;
+    const isCurrentCancel = (): boolean =>
+      mountedRef.current && cancelRequestId === cancelRequestIdRef.current;
     setBusy(true);
     setError(null);
     try {
-      const updated = await cancelTrainingRun(run.project_id, run.id);
-      if (requestId === loadRequestIdRef.current) { setRun({ ...run, ...updated }); setConfirmCancel(false); }
+      const updated = await cancelTrainingRun(run.project_id, targetRunId);
+      if (isCurrentCancel()) {
+        setRun((current) =>
+          current && current.id === targetRunId
+            ? { ...current, ...updated }
+            : current,
+        );
+        setConfirmCancel(false);
+      }
     } catch (caught) {
-      if (requestId === loadRequestIdRef.current) setError(errorMessage(caught, "Unable to cancel this training run."));
+      if (isCurrentCancel()) setError(errorMessage(caught, "Unable to cancel this training run."));
     } finally {
-      if (requestId === loadRequestIdRef.current) setBusy(false);
+      if (isCurrentCancel()) setBusy(false);
     }
   }
 

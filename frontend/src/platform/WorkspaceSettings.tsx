@@ -127,6 +127,13 @@ export default function WorkspaceSettings({
   const [status, setStatus] = useState<string | null>(null);
   const loadRequestIdRef = useRef(0);
   const mutationRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const contextKey = `${workspaceId}:${workspaceKind}`;
   const contextKeyRef = useRef(contextKey);
   contextKeyRef.current = contextKey;
@@ -135,6 +142,7 @@ export default function WorkspaceSettings({
     if (contextKeyRef.current !== contextKey) return;
     const requestId = ++loadRequestIdRef.current;
     const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
       requestId === loadRequestIdRef.current &&
       contextKey === contextKeyRef.current;
     setLoading(true);
@@ -204,9 +212,10 @@ export default function WorkspaceSettings({
     action: (isCurrentRequest: () => boolean) => Promise<void>,
     successMessage: string,
   ): Promise<void> {
-    if (contextKeyRef.current !== contextKey) return;
+    if (busy || contextKeyRef.current !== contextKey) return;
     const requestId = ++mutationRequestIdRef.current;
     const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
       requestId === mutationRequestIdRef.current &&
       contextKey === contextKeyRef.current;
     setBusy(true);
@@ -318,12 +327,17 @@ export default function WorkspaceSettings({
   }
 
   async function copyText(value: string, successMessage: string): Promise<void> {
+    const targetContext = contextKey;
     try {
       await navigator.clipboard.writeText(value);
-      setStatus(successMessage);
-      setError(null);
+      if (mountedRef.current && contextKeyRef.current === targetContext) {
+        setStatus(successMessage);
+        setError(null);
+      }
     } catch {
-      setError("Copy failed. Select the value and copy it manually.");
+      if (mountedRef.current && contextKeyRef.current === targetContext) {
+        setError("Copy failed. Select the value and copy it manually.");
+      }
     }
   }
 
@@ -527,7 +541,10 @@ export default function WorkspaceSettings({
                                   isIconOnly
                                   variant="ghost"
                                   isDisabled={busy || isCurrentUser}
-                                  onClick={() => setMemberToRemove(member)}
+                                  onClick={() => {
+                                    setError(null);
+                                    setMemberToRemove(member);
+                                  }}
                                 />
                               </td>
                             ) : null}
@@ -556,7 +573,10 @@ export default function WorkspaceSettings({
                       icon={<RotateCw size={16} aria-hidden="true" />}
                       variant="ghost"
                       isDisabled={busy || governance === null}
-                      onClick={() => setRotateJoinCode(true)}
+                      onClick={() => {
+                        setError(null);
+                        setRotateJoinCode(true);
+                      }}
                     />
                   }
                 >
@@ -687,7 +707,10 @@ export default function WorkspaceSettings({
                                   isIconOnly
                                   variant="ghost"
                                   isDisabled={busy}
-                                  onClick={() => setInviteToRevoke(invite)}
+                                  onClick={() => {
+                                    setError(null);
+                                    setInviteToRevoke(invite);
+                                  }}
                                 />
                               </td>
                             </tr>
@@ -762,7 +785,10 @@ export default function WorkspaceSettings({
         confirmLabel="Remove member"
         busy={busy}
         error={error}
-        onCancel={() => setMemberToRemove(null)}
+        onCancel={() => {
+          setMemberToRemove(null);
+          setError(null);
+        }}
         onConfirm={removeMember}
       />
       <ConfirmDialog
@@ -772,7 +798,10 @@ export default function WorkspaceSettings({
         confirmLabel="Revoke invitation"
         busy={busy}
         error={error}
-        onCancel={() => setInviteToRevoke(null)}
+        onCancel={() => {
+          setInviteToRevoke(null);
+          setError(null);
+        }}
         onConfirm={revokeInvite}
       />
       <ConfirmDialog
@@ -782,7 +811,10 @@ export default function WorkspaceSettings({
         confirmLabel="Rotate code"
         busy={busy}
         error={error}
-        onCancel={() => setRotateJoinCode(false)}
+        onCancel={() => {
+          setRotateJoinCode(false);
+          setError(null);
+        }}
         onConfirm={rotateCode}
       />
     </main>

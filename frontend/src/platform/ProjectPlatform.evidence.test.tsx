@@ -150,4 +150,45 @@ describe("live evidence setup", () => {
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Load comparison" }).disabled).toBe(false);
     expect(screen.queryByRole("heading", { name: "No pinned evidence scope" })).toBeNull();
   });
+
+  it("gates SourceDatasetSetup import flow and annotation collection prompt to authorized managers", () => {
+    const trainerAccess = createAccessSnapshot({
+      workspaceId: 5,
+      workspaceKind: "team",
+      membershipRole: "trainer",
+      effectiveCapabilities: ["annotation", "training"],
+    });
+    const { rerender } = render(
+      <ProjectPlatform
+        {...props}
+        pathname="/projects/7/data"
+        search="?tab=source&flow=import&taskVersionId=12"
+        access={trainerAccess}
+        data={sourceData}
+      />,
+    );
+    expect(screen.queryByRole("heading", { name: "Source dataset setup" })).toBeNull();
+    expect(screen.queryByText(/Choose a source collection below/)).toBeNull();
+    expect(screen.getByRole("heading", { name: "Source datasets" })).toBeTruthy();
+
+    rerender(
+      <ProjectPlatform
+        {...props}
+        pathname="/projects/7/data"
+        search="?tab=training&taskVersionId=12"
+        data={sourceData}
+      />,
+    );
+    expect(screen.queryByText(/Choose a source collection below/)).toBeNull();
+
+    rerender(
+      <ProjectPlatform
+        {...props}
+        pathname="/projects/7/data"
+        search="?tab=source&taskVersionId=12"
+        data={sourceData}
+      />,
+    );
+    expect(screen.getByText("Choose a source collection below for the selected annotation task.")).toBeTruthy();
+  });
 });

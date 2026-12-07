@@ -299,9 +299,39 @@ export default function RoundWorkbench({
   ]);
   const autoRevealStarted = useRef(new Set<number>());
   const reloadRequestIdRef = useRef(0);
+  const revealRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const roundIdentity = `${round.project_id}:${round.id}`;
-  const roundIdentityRef = useRef(roundIdentity);
-  roundIdentityRef.current = roundIdentity;
+  const contextIdentity = `${roundIdentity}:${currentUserId ?? "anon"}`;
+  const contextIdentityRef = useRef(contextIdentity);
+  contextIdentityRef.current = contextIdentity;
+  const activeOpsRef = useRef(new Set<string>());
+  const opSeqRef = useRef(0);
+
+  const startOp = useCallback((expectedContext: string): string => {
+    const token = `${expectedContext}#${++opSeqRef.current}`;
+    activeOpsRef.current.add(token);
+    setBusy(true);
+    return token;
+  }, []);
+
+  const finishOp = useCallback((token: string, expectedContext: string): void => {
+    activeOpsRef.current.delete(token);
+    if (!mountedRef.current || contextIdentityRef.current !== expectedContext) {
+      return;
+    }
+    const prefix = `${expectedContext}#`;
+    const hasActiveForContext = [...activeOpsRef.current].some((item) =>
+      item.startsWith(prefix),
+    );
+    setBusy(hasActiveForContext);
+  }, []);
 
   const ownLatest = useMemo(
     () => latestDecisions(work?.decisions ?? [], currentUserId),
@@ -409,12 +439,14 @@ export default function RoundWorkbench({
   );
 
   const reloadWork = useCallback(async (): Promise<void> => {
-    if (roundIdentityRef.current !== roundIdentity) return;
+    const expectedContext = contextIdentity;
+    if (contextIdentityRef.current !== expectedContext) return;
     const requestId = ++reloadRequestIdRef.current;
     const isCurrentRequest = (): boolean =>
+      mountedRef.current &&
       requestId === reloadRequestIdRef.current &&
-      roundIdentity === roundIdentityRef.current;
-    setBusy(true);
+      expectedContext === contextIdentityRef.current;
+    const token = startOp(expectedContext);
     setError(null);
     try {
       const result = await loadRoundWork(round.project_id, round);
@@ -430,18 +462,23 @@ export default function RoundWorkbench({
         );
       }
     } finally {
-      if (isCurrentRequest()) {
-        setBusy(false);
-      }
+      finishOp(token, expectedContext);
     }
-  }, [round, roundIdentity]);
+  }, [contextIdentity, finishOp, round, startOp]);
 
   useEffect(() => {
+    const prefix = `${contextIdentity}#`;
+    for (const token of activeOpsRef.current) {
+      if (!token.startsWith(prefix)) activeOpsRef.current.delete(token);
+    }
     setMessage(null);
+    setError(null);
+    setFieldError(null);
     setPendingAction(null);
     setPendingDiscard(null);
     setLabelSourceTouched(false);
-  }, [roundIdentity]);
+    setBusy(false);
+  }, [contextIdentity]);
 
   useEffect(() => {
     setDecisionKind(canManage && round.status === "closed" ? "adjudication" : "annotation");
@@ -489,29 +526,40 @@ export default function RoundWorkbench({
 
   const revealFeedback = useCallback(async (): Promise<void> => {
     if (!currentRoundItem || !round.feedback_available || round.status !== "open") return;
-    setBusy(true);
+    const expectedContext = contextIdentity;
+    const targetItemId = currentRoundItem.id;
+    const requestId = ++revealRequestIdRef.current;
+    const isCurrentContext = (): boolean =>
+      mountedRef.current && expectedContext === contextIdentityRef.current;
+    const token = startOp(expectedContext);
     setError(null);
     try {
       const revealed = await revealRoundFeedback(
         round.project_id,
         round.id,
-        currentRoundItem.id,
+        targetItemId,
       );
+      if (!isCurrentContext()) return;
       setFeedbackByItem((current) => ({
         ...current,
-        [currentRoundItem.id]: revealed,
+        [targetItemId]: revealed,
       }));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to reveal feedback.");
+      if (isCurrentContext() && requestId === revealRequestIdRef.current) {
+        setError(caught instanceof Error ? caught.message : "Unable to reveal feedback.");
+      }
     } finally {
-      setBusy(false);
+      finishOp(token, expectedContext);
     }
   }, [
+    contextIdentity,
     currentRoundItem,
+    finishOp,
     round.feedback_available,
     round.id,
     round.project_id,
     round.status,
+    startOp,
   ]);
 
   useEffect(() => {
@@ -539,7 +587,7 @@ export default function RoundWorkbench({
   ]);
 
   async function saveDecision(): Promise<void> {
-    if (!canWriteDecision || !task || !currentRoundItem || currentUserId === null) return;
+    if (!canWriteDecision || !task || !currentRoundItem || currentUserId === null || busy) return;
     let output: unknown;
     try {
       output = parsedOutput(task, editorText);
@@ -551,7 +599,10 @@ export default function RoundWorkbench({
       setFieldError({ field: "feedback", message: "Record how the feedback affected this decision." });
       return;
     }
-    setBusy(true);
+    const expectedContext = contextIdentity;
+    const isCurrentContext = (): boolean =>
+      mountedRef.current && expectedContext === contextIdentityRef.current;
+    const token = startOp(expectedContext);
     setError(null);
     setFieldError(null);
     setMessage(null);
@@ -571,7 +622,7 @@ export default function RoundWorkbench({
           decision: feedbackDisposition,
         } } : {}),
       });
-      if (roundIdentityRef.current !== roundIdentity) return;
+      if (!isCurrentContext()) return;
       setWork((current) =>
         current
           ? { ...current, decisions: [...current.decisions, decision] }
@@ -579,16 +630,16 @@ export default function RoundWorkbench({
       );
       setMessage("Decision saved.");
     } catch (caught) {
-      if (roundIdentityRef.current === roundIdentity) {
+      if (isCurrentContext()) {
         setError(caught instanceof Error ? caught.message : "Unable to save decision.");
       }
     } finally {
-      if (roundIdentityRef.current === roundIdentity) setBusy(false);
+      finishOp(token, expectedContext);
     }
   }
 
   async function submit(): Promise<void> {
-    if (!canFinalizeDecisions || !work || currentUserId === null) return;
+    if (!canFinalizeDecisions || !work || currentUserId === null || busy) return;
     const decisions = latestDecisions(work.decisions, currentUserId);
     const decisionIds = canAdjudicateClosedRound
       ? work.roundItems
@@ -613,7 +664,10 @@ export default function RoundWorkbench({
       );
       return;
     }
-    setBusy(true);
+    const expectedContext = contextIdentity;
+    const isCurrentContext = (): boolean =>
+      mountedRef.current && expectedContext === contextIdentityRef.current;
+    const token = startOp(expectedContext);
     setError(null);
     try {
       const submission = await submitRoundDecisions(
@@ -621,6 +675,7 @@ export default function RoundWorkbench({
         round.id,
         decisionIds,
       );
+      if (!isCurrentContext()) return;
       setWork((current) =>
         current
           ? { ...current, submissions: [...current.submissions, submission] }
@@ -629,30 +684,44 @@ export default function RoundWorkbench({
       setMessage(`Submission ${submission.sequence} finalized.`);
       setPendingAction(null);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to submit the round.");
+      if (isCurrentContext()) {
+        setError(caught instanceof Error ? caught.message : "Unable to submit the round.");
+      }
     } finally {
-      setBusy(false);
+      finishOp(token, expectedContext);
     }
   }
 
   async function closeRound(): Promise<void> {
-    setBusy(true);
+    if (busy) return;
+    const expectedContext = contextIdentity;
+    const isCurrentContext = (): boolean =>
+      mountedRef.current && expectedContext === contextIdentityRef.current;
+    const token = startOp(expectedContext);
     setError(null);
     try {
       await transitionRound(round.project_id, round.id, "closed");
+      if (!isCurrentContext()) return;
       await onRefresh();
+      if (!isCurrentContext()) return;
       setMessage("Round closed.");
       setPendingAction(null);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to close the round.");
+      if (isCurrentContext()) {
+        setError(caught instanceof Error ? caught.message : "Unable to close the round.");
+      }
     } finally {
-      setBusy(false);
+      finishOp(token, expectedContext);
     }
   }
 
   async function publishLabels(): Promise<void> {
     if (!work?.submissions.length || busy || publishedSnapshots.includes(publicationKey)) return;
-    setBusy(true);
+    const expectedContext = contextIdentity;
+    const keyToRecord = publicationKey;
+    const isCurrentContext = (): boolean =>
+      mountedRef.current && expectedContext === contextIdentityRef.current;
+    const token = startOp(expectedContext);
     setError(null);
     try {
       const labelSet = await publishRoundLabelSet(round.project_id, round.id, {
@@ -660,14 +729,20 @@ export default function RoundWorkbench({
         sourceKind: labelSourceKind,
         submissionIds: work.submissions.map((submission) => submission.id),
       });
-      setPublishedSnapshots((current) => [...current, publicationKey]);
+      if (!isCurrentContext()) return;
+      setPublishedSnapshots((current) =>
+        current.includes(keyToRecord) ? current : [...current, keyToRecord],
+      );
       await onRefresh();
+      if (!isCurrentContext()) return;
       setMessage(`${labelSet.name} v${labelSet.version_number} published.`);
       setPendingAction(null);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to publish labels.");
+      if (isCurrentContext()) {
+        setError(caught instanceof Error ? caught.message : "Unable to publish labels.");
+      }
     } finally {
-      setBusy(false);
+      finishOp(token, expectedContext);
     }
   }
 

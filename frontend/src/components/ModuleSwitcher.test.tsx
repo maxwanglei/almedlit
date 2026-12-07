@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import ModuleSwitcher from "./ModuleSwitcher";
@@ -106,5 +106,66 @@ describe("ModuleSwitcher", () => {
     );
     expect(document.body.style.overflow).toBe("");
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it("cleans up scroll lock, key listeners, and animation frame when modules disappear", () => {
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame");
+    const { rerender } = render(
+      <ModuleSwitcher
+        presentation="mobile"
+        modules={modules}
+        currentModuleId="my-work"
+        onNavigate={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open navigation menu" }));
+    expect(document.body.style.overflow).toBe("hidden");
+
+    rerender(
+      <ModuleSwitcher
+        presentation="mobile"
+        modules={[]}
+        currentModuleId={null}
+        onNavigate={vi.fn()}
+      />,
+    );
+    expect(document.body.style.overflow).toBe("");
+    expect(cancelSpy).toHaveBeenCalled();
+
+    rerender(
+      <ModuleSwitcher
+        presentation="mobile"
+        modules={modules}
+        currentModuleId="my-work"
+        onNavigate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull();
+    cancelSpy.mockRestore();
+  });
+
+  it("brings Tab focus back inside the mobile drawer when focus is outside", () => {
+    render(
+      <>
+        <button type="button">Outside trigger</button>
+        <ModuleSwitcher
+          presentation="mobile"
+          modules={modules}
+          currentModuleId="my-work"
+          onNavigate={vi.fn()}
+        />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open navigation menu" }));
+    const outside = screen.getByRole("button", { name: "Outside trigger" });
+    outside.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    const drawer = screen.getByRole("dialog", { name: "Navigation" });
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(within(drawer).getByRole("button", { name: "Close navigation menu" }));
+
+    outside.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(within(drawer).getByRole("link", { name: "Project Setup" }));
   });
 });

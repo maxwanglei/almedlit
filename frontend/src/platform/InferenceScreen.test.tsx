@@ -225,3 +225,85 @@ it("clips astral review round names on code-point boundaries and isolates stored
   const lastCodeUnit = reviewInput.value.charCodeAt(reviewInput.value.length - 1);
   expect(lastCodeUnit < 0xd800 || lastCodeUnit > 0xdbff).toBe(true);
 });
+
+it("does not let an earlier refresh overwrite a newly created or retried run", async () => {
+  let resolvePoll!: (value: PredictionRun[]) => void;
+  mocks.list
+    .mockResolvedValueOnce([])
+    .mockReturnValueOnce(
+      new Promise<PredictionRun[]>((resolve) => {
+        resolvePoll = resolve;
+      }),
+    );
+  mocks.create.mockResolvedValue({ ...run, id: 105, name: "Fresh run", status: "queued" });
+  mount();
+  await screen.findByText("No prediction runs yet");
+
+  fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+  fireEvent.change(screen.getByLabelText("Source dataset"), { target: { value: "22" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue to model" }));
+  fireEvent.change(screen.getByLabelText("Prediction name"), { target: { value: "Fresh run" } });
+  fireEvent.change(screen.getByLabelText("Trained model"), { target: { value: "81" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review predictions" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run predictions" }));
+
+  await screen.findByRole("heading", { name: "Fresh run" });
+  expect(screen.getByRole("cell", { name: "Fresh run" })).toBeTruthy();
+  await act(async () => {
+    resolvePoll([]);
+  });
+  expect(screen.getByRole("heading", { name: "Fresh run" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: "Fresh run" })).toBeTruthy();
+});
+
+it("ignores stale create completions across project switches and malformed query params", async () => {
+  window.history.replaceState({}, "", "/projects/7/inference?datasetVersionId=-5&predictionRunId=abc");
+  let resolveCreate!: (value: PredictionRun) => void;
+  mocks.create.mockReturnValue(
+    new Promise<PredictionRun>((resolve) => {
+      resolveCreate = resolve;
+    }),
+  );
+  const onNavigate = vi.fn();
+  const { rerender } = mount({ projectId: 7, onNavigate });
+  await screen.findByText("No prediction runs yet");
+  expect((screen.getByLabelText("Source dataset") as HTMLSelectElement).value).toBe("");
+
+  fireEvent.change(screen.getByLabelText("Source dataset"), { target: { value: "22" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue to model" }));
+  fireEvent.change(screen.getByLabelText("Prediction name"), { target: { value: "Project 7 run" } });
+  fireEvent.change(screen.getByLabelText("Trained model"), { target: { value: "81" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review predictions" }));
+  const form = screen.getByRole("button", { name: "Run predictions" }).closest("form")!;
+  fireEvent.submit(form);
+  fireEvent.submit(form);
+  expect(mocks.create).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <InferenceScreen
+      projectId={8}
+      data={data}
+      currentUserId={1}
+      canReview
+      onNavigate={onNavigate}
+      onOpenRound={vi.fn()}
+      onRefresh={vi.fn().mockResolvedValue(undefined)}
+    />,
+  );
+  rerender(
+    <InferenceScreen
+      projectId={7}
+      data={data}
+      currentUserId={1}
+      canReview
+      onNavigate={onNavigate}
+      onOpenRound={vi.fn()}
+      onRefresh={vi.fn().mockResolvedValue(undefined)}
+    />,
+  );
+  await act(async () => {
+    resolveCreate({ ...run, id: 109, name: "Stale Project 7 run" });
+  });
+  expect(onNavigate).not.toHaveBeenCalled();
+  expect(screen.queryByText("Stale Project 7 run")).toBeNull();
+});

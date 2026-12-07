@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -1357,4 +1357,206 @@ it.each([
   await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
   expect(field.getAttribute("aria-invalid")).toBeNull();
   expect(screen.queryByText(message)).toBeNull();
+});
+
+it("ignores late run cancellation and clears confirmation when switching workspaces", async () => {
+  const user = userEvent.setup();
+  const pendingCancel = deferred<{ id: number; status: string }>();
+  mocks.cancelTrainingRun.mockReturnValue(pendingCancel.promise);
+  mocks.listWorkspaceTrainingRuns.mockImplementation(async (workspaceId: number) => ({
+    items: [
+      workspaceId === 5
+        ? { ...workspaceRun(151, project.id, "Old workspace run"), status: "running" }
+        : { ...workspaceRun(251, otherProject.id, "New workspace run"), status: "running" },
+    ],
+    next_cursor: null,
+  }));
+
+  const { rerender } = render(<TrainingWorkspace {...baseProps} view="runs" />);
+  await screen.findByText("Old workspace run");
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel run" }));
+  expect(mocks.cancelTrainingRun).toHaveBeenCalledWith(project.id, 151);
+
+  rerender(<TrainingWorkspace {...baseProps} workspaceId={6} projects={[otherProject]} view="runs" />);
+  await screen.findByText("New workspace run");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+
+  await act(async () => {
+    pendingCancel.resolve({ id: 151, status: "cancelled" });
+    await pendingCancel.promise;
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Cancel" }).getAttribute("disabled")).toBeNull();
+});
+
+it("ignores late training-only project creation and launch after switching workspaces", async () => {
+  const user = userEvent.setup();
+  const pendingCreate = deferred<Project>();
+  mocks.createTrainingOnlyProject.mockReturnValue(pendingCreate.promise);
+  const onProjectCreated = vi.fn();
+  const onNavigate = vi.fn();
+
+  const { rerender } = render(
+    <TrainingWorkspace
+      {...baseProps}
+      view="new"
+      canCreateTrainingProject
+      onProjectCreated={onProjectCreated}
+      onNavigate={onNavigate}
+    />,
+  );
+  await user.click(await screen.findByRole("radio", { name: /training-only project/i }));
+  await user.type(screen.getByRole("textbox", { name: "Project name" }), "Stale training project");
+  await user.click(screen.getByRole("button", { name: "Create project" }));
+  expect(mocks.createTrainingOnlyProject).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <TrainingWorkspace
+      {...baseProps}
+      workspaceId={6}
+      projects={[otherProject]}
+      view="new"
+      canCreateTrainingProject
+      onProjectCreated={onProjectCreated}
+      onNavigate={onNavigate}
+    />,
+  );
+
+  await act(async () => {
+    pendingCreate.resolve({ ...project, id: 91, name: "Stale training project" });
+    await pendingCreate.promise;
+  });
+  expect(onProjectCreated).not.toHaveBeenCalled();
+
+  const readyData = trainingProjectData(otherProject.id, "Ready data");
+  readyData.taskVersions[0].trainer_compatibility = ["linear"];
+  readyData.recipes = [{
+    schema_version: "training-recipe-descriptor-v1",
+    key: "linear",
+    version: "1",
+    label: "Linear",
+    description: "Linear",
+    model_family: "conventional_ml",
+    architecture_family: "linear_classifier",
+    parameterization: "full",
+    supported_task_kinds: ["classification"],
+    trainer_key: "linear",
+    implementation_status: "implemented",
+    environment: {
+      runtime_class: "classical-cpu",
+      packages: [],
+      devices: ["cpu"],
+      minimum_memory_gb: 1,
+      requires_verified_environment: true,
+      setup_hint: "CPU",
+    },
+    config_schema: {},
+    artifact_formats: [],
+  }];
+  readyData.environments = [{
+    id: 131,
+    project_id: otherProject.id,
+    name: "CPU",
+    environment_class: "classical-cpu",
+    image_digest: `sha256:${"a".repeat(64)}`,
+    package_manifest: {},
+    hardware_constraints: {},
+    status: "available",
+    verification_report: { passed: true },
+    verified_at: "2026-01-01",
+  }];
+  readyData.storagePolicies = [{
+    id: 141,
+    project_id: otherProject.id,
+    name: "Storage",
+    backend: "minio",
+    artifact_prefix: "projects/8",
+    retention_class: "standard",
+    encryption: {},
+    cache_policy: {},
+    is_default: true,
+  }];
+  mocks.listWorkspaceTrainingContexts.mockResolvedValue({
+    items: [trainingContext(otherProject)],
+    next_cursor: null,
+  });
+  mocks.loadPlatformProject.mockResolvedValue(readyData);
+  const pendingLaunch = deferred<{ id: number }>();
+  mocks.launchTrainingRun.mockReturnValue(pendingLaunch.promise);
+
+  rerender(
+    <TrainingWorkspace
+      {...baseProps}
+      workspaceId={6}
+      projects={[otherProject]}
+      view="new"
+      initialProjectId={otherProject.id}
+      onNavigate={onNavigate}
+    />,
+  );
+  const continueButton = await screen.findByRole("button", { name: "Continue" });
+  await waitFor(() => expect(continueButton).toHaveProperty("disabled", false));
+  await user.click(continueButton);
+  await user.type(screen.getByLabelText("Model name"), "Workspace 6 model");
+  for (let step = 0; step < 3; step += 1) await user.click(screen.getByRole("button", { name: "Continue" }));
+  await user.click(screen.getByRole("button", { name: "Launch training" }));
+  await waitFor(() => expect(mocks.launchTrainingRun).toHaveBeenCalledTimes(1));
+
+  rerender(
+    <TrainingWorkspace
+      {...baseProps}
+      workspaceId={5}
+      projects={[project]}
+      view="new"
+      onNavigate={onNavigate}
+    />,
+  );
+  await act(async () => {
+    pendingLaunch.resolve({ id: 501 });
+    await pendingLaunch.promise;
+  });
+  expect(onNavigate).not.toHaveBeenCalledWith("/training/runs/501");
+});
+
+it("keeps run detail stable across projects identity changes and finishes cancel busy state alongside evaluation retry", async () => {
+  const user = userEvent.setup();
+  mocks.findWorkspaceTrainingRun.mockResolvedValue({
+    ...workspaceRun(151, 7, "Baseline"),
+    status: "running",
+  });
+  mocks.request
+    .mockRejectedValueOnce(new Error("Evaluation service busy"))
+    .mockResolvedValueOnce([]);
+  const pendingCancel = deferred<{ id: number; status: string }>();
+  mocks.cancelTrainingRun.mockReturnValue(pendingCancel.promise);
+
+  const { rerender } = render(
+    <TrainingWorkspace {...baseProps} view="run-detail" runId={151} />,
+  );
+  await screen.findByRole("button", { name: "Retry evaluation details" });
+  await user.click(screen.getByRole("button", { name: "Cancel run" }));
+  expect(screen.getByRole("alertdialog")).toBeTruthy();
+
+  rerender(
+    <TrainingWorkspace
+      {...baseProps}
+      projects={[...baseProps.projects]}
+      view="run-detail"
+      runId={151}
+    />,
+  );
+  expect(screen.getByRole("alertdialog")).toBeTruthy();
+  expect(mocks.findWorkspaceTrainingRun).toHaveBeenCalledTimes(1);
+
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel run" }));
+  await waitFor(() => expect(mocks.cancelTrainingRun).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole("button", { name: "Retry evaluation details" }));
+
+  await act(async () => {
+    pendingCancel.resolve({ id: 151, status: "cancelled" });
+    await pendingCancel.promise;
+  });
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(screen.getByText("Cancelled")).toBeTruthy();
 });

@@ -549,4 +549,198 @@ describe("RoundWorkbench", () => {
     expect(screen.getByText("Uncertainty")).toBeTruthy();
     expect(screen.queryByText("Stale source record")).toBeNull();
   });
+
+  it("ignores a late feedback reveal after switching rounds", async () => {
+    const firstRound = {
+      ...round(41, "First assisted"),
+      assistance_policy: "immediate_suggestions" as const,
+      feedback_available: true,
+    };
+    const secondRound = round(42, "Second blind");
+    const firstWork = roundWork(41, "First source");
+    const secondWork = roundWork(42, "Second source");
+    mocks.loadRoundWork
+      .mockResolvedValueOnce(firstWork)
+      .mockResolvedValueOnce(secondWork);
+    const pendingReveal = deferred<Awaited<ReturnType<typeof mocks.revealRoundFeedback>>>();
+    mocks.revealRoundFeedback.mockReturnValue(pendingReveal.promise);
+
+    const { rerender } = render(
+      <RoundWorkbench
+        round={firstRound}
+        task={task}
+        currentUserId={12}
+        canManage={false}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await waitFor(() => expect(mocks.revealRoundFeedback).toHaveBeenCalledWith(7, 41, 410));
+
+    rerender(
+      <RoundWorkbench
+        round={secondRound}
+        task={task}
+        currentUserId={12}
+        canManage={false}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await screen.findByText("Second source");
+
+    await act(async () => {
+      pendingReveal.resolve({
+        exposure: { id: 701 },
+        candidate: { output: "Relevant", score: 0.9 },
+      });
+      await pendingReveal.promise;
+    });
+
+    expect(screen.queryByRole("region", { name: "Revealed feedback" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late finalize, close, and publish completions after switching rounds", async () => {
+    const firstRound = round(41, "First round");
+    const secondRound = round(42, "Second round");
+    const firstWork = {
+      ...roundWork(41, "First source"),
+      decisions: [decision(410, 501, "annotation")],
+      submissions: [
+        {
+          id: 601,
+          project_id: 7,
+          annotation_round_id: 41,
+          annotator_user_id: 12,
+          sequence: 1,
+          decision_ids: [501],
+          content_hash: "sub-1",
+        },
+      ],
+    };
+    const secondWork = roundWork(42, "Second source");
+    mocks.loadRoundWork
+      .mockResolvedValueOnce(firstWork)
+      .mockResolvedValueOnce(secondWork);
+    const pendingSubmit = deferred<{ id: number; sequence: number }>();
+    mocks.submitRoundDecisions.mockReturnValue(pendingSubmit.promise);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <RoundWorkbench
+        round={firstRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("First source");
+    fireEvent.click(screen.getByRole("button", { name: "Finalize submission" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Finalize submission" }));
+    await waitFor(() => expect(mocks.submitRoundDecisions).toHaveBeenCalledOnce());
+
+    rerender(
+      <RoundWorkbench
+        round={secondRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Second source");
+
+    await act(async () => {
+      pendingSubmit.resolve({ id: 602, sequence: 2 });
+      await pendingSubmit.promise;
+    });
+    expect(screen.queryByText("Submission 2 finalized.")).toBeNull();
+    expect(screen.getByText("0 of 1 decided")).toBeTruthy();
+
+    const thirdRound = round(43, "Third round");
+    const closedFourth = { ...round(44, "Fourth closed"), status: "closed" };
+    const fifthRound = round(45, "Fifth round");
+    const closedWork = {
+      ...roundWork(44, "Closed fourth"),
+      submissions: [
+        {
+          id: 603,
+          project_id: 7,
+          annotation_round_id: 44,
+          annotator_user_id: 12,
+          sequence: 1,
+          decision_ids: [502],
+          content_hash: "sub-2",
+        },
+      ],
+    };
+    mocks.loadRoundWork
+      .mockResolvedValueOnce(roundWork(43, "Third source"))
+      .mockResolvedValueOnce(closedWork)
+      .mockResolvedValueOnce(roundWork(45, "Fifth source"));
+    const pendingClose = deferred<RoundWorkRound>();
+    mocks.transitionRound.mockReturnValue(pendingClose.promise);
+    const pendingPublish = deferred<{ name: string; version_number: number }>();
+    mocks.publishRoundLabelSet.mockReturnValue(pendingPublish.promise);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close round" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close round" }));
+    await waitFor(() => expect(mocks.transitionRound).toHaveBeenCalledOnce());
+
+    rerender(
+      <RoundWorkbench
+        round={thirdRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Third source");
+
+    await act(async () => {
+      pendingClose.resolve({ ...secondRound, status: "closed" });
+      await pendingClose.promise;
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(screen.queryByText("Round closed.")).toBeNull();
+
+    rerender(
+      <RoundWorkbench
+        round={closedFourth}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Publish label set" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Publish label set" }));
+    await waitFor(() => expect(mocks.publishRoundLabelSet).toHaveBeenCalledOnce());
+
+    rerender(
+      <RoundWorkbench
+        round={fifthRound}
+        task={task}
+        currentUserId={12}
+        canManage
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await screen.findByText("Fifth source");
+
+    await act(async () => {
+      pendingPublish.resolve({ name: "Stale labels", version_number: 1 });
+      await pendingPublish.promise;
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Stale labels/)).toBeNull();
+  });
 });

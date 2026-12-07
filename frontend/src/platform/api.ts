@@ -536,8 +536,11 @@ async function fallbackTrainingProjects(
   workspaceId: number,
   supplied: Project[] | undefined,
   scope: "train" | "models" = "train",
+  projectId?: number,
 ): Promise<Array<{ project: Project; data: PlatformProjectData }>> {
-  const projects = await workspaceProjects(workspaceId, supplied);
+  const projects = (await workspaceProjects(workspaceId, supplied)).filter(
+    (project) => projectId === undefined || project.id === projectId,
+  );
   const results = await Promise.all(
     projects.map(async (project) => {
       const modules = await request<ProjectModules>(
@@ -556,6 +559,28 @@ async function fallbackTrainingProjects(
     ): result is { project: Project; data: PlatformProjectData } =>
       result !== null,
   );
+}
+
+function paginateCursor<T>(
+  items: T[],
+  getId: (item: T) => number,
+  filters: Pick<WorkspaceTrainingFilters, "cursor" | "limit">,
+): WorkspacePage<T> {
+  const sorted = [...items].sort((left, right) => getId(right) - getId(left));
+  const afterCursor =
+    filters.cursor !== undefined
+      ? sorted.filter((item) => getId(item) < filters.cursor!)
+      : sorted;
+  const limit = Math.min(Math.max(filters.limit ?? 50, 1), 100);
+  const pageItems = afterCursor.slice(0, limit);
+  const nextCursor =
+    afterCursor.length > limit && pageItems.length > 0
+      ? getId(pageItems[pageItems.length - 1])
+      : null;
+  return {
+    items: pageItems,
+    next_cursor: nextCursor,
+  };
 }
 
 function taskLabel(
@@ -604,25 +629,61 @@ export async function listWorkspaceTrainingContexts(
   } catch (error) {
     if (!unsupportedWorkspaceAggregate(error)) throw error;
   }
-  const contexts = await fallbackTrainingProjects(workspaceId, projects);
+  const contexts = await fallbackTrainingProjects(
+    workspaceId,
+    projects,
+    "train",
+    filters.projectId,
+  );
+  const items: WorkspaceTrainingContext[] = contexts.map(({ project, data }) => ({
+    project_id: project.id,
+    project_name: project.name,
+    project_description: project.description,
+    training_only:
+      data.projectModules.effective.includes("train") &&
+      !data.projectModules.effective.includes("annotate"),
+    effective_modules: data.projectModules.effective,
+    task_version_count: data.taskVersions.length,
+    training_dataset_version_count: data.trainingDatasets.length,
+    environment_count: data.environments.length,
+    available_environment_count: data.environments.filter(
+      (item) => item.status === "available",
+    ).length,
+    storage_policy_count: data.storagePolicies.length,
+  }));
+  return paginateCursor(items, (item) => item.project_id, filters);
+}
+
+function fallbackRunFramework(trainerKey: string | undefined): string {
+  if (!trainerKey) return "Pending";
+  if (trainerKey.startsWith("sklearn")) return "scikit-learn";
+  if (trainerKey.startsWith("huggingface")) return "transformers";
+  return trainerKey.replace(/_/g, " ");
+}
+
+function fallbackRunBaseModel(
+  data: PlatformProjectData,
+  run: TrainingRun,
+  outputVersion: ModelVersion | undefined,
+): Record<string, unknown> {
+  if (outputVersion?.base_model && Object.keys(outputVersion.base_model).length > 0) {
+    return outputVersion.base_model;
+  }
+  const assetId = run.config?.base_model_asset_id;
+  if (typeof assetId !== "number" || !Number.isInteger(assetId)) {
+    return outputVersion?.base_model ?? {};
+  }
+  const asset = data.baseModels.find((item) => item.id === assetId);
+  if (!asset) {
+    return { asset_id: assetId };
+  }
   return {
-    items: contexts.map(({ project, data }) => ({
-      project_id: project.id,
-      project_name: project.name,
-      project_description: project.description,
-      training_only:
-        data.projectModules.effective.includes("train") &&
-        !data.projectModules.effective.includes("annotate"),
-      effective_modules: data.projectModules.effective,
-      task_version_count: data.taskVersions.length,
-      training_dataset_version_count: data.trainingDatasets.length,
-      environment_count: data.environments.length,
-      available_environment_count: data.environments.filter(
-        (item) => item.status === "available",
-      ).length,
-      storage_policy_count: data.storagePolicies.length,
-    })),
-    next_cursor: null,
+    asset_id: asset.id,
+    display_name: asset.display_name,
+    provider: asset.provider,
+    source_model_id: asset.source_model_id,
+    source_identity: `${asset.provider} / ${asset.source_model_id}`,
+    exact_revision: asset.exact_revision,
   };
 }
 
@@ -670,9 +731,8 @@ function fallbackTrainingRun(
     family: outputVersion?.family ?? descriptor?.model_family ?? "pending",
     framework:
       outputVersion?.framework ??
-      descriptor?.trainer_key.replace(/_/g, " ") ??
-      "Pending",
-    base_model: outputVersion?.base_model ?? {},
+      fallbackRunFramework(descriptor?.trainer_key),
+    base_model: fallbackRunBaseModel(data, run, outputVersion),
     training_method:
       outputVersion?.training_method ?? descriptor?.parameterization ?? "pending",
     task_name: task.name,
@@ -716,7 +776,12 @@ export async function listWorkspaceTrainingRuns(
   } catch (error) {
     if (!unsupportedWorkspaceAggregate(error)) throw error;
   }
-  const projectData = await fallbackTrainingProjects(workspaceId, projects);
+  const projectData = await fallbackTrainingProjects(
+    workspaceId,
+    projects,
+    "train",
+    filters.projectId,
+  );
   const items = projectData
     .flatMap(({ project, data }) =>
       data.trainingRuns.map((run) =>
@@ -733,13 +798,8 @@ export async function listWorkspaceTrainingRuns(
         (filters.taskVersionId === undefined ||
           run.task_version_id === filters.taskVersionId) &&
         (!filters.family || run.family === filters.family),
-    )
-    .sort((left, right) => right.id - left.id);
-  const limited = items.slice(0, filters.limit ?? 50);
-  return {
-    items: limited,
-    next_cursor: null,
-  };
+    );
+  return paginateCursor(items, (run) => run.id, filters);
 }
 
 function fallbackWorkspaceModel(
@@ -796,6 +856,7 @@ export async function listWorkspaceModels(
     workspaceId,
     projects,
     "models",
+    filters.projectId,
   );
   const items = projectData
     .flatMap(({ project, data }) =>
@@ -814,12 +875,8 @@ export async function listWorkspaceModels(
           model.latest_version?.task_version_id === filters.taskVersionId) &&
         (!filters.family ||
           model.latest_version?.family === filters.family),
-    )
-    .sort((left, right) => right.id - left.id);
-  return {
-    items: items.slice(0, filters.limit ?? 50),
-    next_cursor: null,
-  };
+    );
+  return paginateCursor(items, (model) => model.id, filters);
 }
 
 export async function findWorkspaceTrainingRun(

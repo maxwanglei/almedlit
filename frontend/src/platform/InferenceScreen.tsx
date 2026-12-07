@@ -20,6 +20,10 @@ interface SavedDraft { userId?: number; name: string; datasetVersionId: number; 
 function clipReviewName(runName: string): string {
   return Array.from(`${runName} review`).slice(0, 255).join("");
 }
+function positiveQueryId(search: string, key: string): number {
+  const value = Number(new URLSearchParams(search).get(key));
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
 function readDraft(projectId: number, activeUserId: number | null): SavedDraft {
   let stored: Partial<SavedDraft> = {};
   try {
@@ -28,7 +32,7 @@ function readDraft(projectId: number, activeUserId: number | null): SavedDraft {
       stored = parsed as Partial<SavedDraft>;
     }
   } catch { /* A fresh draft remains usable when storage is unavailable. */ }
-  const linkedDatasetId = Number(new URLSearchParams(window.location.search).get("datasetVersionId"));
+  const linkedDatasetId = positiveQueryId(window.location.search, "datasetVersionId");
   const changedDataset = Boolean(linkedDatasetId && linkedDatasetId !== Number(stored.datasetVersionId));
   return {
     name: !changedDataset && typeof stored.name === "string" ? stored.name : "",
@@ -52,7 +56,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
 }): React.ReactElement {
   const activeUserId = currentUserId ?? getSessionUserId();
   const [runs, setRuns] = useState<PredictionRun[]>([]);
-  const [runId, setRunId] = useState(() => Number(new URLSearchParams(window.location.search).get("predictionRunId")) || 0);
+  const [runId, setRunId] = useState(() => positiveQueryId(window.location.search, "predictionRunId"));
   const [name, setName] = useState(() => readDraft(projectId, activeUserId).name);
   const [datasetVersionId, setDatasetVersionId] = useState(() => readDraft(projectId, activeUserId).datasetVersionId);
   const [modelVersionId, setModelVersionId] = useState(() => readDraft(projectId, activeUserId).modelVersionId);
@@ -72,12 +76,29 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   const [pollGeneration, setPollGeneration] = useState(0);
   const projectRef = useRef(projectId);
   projectRef.current = projectId;
+  const userRef = useRef(activeUserId);
+  userRef.current = activeUserId;
+  const contextGenerationRef = useRef(0);
+  const runsRequestIdRef = useRef(0);
   const sessionGeneration = useRef(getSessionGeneration()).current;
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const isCurrent = useCallback(() => mounted.current &&
-    sessionGeneration === getSessionGeneration() && projectRef.current === projectId,
-  [projectId, sessionGeneration]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      contextGenerationRef.current += 1;
+      runsRequestIdRef.current += 1;
+    };
+  }, []);
+  const isCurrent = useCallback(
+    (expectedGen?: number) =>
+      mounted.current &&
+      sessionGeneration === getSessionGeneration() &&
+      projectRef.current === projectId &&
+      userRef.current === activeUserId &&
+      (expectedGen === undefined || expectedGen === contextGenerationRef.current),
+    [activeUserId, projectId, sessionGeneration],
+  );
   const createKey = useRef(readDraft(projectId, activeUserId).request);
   const reviewKey = useRef({ fingerprint: "", key: "" });
   const compatibleModels = useMemo(() => data.modelVersions.filter((model) =>
@@ -99,8 +120,10 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   }
 
   const refreshRuns = useCallback(async (): Promise<void> => {
+    const expectedGen = contextGenerationRef.current;
+    const requestId = ++runsRequestIdRef.current;
     const refreshed = await listPredictionRuns(projectId);
-    if (isCurrent()) {
+    if (isCurrent(expectedGen) && requestId === runsRequestIdRef.current) {
       setRuns(refreshed);
       setRunsError(null);
       setNotice((current) => current === "Status could not be refreshed. Automatic updates will retry." ? "" : current);
@@ -109,16 +132,19 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
 
   useEffect(() => {
     let cancelled = false;
+    const expectedGen = contextGenerationRef.current;
     setRuns([]);
     setPage(null);
     setSelected(new Set());
-    setRunId(Number(new URLSearchParams(window.location.search).get("predictionRunId")) || 0);
+    setIncludeSubmitted(false);
+    setRunId(positiveQueryId(window.location.search, "predictionRunId"));
     const draft = readDraft(projectId, activeUserId);
     setDatasetVersionId(draft.datasetVersionId);
     setModelVersionId(draft.modelVersionId);
     setName(draft.name);
     setStep(draft.step);
     createKey.current = draft.request;
+    reviewKey.current = { fingerprint: "", key: "" };
     setReviewName("");
     setOffset(0);
     setBusyAction(null);
@@ -126,14 +152,21 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
     setLoading(true);
     setError(null);
     setRunsError(null);
-    void refreshRuns().catch((caught) => { if (!cancelled) { setError(message(caught)); setRunsError(message(caught)); } }).finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [refreshRuns, projectId, activeUserId]);
+    setNotice("");
+    void refreshRuns()
+      .catch((caught) => { if (!cancelled && isCurrent(expectedGen)) { setError(message(caught)); setRunsError(message(caught)); } })
+      .finally(() => { if (!cancelled && isCurrent(expectedGen)) setLoading(false); });
+    return () => {
+      cancelled = true;
+      contextGenerationRef.current += 1;
+      runsRequestIdRef.current += 1;
+    };
+  }, [isCurrent, refreshRuns, projectId, activeUserId]);
 
   useEffect(() => {
     const restore = (): void => {
-      setRunId(Number(new URLSearchParams(window.location.search).get("predictionRunId")) || 0);
-      setOffset(0); setSelected(new Set()); setReviewName("");
+      setRunId(positiveQueryId(window.location.search, "predictionRunId"));
+      setOffset(0); setSelected(new Set()); setIncludeSubmitted(false); setReviewName(""); setError(null);
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
@@ -158,26 +191,30 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   useEffect(() => {
     if (!activeKey || pollPaused) return;
     let cancelled = false;
+    const expectedGen = contextGenerationRef.current;
     let timer: ReturnType<typeof setTimeout>;
     const deadline = Date.now() + 120_000;
     const poll = async (): Promise<void> => {
-      if (cancelled) return;
+      if (cancelled || !isCurrent(expectedGen)) return;
       if (Date.now() >= deadline) { setPollPaused(true); return; }
-      try { await refreshRuns(); } catch { if (!cancelled) setNotice("Status could not be refreshed. Automatic updates will retry."); }
-      if (!cancelled) timer = setTimeout(() => void poll(), 3_000);
+      try { await refreshRuns(); } catch { if (!cancelled && isCurrent(expectedGen)) setNotice("Status could not be refreshed. Automatic updates will retry."); }
+      if (!cancelled && isCurrent(expectedGen)) timer = setTimeout(() => void poll(), 3_000);
     };
     timer = setTimeout(() => void poll(), 3_000);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [activeKey, pollPaused, pollGeneration, refreshRuns]);
+  }, [activeKey, isCurrent, pollPaused, pollGeneration, refreshRuns]);
 
   useEffect(() => {
     let cancelled = false;
+    const expectedGen = contextGenerationRef.current;
     setPage(null);
     if (run?.status === "completed") {
-      void getPredictionResults(projectId, run.id, offset).then((result) => { if (!cancelled) setPage(result); }).catch((caught) => { if (!cancelled) setError(message(caught)); });
+      void getPredictionResults(projectId, run.id, offset)
+        .then((result) => { if (!cancelled && isCurrent(expectedGen)) setPage(result); })
+        .catch((caught) => { if (!cancelled && isCurrent(expectedGen)) setError(message(caught)); });
     }
     return () => { cancelled = true; };
-  }, [projectId, run?.id, run?.status, offset, pollGeneration]);
+  }, [isCurrent, projectId, run?.id, run?.status, offset, pollGeneration]);
 
   function openRun(next: PredictionRun): void {
     setRunId(next.id);
@@ -191,10 +228,12 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   }
 
   async function create(): Promise<void> {
+    if (busy) return;
     if (!name.trim() || !datasetVersionId || !modelVersionId) {
       setError("Enter a prediction name and choose a dataset and compatible model.");
       return;
     }
+    const expectedGen = contextGenerationRef.current;
     const draft = { name: name.trim(), dataset_version_id: datasetVersionId, model_version_id: modelVersionId };
     const fingerprint = JSON.stringify(draft);
     if (createKey.current.fingerprint !== fingerprint) createKey.current = { fingerprint, key: crypto.randomUUID() };
@@ -202,29 +241,35 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
     setBusyAction("create"); setError(null);
     try {
       const created = await createPredictionRun(projectId, { ...draft, request_key: createKey.current.key });
-      if (!isCurrent()) return;
+      if (!isCurrent(expectedGen)) return;
+      runsRequestIdRef.current += 1;
       setRuns((current) => [created, ...current.filter((item) => item.id !== created.id)]);
-      openRun(created);
       setName(""); createKey.current = { fingerprint: "", key: "" };
       setStep(0); saveDraft({ name: "", step: 0, request: createKey.current });
+      openRun(created);
       setPollPaused(false); setPollGeneration((value) => value + 1);
       setNotice(`Prediction run “${created.name}” ${created.status === "completed" ? "completed" : "created"}.`);
-    } catch (caught) { if (isCurrent()) setError(message(caught)); }
-    finally { if (isCurrent()) setBusyAction(null); }
+    } catch (caught) { if (isCurrent(expectedGen)) setError(message(caught)); }
+    finally { if (isCurrent(expectedGen)) setBusyAction(null); }
   }
 
   async function retry(target: PredictionRun): Promise<void> {
+    if (busy) return;
+    const expectedGen = contextGenerationRef.current;
     setBusyAction("retry"); setError(null);
     try {
       const refreshed = await retryPredictionRun(projectId, target.id);
-      if (!isCurrent()) return;
+      if (!isCurrent(expectedGen)) return;
+      runsRequestIdRef.current += 1;
       setRuns((current) => current.map((item) => item.id === refreshed.id ? refreshed : item));
       setPollPaused(false); setPollGeneration((value) => value + 1);
-    } catch (caught) { if (isCurrent()) setError(message(caught)); } finally { if (isCurrent()) setBusyAction(null); }
+    } catch (caught) { if (isCurrent(expectedGen)) setError(message(caught)); } finally { if (isCurrent(expectedGen)) setBusyAction(null); }
   }
 
   async function review(): Promise<void> {
+    if (busy) return;
     if (!run || !selected.size || !reviewName.trim()) { setError("Name the review round and select at least 1 eligible result."); return; }
+    const expectedGen = contextGenerationRef.current;
     const draft = { name: reviewName.trim(), dataset_item_ids: [...selected].sort((a, b) => a - b), include_submitted: includeSubmitted };
     const fingerprint = JSON.stringify({ ...draft, runId });
     if (reviewKey.current.fingerprint !== fingerprint) reviewKey.current = { fingerprint, key: crypto.randomUUID() };
@@ -232,13 +277,13 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
     setBusyAction("review"); setError(null);
     try {
       const result = await createPredictionReview(projectId, run.id, { ...draft, request_key: reviewKey.current.key });
-      if (!isCurrent()) return;
+      if (!isCurrent(expectedGen)) return;
       setNotice(`Created a review round with ${formatCount(result.item_count, "record")}. ${formatCount(result.excluded_protected + result.excluded_submitted, "ineligible record")} excluded.`);
       onOpenRound(result.round_id);
       void onRefresh().catch(() => {
-        if (isCurrent()) setNotice("The review round was created. The project summary could not refresh.");
+        if (isCurrent(expectedGen)) setNotice("The review round was created. The project summary could not refresh.");
       });
-    } catch (caught) { if (isCurrent()) setError(message(caught)); } finally { if (isCurrent()) setBusyAction(null); }
+    } catch (caught) { if (isCurrent(expectedGen)) setError(message(caught)); } finally { if (isCurrent(expectedGen)) setBusyAction(null); }
   }
 
   const datasetName = (versionId: number): string => {
@@ -247,11 +292,12 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
   };
   async function download(format: "csv" | "jsonl"): Promise<void> {
     if (!run) return;
+    const expectedGen = contextGenerationRef.current;
     setError(null);
     setNotice("Preparing prediction export…");
     try {
       const blob = await downloadPredictions(projectId, run.id, format);
-      if (!isCurrent()) return;
+      if (!isCurrent(expectedGen)) return;
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -262,7 +308,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
       setTimeout(() => URL.revokeObjectURL(url), 1_000);
       setNotice("Prediction export downloaded.");
     } catch (caught) {
-      if (isCurrent()) { setError(message(caught)); setNotice(""); }
+      if (isCurrent(expectedGen)) { setError(message(caught)); setNotice(""); }
     }
   }
   const modelName = (versionId: number): string => {
@@ -293,7 +339,7 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
           <div className="platform-dialog-actions">{step > 0 ? <Button label="Back" type="button" isDisabled={busy} onClick={() => moveStep(step - 1)} /> : null}<Button label={busyAction === "create" ? "Starting predictions…" : step === 0 ? "Continue to model" : step === 1 ? "Review predictions" : "Run predictions"} type="submit" variant="primary" isDisabled={busy} isLoading={busyAction === "create"} /></div>
         </ValidatedForm>}
     </PlatformSection>
-    <PlatformSection title="Prediction runs" description="Runs keep their selected dataset and model versions." action={<Button label="Refresh status" variant="secondary" onClick={() => { setPollPaused(false); setPollGeneration((value) => value + 1); void refreshRuns().catch((caught) => setError(message(caught))); }} />}>
+    <PlatformSection title="Prediction runs" description="Runs keep their selected dataset and model versions." action={<Button label="Refresh status" variant="secondary" onClick={() => { const expectedGen = contextGenerationRef.current; setPollPaused(false); setPollGeneration((value) => value + 1); void refreshRuns().catch((caught) => { if (isCurrent(expectedGen)) setError(message(caught)); }); }} />}>
       {pollPaused ? <p role="status">Automatic updates paused after 2 minutes. Refresh status to resume.</p> : null}
       {loading ? <LoadingState label="Loading prediction runs…" /> : runs.length ? <div className="platform-table-scroll" role="region" aria-label="Prediction runs" tabIndex={0}><table className="platform-table"><thead><tr><th scope="col">Run</th><th scope="col">Dataset</th><th scope="col">Model</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody>
         {runs.map((item) => <tr key={item.id}><td><strong>{item.name}</strong>{item.failure_reason ? <span>{item.failure_reason}</span> : null}</td><td>{datasetName(item.dataset_version_id)}</td><td>{modelName(item.model_version_id)}</td><td><PlatformStatus value={item.status} /></td><td><div className="platform-row-actions"><Button label={item.status === "completed" ? "View results" : "View run"} size="sm" onClick={() => openRun(item)} />{item.status === "failed" || item.status === "queued" || item.status === "planned" ? <Button label="Retry run" size="sm" isDisabled={busy} onClick={() => void retry(item)} /> : null}</div></td></tr>)}

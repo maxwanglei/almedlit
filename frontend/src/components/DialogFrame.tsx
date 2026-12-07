@@ -35,7 +35,7 @@ function unlockBodyScroll(): void {
   }
 }
 
-function focusableElements(container: HTMLElement): HTMLElement[] {
+export function focusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(
     container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
   ).filter((element) => {
@@ -89,7 +89,7 @@ export default function DialogFrame({
   children,
 }: DialogFrameProps): ReactElement | null {
   const dialogRef = useRef<HTMLElement | null>(null);
-  const lastErrorRef = useRef(error);
+  const lastErrorRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -131,15 +131,20 @@ export default function DialogFrame({
   }, [initialFocusRef, initialFocusSelector, open]);
 
   useEffect(() => {
+    if (!open) {
+      lastErrorRef.current = null;
+      return;
+    }
     const previousError = lastErrorRef.current;
     lastErrorRef.current = error;
-    if (!open || !error || error === previousError) return;
+    if (!error || error === previousError) return;
 
     const frame = window.requestAnimationFrame(() => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
       const target =
-        dialogRef.current?.querySelector<HTMLElement>("[aria-invalid='true'], input:invalid, select:invalid, textarea:invalid") ??
-        dialogRef.current?.querySelector<HTMLElement>(errorFocusSelector) ??
-        document.querySelector<HTMLElement>(errorFocusSelector);
+        dialog.querySelector<HTMLElement>("[aria-invalid='true'], input:invalid, select:invalid, textarea:invalid") ??
+        dialog.querySelector<HTMLElement>(errorFocusSelector);
       if (!target) return;
       if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
       target.focus();

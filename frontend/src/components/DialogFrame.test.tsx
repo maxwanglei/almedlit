@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import DialogFrame from "./DialogFrame";
@@ -109,5 +109,31 @@ describe("DialogFrame", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" })));
     rerender(<main><h1>Items</h1></main>);
     expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Items" }));
+  });
+
+  it("keeps error focus inside the dialog even when the page behind has an alert", async () => {
+    const { rerender } = render(
+      <>
+        <p role="alert" tabIndex={-1}>Background alert</p>
+        <DialogFrame ariaLabel="Modal" error={null} backdropClassName="backdrop" dialogClassName="dialog" onDismiss={() => undefined}>
+          <button type="button">Keep focus</button>
+        </DialogFrame>
+      </>,
+    );
+    const keepFocus = screen.getByRole("button", { name: "Keep focus" });
+    keepFocus.focus();
+    rerender(
+      <>
+        <p role="alert" tabIndex={-1}>Background alert</p>
+        <DialogFrame ariaLabel="Modal" error="Modal failed" backdropClassName="backdrop" dialogClassName="dialog" onDismiss={() => undefined}>
+          <button type="button">Keep focus</button>
+        </DialogFrame>
+      </>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(document.activeElement).not.toBe(screen.getByRole("alert", { hidden: true }));
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -153,4 +154,86 @@ it("shows the workspace name in the project directory", () => {
   render(<ProjectsWorkspace workspaceId={4} workspaceName="Research team" projects={[trainingProject]} canCreate={false} capabilities={["training"]} loading={false} onOpenProject={vi.fn()} onProjectCreated={vi.fn()} />);
   expect(screen.getByRole("cell", { name: "Research team" })).toBeTruthy();
   expect(screen.queryByText("#4")).toBeNull();
+});
+
+it("ignores a late createProject completion and resets the dialog when switching workspaces", async () => {
+  const user = userEvent.setup();
+  let resolveCreate!: (value: Project) => void;
+  vi.mocked(createProject).mockReturnValue(
+    new Promise<Project>((resolve) => {
+      resolveCreate = resolve;
+    }),
+  );
+  const onProjectCreated = vi.fn();
+
+  const { rerender } = render(
+    <ProjectsWorkspace
+      workspaceId={4}
+      workspaceName="Old workspace"
+      projects={[]}
+      canCreate
+      capabilities={["annotation"]}
+      loading={false}
+      onOpenProject={vi.fn()}
+      onProjectCreated={onProjectCreated}
+    />,
+  );
+
+  await user.click(screen.getByRole("button", { name: "Create project" }));
+  await user.type(screen.getByRole("textbox", { name: "Project name" }), "Old workspace project");
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create project" }));
+  expect(createProject).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <ProjectsWorkspace
+      workspaceId={5}
+      workspaceName="New workspace"
+      projects={[]}
+      canCreate
+      capabilities={["annotation"]}
+      loading={false}
+      onOpenProject={vi.fn()}
+      onProjectCreated={onProjectCreated}
+    />,
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  await act(async () => {
+    resolveCreate({ ...trainingProject, id: 99, workspace_id: 4, name: "Old workspace project" });
+  });
+  expect(onProjectCreated).not.toHaveBeenCalled();
+});
+
+it("prevents duplicate project creation requests while busy", async () => {
+  const user = userEvent.setup();
+  let resolveCreate!: (value: Project) => void;
+  vi.mocked(createProject).mockReturnValue(
+    new Promise<Project>((resolve) => {
+      resolveCreate = resolve;
+    }),
+  );
+
+  render(
+    <ProjectsWorkspace
+      workspaceId={4}
+      workspaceName="Research team"
+      projects={[]}
+      canCreate
+      capabilities={["annotation"]}
+      loading={false}
+      onOpenProject={vi.fn()}
+      onProjectCreated={vi.fn()}
+    />,
+  );
+
+  await user.click(screen.getByRole("button", { name: "Create project" }));
+  await user.type(screen.getByRole("textbox", { name: "Project name" }), "Concurrent project");
+  const form = within(screen.getByRole("dialog")).getByRole("button", { name: "Create project" }).closest("form")!;
+  fireEvent.submit(form);
+  fireEvent.submit(form);
+  expect(createProject).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    resolveCreate({ ...trainingProject, id: 100, workspace_id: 4, name: "Concurrent project" });
+  });
 });

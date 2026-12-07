@@ -13,6 +13,8 @@ import {
   createStoragePolicy,
   createTaskWithVersion,
   createTrainingOnlyProject,
+  findWorkspaceModel,
+  findWorkspaceTrainingRun,
   getRoundWorkContext,
   getFeedbackRun,
   launchTrainingRun,
@@ -1454,4 +1456,206 @@ it("sends assisted annotation and its feedback disposition in one request", asyn
   await addRoundDecision(7, { roundItemId: 410, output: "Relevant", supersedesDecisionId: null, decisionKind: "annotation", isInitialCheckpoint: false, rationale: "", feedbackDecision: { exposureId: 701, decision: "accepted" } });
   expect(mocks.request).toHaveBeenCalledTimes(1);
   expect(mocks.request).toHaveBeenCalledWith("/rounds/decisions", expect.objectContaining({ method: "POST", body: JSON.stringify({ project_id: 7, round_item_id: 410, supersedes_decision_id: null, output: "Relevant", decision_kind: "annotation", is_initial_checkpoint: false, rationale: null, feedback_decision: { exposure_id: 701, decision: "accepted" } }) }));
+});
+
+describe("workspace fallback cursor pagination and collection scoping", () => {
+  const projectA = {
+    id: 7,
+    name: "Project A",
+    description: null,
+    annotation_schema: { labels: {} },
+    annotation_validation_mode: "strict" as const,
+    tasks: [],
+    settings: {},
+    workspace_id: 5,
+  };
+  const projectB = { ...projectA, id: 8, name: "Project B" };
+
+  it("paginates fallback training runs with cursor/limit, scopes by projectId, and populates base_model", async () => {
+    mocks.listBaseModels.mockResolvedValue([
+      {
+        id: 161,
+        project_id: 7,
+        display_name: "BioBERT",
+        provider: "huggingface",
+        source_model_id: "dmis-lab/biobert-v1.1",
+        exact_revision: "rev-1",
+      },
+    ]);
+    mocks.request.mockImplementation(async (path: string) => {
+      if (path.startsWith("/workspaces/5/training-runs?")) throw { status: 404 };
+      if (path === "/projects/7/modules") {
+        return { project_id: 7, selected: ["data", "train", "models"], effective: ["data", "train", "models"], workspace_capabilities: ["training"] };
+      }
+      if (path === "/projects/8/modules") {
+        throw new Error("Should not load Project B when filtering by projectId=7");
+      }
+      if (path === "/training-runs?project_id=7") {
+        return [
+          {
+            id: 101,
+            project_id: 7,
+            registered_model_id: 81,
+            task_version_id: 12,
+            training_dataset_version_id: 51,
+            recipe_version_id: 122,
+            environment_id: 131,
+            storage_policy_id: 141,
+            idempotency_key: "k-101",
+            status: "running",
+            seed: 42,
+            config: { base_model_asset_id: 161 },
+            evaluation_plan: {},
+            output_model_version_id: null,
+          },
+          {
+            id: 102,
+            project_id: 7,
+            registered_model_id: 81,
+            task_version_id: 12,
+            training_dataset_version_id: 51,
+            recipe_version_id: 122,
+            environment_id: 131,
+            storage_policy_id: 141,
+            idempotency_key: "k-102",
+            status: "queued",
+            seed: 42,
+            config: {},
+            evaluation_plan: {},
+            output_model_version_id: null,
+          },
+          {
+            id: 103,
+            project_id: 7,
+            registered_model_id: 81,
+            task_version_id: 12,
+            training_dataset_version_id: 51,
+            recipe_version_id: 122,
+            environment_id: 131,
+            storage_policy_id: 141,
+            idempotency_key: "k-103",
+            status: "succeeded",
+            seed: 42,
+            config: {},
+            evaluation_plan: {},
+            output_model_version_id: null,
+          },
+        ];
+      }
+      if (path === "/tasks?project_id=7") return [{ id: 11, project_id: 7, key: "rel", name: "Relevance" }];
+      if (path === "/tasks/versions?project_id=7&task_definition_id=11") return [{ id: 12, project_id: 7, task_definition_id: 11, version_number: 1, task_kind: "classification" }];
+      if (path === "/models?project_id=7") return [{ id: 81, project_id: 7, name: "Classifier" }];
+      if (path === "/datasets/training-versions?project_id=7") return [{ id: 51, project_id: 7, name: "Training v1", dataset_version_id: 22 }];
+      if (path === "/training/recipes") return [{ key: "hf_cls", model_family: "deep_learning", trainer_key: "huggingface_sequence_classifier", parameterization: "full" }];
+      if (path === "/training-recipes?project_id=7") return [{ id: 121, project_id: 7, key: "hf_cls", name: "HF Classifier" }];
+      if (path === "/training-recipes/versions?project_id=7&training_recipe_id=121") return [{ id: 122, project_id: 7, training_recipe_id: 121 }];
+      if (path === "/environments?project_id=7") return [{ id: 131, project_id: 7, name: "CPU" }];
+      if (path === "/storage/policies?project_id=7") return [{ id: 141, project_id: 7, name: "MinIO" }];
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    const page1 = await listWorkspaceTrainingRuns(5, { projectId: 7, limit: 2 }, [projectA, projectB]);
+    expect(page1.items.map((item) => item.id)).toEqual([103, 102]);
+    expect(page1.next_cursor).toBe(102);
+
+    const page2 = await listWorkspaceTrainingRuns(5, { projectId: 7, cursor: page1.next_cursor ?? undefined, limit: 2 }, [projectA, projectB]);
+    expect(page2.items.map((item) => item.id)).toEqual([101]);
+    expect(page2.next_cursor).toBeNull();
+    expect(page2.items[0]?.base_model).toMatchObject({
+      asset_id: 161,
+      source_model_id: "dmis-lab/biobert-v1.1",
+      exact_revision: "rev-1",
+    });
+    expect(page2.items[0]?.framework).toBe("transformers");
+
+    const found = await findWorkspaceTrainingRun(5, 101, [projectA]);
+    expect(found?.id).toBe(101);
+
+    const manyRuns = Array.from({ length: 101 }, (_, index) => ({
+      id: index + 1,
+      project_id: 7,
+      registered_model_id: 81,
+      task_version_id: 12,
+      training_dataset_version_id: 51,
+      recipe_version_id: 122,
+      environment_id: 131,
+      storage_policy_id: 141,
+      idempotency_key: `k-${index + 1}`,
+      status: "succeeded",
+      seed: 42,
+      config: {},
+      evaluation_plan: {},
+      output_model_version_id: null,
+    }));
+    const prevImpl = mocks.request.getMockImplementation()!;
+    mocks.request.mockImplementation(async (path: string) =>
+      path === "/training-runs?project_id=7" ? manyRuns : prevImpl(path),
+    );
+    expect((await findWorkspaceTrainingRun(5, 1, [projectA]))?.id).toBe(1);
+  });
+
+  it("paginates fallback models with cursor/limit and scopes by projectId", async () => {
+    const modelsList = [
+      { id: 11, project_id: 7, name: "Model 11", lifecycle_status: "active" },
+      { id: 12, project_id: 7, name: "Model 12", lifecycle_status: "active" },
+      { id: 13, project_id: 7, name: "Model 13", lifecycle_status: "active" },
+    ];
+    mocks.request.mockImplementation(async (path: string) => {
+      if (path.startsWith("/workspaces/5/models?")) throw { status: 404 };
+      if (path === "/projects/7/modules") {
+        return { project_id: 7, selected: ["data", "models"], effective: ["data", "models"], workspace_capabilities: ["inference"] };
+      }
+      if (path === "/projects/8/modules") {
+        throw new Error("Should not load Project B when filtering by projectId=7");
+      }
+      if (path === "/models?project_id=7") {
+        return modelsList;
+      }
+      return [];
+    });
+
+    const page1 = await listWorkspaceModels(5, { projectId: 7, limit: 2 }, [projectA, projectB]);
+    expect(page1.items.map((item) => item.id)).toEqual([13, 12]);
+    expect(page1.next_cursor).toBe(12);
+
+    const page2 = await listWorkspaceModels(5, { projectId: 7, cursor: page1.next_cursor ?? undefined, limit: 2 }, [projectA, projectB]);
+    expect(page2.items.map((item) => item.id)).toEqual([11]);
+    expect(page2.next_cursor).toBeNull();
+
+    const manyModels = Array.from({ length: 101 }, (_, index) => ({
+      id: index + 1,
+      project_id: 7,
+      name: `Model ${index + 1}`,
+      lifecycle_status: "active",
+    }));
+    const prevModelsImpl = mocks.request.getMockImplementation()!;
+    mocks.request.mockImplementation(async (path: string) =>
+      path === "/models?project_id=7" ? manyModels : prevModelsImpl(path),
+    );
+    const found = await findWorkspaceModel(5, 1, [projectA]);
+    expect(found?.id).toBe(1);
+  });
+
+  it("paginates fallback training contexts with projectId, cursor, and limit", async () => {
+    mocks.request.mockImplementation(async (path: string) => {
+      if (path.startsWith("/workspaces/5/training-contexts?")) throw { status: 404 };
+      if (path === "/projects/7/modules" || path === "/projects/8/modules") {
+        const id = path.includes("/7/") ? 7 : 8;
+        return { project_id: id, selected: ["data", "train", "models"], effective: ["data", "train", "models"], workspace_capabilities: ["training"] };
+      }
+      return [];
+    });
+
+    const page1 = await listWorkspaceTrainingContexts(5, [projectA, projectB], { limit: 1 });
+    expect(page1.items.map((item) => item.project_id)).toEqual([8]);
+    expect(page1.next_cursor).toBe(8);
+
+    const page2 = await listWorkspaceTrainingContexts(5, [projectA, projectB], { cursor: page1.next_cursor ?? undefined, limit: 1 });
+    expect(page2.items.map((item) => item.project_id)).toEqual([7]);
+    expect(page2.next_cursor).toBeNull();
+
+    const filtered = await listWorkspaceTrainingContexts(5, [projectA, projectB], { projectId: 7, limit: 50 });
+    expect(filtered.items.map((item) => item.project_id)).toEqual([7]);
+    expect(filtered.next_cursor).toBeNull();
+  });
 });

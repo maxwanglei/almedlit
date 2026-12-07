@@ -23,6 +23,7 @@ import type {
   ModuleId,
   UtilityDestination,
 } from "@/navigation/moduleNavigation";
+import { focusableElements } from "./DialogFrame";
 
 interface ModuleSwitcherProps {
   modules: ModuleDestination[];
@@ -74,12 +75,18 @@ export default function ModuleSwitcher({
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (!menuOpen) {
+    if (menuOpen && (modules.length === 0 || presentation === "desktop")) {
+      setMenuOpen(false);
+    }
+  }, [menuOpen, modules.length, presentation]);
+
+  useEffect(() => {
+    if (!menuOpen || modules.length === 0 || presentation === "desktop") {
       return;
     }
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    window.requestAnimationFrame(() => {
+    const frame = window.requestAnimationFrame(() => {
       menuRootRef.current
         ?.querySelector<HTMLAnchorElement>("[data-drawer-initial='true']")
         ?.focus();
@@ -87,6 +94,7 @@ export default function ModuleSwitcher({
     const handleDrawerKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         setMenuOpen(false);
         menuButtonRef.current?.focus();
         return;
@@ -97,30 +105,36 @@ export default function ModuleSwitcher({
       const drawer = menuRootRef.current?.querySelector<HTMLElement>(
         ".module-navigation-drawer",
       );
-      const focusable = Array.from(
-        drawer?.querySelectorAll<HTMLElement>(
-          "a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex='-1'])",
-        ) ?? [],
-      );
+      if (!drawer) {
+        return;
+      }
+      const focusable = focusableElements(drawer);
       if (focusable.length === 0) {
+        event.preventDefault();
+        drawer.focus();
         return;
       }
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !drawer.contains(active))) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (
+        !event.shiftKey &&
+        (active === last || !drawer.contains(active))
+      ) {
         event.preventDefault();
         first.focus();
       }
     };
     document.addEventListener("keydown", handleDrawerKeyDown);
     return () => {
+      window.cancelAnimationFrame(frame);
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", handleDrawerKeyDown);
     };
-  }, [menuOpen]);
+  }, [menuOpen, modules.length, presentation]);
 
   if (modules.length === 0) {
     return null;
@@ -189,6 +203,7 @@ export default function ModuleSwitcher({
               role="dialog"
               aria-modal="true"
               aria-labelledby="module-navigation-title"
+              tabIndex={-1}
             >
               <header>
                 <div>

@@ -6,12 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createWorkspaceInvite,
+  deleteWorkspaceMember,
   getWorkspaceCapabilities,
   getWorkspaceGovernance,
   listWorkspaceInvites,
   listWorkspaceJoinRequests,
   listWorkspaceMembers,
   revokeWorkspaceInvite,
+  rotateWorkspaceJoinCode,
   setWorkspaceCapability,
 } from "@/api/client";
 
@@ -351,4 +353,74 @@ it("does not label an individual workspace member as owner when their role is tr
   render(<WorkspaceSettings workspaceId={4} workspaceName="Research" workspaceKind="individual" currentUserId={7} onCapabilitiesChanged={vi.fn()} onManageWorkspaces={vi.fn()} />);
   expect(await screen.findByRole("cell", { name: "Model trainer" })).toBeTruthy();
   expect(screen.queryByRole("cell", { name: "Owner" })).toBeNull();
+});
+
+it("clears failed confirmation errors when cancelling or opening member removal, invite revocation, or join code rotation", async () => {
+  const user = userEvent.setup();
+  vi.mocked(listWorkspaceMembers).mockResolvedValue([
+    {
+      id: 1,
+      workspace_id: 4,
+      user_id: 7,
+      username: "owner",
+      display_name: "Workspace Owner",
+      email: null,
+      is_active: true,
+      role: "admin",
+    },
+    {
+      id: 2,
+      workspace_id: 4,
+      user_id: 8,
+      username: "annotator",
+      display_name: "Ada Annotator",
+      email: null,
+      is_active: true,
+      role: "annotator",
+    },
+  ]);
+  vi.mocked(listWorkspaceInvites).mockResolvedValue([
+    {
+      id: 31,
+      workspace_id: 4,
+      role: "annotator",
+      created_by: 7,
+      created_by_username: "owner",
+      expires_at: "2026-08-07T12:00:00Z",
+      created_at: "2026-07-31T12:00:00Z",
+    },
+  ]);
+  vi.mocked(deleteWorkspaceMember).mockRejectedValueOnce(new Error("Cannot remove last active member"));
+  vi.mocked(revokeWorkspaceInvite).mockRejectedValueOnce(new Error("Invite already used"));
+  vi.mocked(rotateWorkspaceJoinCode).mockRejectedValueOnce(new Error("Join code rotation failed"));
+
+  render(
+    <WorkspaceSettings
+      workspaceId={4}
+      workspaceName="Research team"
+      workspaceKind="team"
+      currentUserId={7}
+      onManageWorkspaces={vi.fn()}
+      onCapabilitiesChanged={vi.fn()}
+    />,
+  );
+
+  await user.click(await screen.findByRole("button", { name: "Remove Ada Annotator" }));
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Remove member" }));
+  expect((await within(screen.getByRole("alertdialog")).findByRole("alert")).textContent).toContain("Cannot remove last active member");
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "Rotate join code" }));
+  expect(within(screen.getByRole("alertdialog")).queryByRole("alert")).toBeNull();
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Rotate code" }));
+  expect((await within(screen.getByRole("alertdialog")).findByRole("alert")).textContent).toContain("Join code rotation failed");
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+
+  await user.click(screen.getByRole("button", { name: "Revoke annotator invitation" }));
+  expect(within(screen.getByRole("alertdialog")).queryByRole("alert")).toBeNull();
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Revoke invitation" }));
+  expect((await within(screen.getByRole("alertdialog")).findByRole("alert")).textContent).toContain("Invite already used");
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("alert")).toBeNull();
 });
