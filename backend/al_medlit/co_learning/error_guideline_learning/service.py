@@ -64,15 +64,28 @@ def create_error_pattern(db: Session, data: ErrorPatternCreate) -> ErrorPattern:
     return pattern
 
 
+def _apply_pagination(query, *, limit: int, offset: int):
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 500)
+    return query.offset(safe_offset).limit(safe_limit)
+
+
 def list_error_patterns(
     db: Session,
     project_id: int,
     status: str | None = None,
+    *,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[ErrorPattern]:
     query = db.query(ErrorPattern).filter(ErrorPattern.project_id == project_id)
     if status:
         query = query.filter(ErrorPattern.status == status)
-    return query.order_by(ErrorPattern.updated_at.desc()).all()
+    return _apply_pagination(
+        query.order_by(ErrorPattern.updated_at.desc(), ErrorPattern.id.desc()),
+        limit=limit,
+        offset=offset,
+    ).all()
 
 
 def _assert_document_not_holdout_protected(
@@ -235,13 +248,21 @@ def draft_guideline_atom(
     manager_id: str | None = None,
     rule_text_override: str | None = None,
 ) -> GuidelineAtom:
+    normalized_override: str | None = None
+    if rule_text_override is not None:
+        normalized_override = rule_text_override.strip()
+        if not normalized_override:
+            raise ValidationError("rule_text_override must not be blank")
+        if len(normalized_override) > 10_000:
+            raise ValidationError("rule_text_override must be at most 10000 characters")
+
     pattern = db.get(ErrorPattern, pattern_id)
     if pattern is None:
         raise ValueError("ErrorPattern not found")
 
     rule_text, rationale = draft_guideline_atom_from_pattern(pattern)
-    if rule_text_override:
-        rule_text = rule_text_override
+    if normalized_override is not None:
+        rule_text = normalized_override
 
     existing_atom = (
         db.query(GuidelineAtom)
@@ -312,11 +333,18 @@ def list_guideline_atoms(
     db: Session,
     project_id: int,
     status: str | None = None,
+    *,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[GuidelineAtom]:
     query = db.query(GuidelineAtom).filter(GuidelineAtom.project_id == project_id)
     if status:
         query = query.filter(GuidelineAtom.status == status)
-    return query.order_by(GuidelineAtom.updated_at.desc()).all()
+    return _apply_pagination(
+        query.order_by(GuidelineAtom.updated_at.desc(), GuidelineAtom.id.desc()),
+        limit=limit,
+        offset=offset,
+    ).all()
 
 
 def create_training_action(db: Session, data: TrainingActionCreate) -> TrainingAction:
@@ -331,13 +359,19 @@ def create_training_action(db: Session, data: TrainingActionCreate) -> TrainingA
     return action
 
 
-def list_training_actions(db: Session, project_id: int) -> list[TrainingAction]:
-    return (
+def list_training_actions(
+    db: Session,
+    project_id: int,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[TrainingAction]:
+    query = (
         db.query(TrainingAction)
         .filter(TrainingAction.project_id == project_id)
-        .order_by(TrainingAction.created_at.desc())
-        .all()
+        .order_by(TrainingAction.created_at.desc(), TrainingAction.id.desc())
     )
+    return _apply_pagination(query, limit=limit, offset=offset).all()
 
 
 def create_micro_question_template(
@@ -358,6 +392,9 @@ def create_micro_question_template(
 def list_micro_question_templates(
     db: Session,
     project_id: int | None = None,
+    *,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[MicroQuestionTemplate]:
     query = db.query(MicroQuestionTemplate)
     if project_id is not None:
@@ -367,7 +404,11 @@ def list_micro_question_templates(
         )
     else:
         query = query.filter(MicroQuestionTemplate.project_id.is_(None))
-    return query.order_by(MicroQuestionTemplate.created_at.desc()).all()
+    return _apply_pagination(
+        query.order_by(MicroQuestionTemplate.created_at.desc(), MicroQuestionTemplate.id.desc()),
+        limit=limit,
+        offset=offset,
+    ).all()
 
 
 def _default_question_for_error(error_type: str | None) -> str:

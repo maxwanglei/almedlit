@@ -665,3 +665,136 @@ def test_list_evidence_commands_enforces_document_and_assignment_scope(client, d
     )
     assert project_wide.status_code == 200
     assert project_wide.json() == []
+
+
+def test_evidence_list_targets_and_comparison_avoid_n_plus_one_queries(client, db):
+    from sqlalchemy import event
+    from test_evidence_blocks import _block_payload, _setup_evidence_project
+
+    from al_medlit.evidence import service as evidence_service
+    from al_medlit.project.models import TaskAssignment
+
+    ctx = _setup_evidence_project(client, "evidence-eager-load")
+    project_id = ctx["project"]["id"]
+    doc_id = ctx["document"]["id"]
+    structure_id = ctx["structure"]["structure_version"]["id"]
+    target_id = ctx["version"]["id"]
+    guideline_id = ctx["guideline"]["id"]
+    sentences = ctx["structure"]["sentences"]
+
+    for idx in range(4):
+        client.post(
+            f"/api/projects/{project_id}/evidence-targets",
+            json={
+                "task_id": ctx["task"]["id"],
+                "key": f"extra-{idx}",
+                "name": f"Extra {idx}",
+                "initial_version": {"text": f"Question {idx}?"},
+            },
+        )
+
+    for username in ("alice-eager", "bob-eager"):
+        client.post(
+            f"/api/projects/{project_id}/assignments",
+            json={
+                "task_id": ctx["task"]["id"],
+                "document_id": doc_id,
+                "annotator_id": username,
+                "target_version_id": target_id,
+                "guideline_version_id": guideline_id,
+            },
+        )
+    for idx, username in ((0, "alice-eager"), (1, "bob-eager"), (2, "alice-eager")):
+        client.post(
+            "/api/annotations",
+            json=_block_payload(ctx, idx, idx, annotator_id=username),
+        )
+    for username in ("alice-eager", "bob-eager"):
+        token = client._token_for(username)
+        client.post(
+            f"/api/projects/{project_id}/documents/{doc_id}/evidence-review-coverage/mark-reviewed",
+            json={
+                "target_version_id": target_id,
+                "structure_version_id": structure_id,
+                "guideline_version_id": guideline_id,
+                "start_sentence_id": sentences[0]["id"],
+                "end_sentence_id": sentences[-1]["id"],
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    db.query(TaskAssignment).filter_by(project_id=project_id).update({"status": "submitted"})
+    db.commit()
+    db.expire_all()
+
+    statements: list[str] = []
+
+    def observe(_conn, _cursor, statement, _params, _ctx, _many):
+        statements.append(statement)
+
+    event.listen(db.get_bind(), "before_cursor_execute", observe)
+    try:
+        targets = evidence_service.list_targets(db, project_id)
+        for target in targets:
+            _ = list(target.versions)
+        target_stmts = list(statements)
+        statements.clear()
+        result = evidence_service.comparison(
+            db,
+            project_id=project_id,
+            document_id=doc_id,
+            target_version_id=target_id,
+            structure_version_id=structure_id,
+            guideline_version_id=guideline_id,
+        )
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", observe)
+
+    assert len(targets) == 5
+    version_queries = [s for s in target_stmts if "FROM evidence_target_versions" in s]
+    assert len(version_queries) == 1
+    assert len(result["blocks"]) == 3
+    lazy_eb_queries = [s for s in statements if "FROM evidence_block_annotations" in s]
+    assert lazy_eb_queries == [], f"Unexpected lazy loads: {lazy_eb_queries}"
+
+
+def test_list_evidence_commands_supports_bounded_pagination(client):
+    from test_evidence_blocks import _block_payload, _setup_evidence_project
+
+    ctx = _setup_evidence_project(client, "evidence-commands-pagination")
+    project_id = ctx["project"]["id"]
+    for idx in range(3):
+        resp = client.post(
+            "/api/annotations",
+            json=_block_payload(ctx, idx, idx, annotator_id="tester"),
+        )
+        assert resp.status_code == 200, resp.text
+
+    page1 = client.get(
+        "/api/annotations/evidence-blocks/commands",
+        params={"project_id": project_id, "limit": 2, "offset": 0},
+    )
+    page2 = client.get(
+        "/api/annotations/evidence-blocks/commands",
+        params={"project_id": project_id, "limit": 2, "offset": 2},
+    )
+    assert page1.status_code == 200
+    assert page2.status_code == 200
+    assert len(page1.json()) == 2
+    assert len(page2.json()) == 1
+    assert {r["command_group_key"] for r in page1.json()}.isdisjoint(
+        {r["command_group_key"] for r in page2.json()}
+    )
+    assert (
+        client.get(
+            "/api/annotations/evidence-blocks/commands",
+            params={"project_id": project_id, "limit": 501},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            "/api/annotations/evidence-blocks/commands",
+            params={"project_id": project_id, "limit": 0},
+        ).status_code
+        == 422
+    )

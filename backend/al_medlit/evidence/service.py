@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from al_medlit.annotation.models import Annotation
@@ -113,6 +113,7 @@ def list_targets(db: Session, project_id: int) -> list[EvidenceTarget]:
     _required_project(db, project_id)
     return (
         db.query(EvidenceTarget)
+        .options(selectinload(EvidenceTarget.versions))
         .filter(EvidenceTarget.project_id == project_id)
         .order_by(EvidenceTarget.created_at.asc(), EvidenceTarget.id.asc())
         .all()
@@ -1004,7 +1005,12 @@ def merge_blocks(
     ids = list(dict.fromkeys(data.annotation_ids))
     if len(ids) != len(data.annotation_ids):
         raise ValidationError("annotation_ids must not contain duplicates")
-    candidates = db.query(Annotation).filter(Annotation.id.in_(ids)).all()
+    candidates = (
+        db.query(Annotation)
+        .options(joinedload(Annotation.evidence_block))
+        .filter(Annotation.id.in_(ids))
+        .all()
+    )
     if len(candidates) != len(ids) or any(
         row.evidence_block is None for row in candidates
     ):
@@ -1015,6 +1021,7 @@ def merge_blocks(
         _lock_evidence_scope(db, target_version_id)
     rows = (
         db.query(Annotation)
+        .options(selectinload(Annotation.evidence_block))
         .filter(Annotation.id.in_(ids))
         .populate_existing()
         .with_for_update()
@@ -1383,10 +1390,10 @@ def mark_reviewed(
         )
         .all()
     )
-    unresolved = []
-    for (prediction_id,) in intersecting_predictions:
-        review_query = db.query(EvidencePredictionReview.id).filter(
-            EvidencePredictionReview.prediction_id == prediction_id,
+    prediction_ids = [prediction_id for (prediction_id,) in intersecting_predictions]
+    if prediction_ids:
+        review_query = db.query(EvidencePredictionReview.prediction_id).filter(
+            EvidencePredictionReview.prediction_id.in_(prediction_ids),
             EvidencePredictionReview.reviewer_user_id == reviewer_user_id,
             EvidencePredictionReview.action.in_(["accept", "modify", "reject"]),
             EvidencePredictionReview.guideline_version_id
@@ -1399,8 +1406,14 @@ def mark_reviewed(
             if assignment is not None
             else review_query.filter(EvidencePredictionReview.assignment_id.is_(None))
         )
-        if review_query.first() is None:
-            unresolved.append(prediction_id)
+        reviewed_prediction_ids = {row[0] for row in review_query.all()}
+    else:
+        reviewed_prediction_ids = set()
+    unresolved = [
+        prediction_id
+        for prediction_id in prediction_ids
+        if prediction_id not in reviewed_prediction_ids
+    ]
     if unresolved:
         raise ValidationError(
             "All intersecting predictions must be accepted, modified, or rejected "
@@ -1905,6 +1918,7 @@ def comparison(
     query = (
         db.query(Annotation)
         .join(EvidenceBlockAnnotation)
+        .options(joinedload(Annotation.evidence_block))
         .filter(
             Annotation.project_id == project_id,
             Annotation.document_id == document_id,
@@ -1923,20 +1937,6 @@ def comparison(
         EvidenceBlockAnnotation.start_sentence_ordinal.asc(), Annotation.id.asc()
     ).all()
     require_ready_assignment = project.workspace.kind == "team"
-    annotations = [
-        annotation
-        for annotation in candidates
-        if _is_eligible_adjudication_source(
-            db,
-            annotation=annotation,
-            project_id=project_id,
-            document_id=document_id,
-            structure_version_id=structure_version_id,
-            target_version_id=target_version_id,
-            guideline_version_id=guideline_version_id,
-            require_ready_assignment=require_ready_assignment,
-        )
-    ]
     coverage_query = db.query(EvidenceReviewCoverage).filter(
         EvidenceReviewCoverage.project_id == project_id,
         EvidenceReviewCoverage.document_id == document_id,
@@ -1976,12 +1976,34 @@ def comparison(
             if eligible_reviewer_ids
             else []
         )
+        eligible_reviewer_set = set(eligible_reviewer_ids)
     else:
         coverage_rows = coverage_query.order_by(
             EvidenceReviewCoverage.reviewer_user_id.asc(),
             EvidenceReviewCoverage.start_sentence_ordinal.asc(),
             EvidenceReviewCoverage.id.asc(),
         ).all()
+        eligible_reviewer_set = None
+    coverage_by_user: dict[int, list[EvidenceReviewCoverage]] = {}
+    for row in coverage_rows:
+        coverage_by_user.setdefault(row.reviewer_user_id, []).append(row)
+    annotations = [
+        annotation
+        for annotation in candidates
+        if annotation.annotator_user_id is not None
+        and annotation.evidence_block is not None
+        and (
+            eligible_reviewer_set is None
+            or annotation.annotator_user_id in eligible_reviewer_set
+        )
+        and any(
+            row.start_sentence_ordinal
+            <= annotation.evidence_block.start_sentence_ordinal
+            and row.end_sentence_ordinal
+            >= annotation.evidence_block.end_sentence_ordinal
+            for row in coverage_by_user.get(annotation.annotator_user_id, ())
+        )
+    ]
     return {
         "project_id": project_id,
         "document_id": document_id,
@@ -2050,6 +2072,7 @@ def adjudicate(
             raise ValidationError("source_annotation_ids must be unique")
         sources = (
             db.query(Annotation)
+            .options(selectinload(Annotation.evidence_block))
             .filter(Annotation.id.in_(data.source_annotation_ids))
             .order_by(Annotation.id)
             .populate_existing()
@@ -2345,6 +2368,8 @@ def list_commands(
     guideline_version_id: int | None = None,
     actor_user_id: int | None = None,
     user: User | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[dict]:
     query = db.query(EvidenceBlockRevision).filter(
         EvidenceBlockRevision.project_id == project_id,
@@ -2416,7 +2441,9 @@ def list_commands(
                 "created_at": row.created_at,
             }
         )
-    return summaries
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 500)
+    return summaries[safe_offset : safe_offset + safe_limit]
 
 
 def _apply_block_state(db: Session, state: dict) -> Annotation:

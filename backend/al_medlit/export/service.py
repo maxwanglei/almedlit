@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections.abc import Callable
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -11,6 +12,7 @@ from al_medlit.export.registry import ExportContext, export_formats
 from al_medlit.export.schemas import ExportCreate
 from al_medlit.lineage.models import AnnotationSet, CorpusSnapshot, ExportArtifact
 from al_medlit.lineage.service import IterableBytesReader, register_export_artifact
+from al_medlit.storage_reclaim import service as storage_reclaim_service
 from al_medlit.training.windowing import WindowBuildError
 
 
@@ -30,6 +32,7 @@ def create_export(
     project_id: int,
     data: ExportCreate,
     actor_user_id: int | None,
+    before_register: Callable[[], None] | None = None,
 ) -> ExportArtifact:
     register_builtin_export_formats()
     plugin = export_formats.get(data.format_key)
@@ -46,10 +49,17 @@ def create_export(
     if annotation_set is not None:
         if annotation_set.project_id != project_id:
             raise ValidationError("Annotation set is not in project")
+        if (
+            data.corpus_snapshot_id is not None
+            and annotation_set.corpus_snapshot_id != data.corpus_snapshot_id
+        ):
+            raise ValidationError("annotation_set_id does not match corpus_snapshot_id")
         snapshot = annotation_set.corpus_snapshot
     if snapshot is None or snapshot.project_id != project_id:
         raise NotFoundError("Corpus snapshot not found in project")
 
+    snapshot_id = snapshot.id
+    annotation_set_id = annotation_set.id if annotation_set is not None else None
     context = ExportContext(
         db=db,
         project_id=project_id,
@@ -78,6 +88,23 @@ def create_export(
         IterableBytesReader(chunks()),
         content_type=plugin.content_type,
     )
+    if before_register is not None:
+        # Clear any pre-I/O read snapshot so post-I/O locking and capability
+        # validation observe fresh committed authorization state.
+        db.rollback()
+        try:
+            before_register()
+        except Exception as exc:
+            db.rollback()
+            if not storage_reclaim_service.storage_key_is_referenced(db, stored.key):
+                storage_reclaim_service.record_orphaned_object(
+                    db,
+                    stored.key,
+                    origin="export.create.authorization_revalidation",
+                    error=exc,
+                    commit=True,
+                )
+            raise
     return register_export_artifact(
         db,
         project_id=project_id,
@@ -86,8 +113,8 @@ def create_export(
         file_name=file_name,
         row_count=counter[0],
         actor_user_id=actor_user_id,
-        corpus_snapshot_id=snapshot.id,
-        annotation_set_id=annotation_set.id if annotation_set else None,
+        corpus_snapshot_id=snapshot_id,
+        annotation_set_id=annotation_set_id,
         metadata={**data.metadata_, "options": data.options},
     )
 
@@ -105,11 +132,21 @@ def verify_export(storage: ObjectStorage, export: ExportArtifact) -> None:
         raise ConflictError("Export object checksum does not match immutable metadata")
 
 
-def list_exports(db: Session, project_id: int) -> list[ExportArtifact]:
+def list_exports(
+    db: Session,
+    project_id: int,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[ExportArtifact]:
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 500)
     return (
         db.query(ExportArtifact)
         .filter(ExportArtifact.project_id == project_id)
-        .order_by(ExportArtifact.created_at.desc())
+        .order_by(ExportArtifact.created_at.desc(), ExportArtifact.id.desc())
+        .offset(safe_offset)
+        .limit(safe_limit)
         .all()
     )
 

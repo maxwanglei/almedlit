@@ -639,3 +639,53 @@ def test_pubmed_request_limit_returns_422_before_network(api_client, suffix):
     assert response.status_code == 422
     assert response.json()["detail"][0]["type"] == "too_long"
     assert requests == []
+
+
+@pytest.mark.parametrize("suffix", ["/preview", ""])
+def test_pubmed_oversized_pmid_element_returns_422_before_network(api_client, suffix):
+    project_id = _create_project_via_api(api_client)
+    requests = []
+
+    def override_get_ncbi_client():
+        with _fake_ncbi_client() as client:
+            client.event_hooks["request"].append(requests.append)
+            yield client
+
+    api_client.app.dependency_overrides[get_ncbi_client] = override_get_ncbi_client
+    response = api_client.post(
+        f"/api/projects/{project_id}/import/pubmed{suffix}",
+        json={"pmids": ["1" * 100]},
+    )
+
+    assert response.status_code == 422, response.text
+    assert requests == []
+
+
+def test_parse_pubmed_xml_skips_oversized_pmid_and_caps_article_title():
+    oversized_pmid = "9" * 300
+    long_title = "T" * 2500
+    xml = f"""<?xml version="1.0"?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>{oversized_pmid}</PMID>
+      <Article><ArticleTitle>Bad PMID</ArticleTitle></Article>
+    </MedlineCitation>
+  </PubmedArticle>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>55555</PMID>
+      <Article>
+        <ArticleTitle>{long_title}</ArticleTitle>
+        <Abstract><AbstractText>Valid abstract.</AbstractText></Abstract>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+
+    parsed = pubmed.parse_pubmed_xml(xml)
+    assert oversized_pmid not in parsed
+    assert "55555" in parsed
+    assert len(parsed["55555"].title) <= 2000
+    assert parsed["55555"].title == long_title[:2000]
+    assert importer_service.normalize_pmids([oversized_pmid, "55555"]) == ["55555"]

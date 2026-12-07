@@ -206,6 +206,8 @@ def list_annotations(
     target_version_id: int | None = Query(None),
     structure_version_id: int | None = Query(None),
     guideline_version_id: int | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -237,6 +239,8 @@ def list_annotations(
         structure_version_id=structure_version_id,
         guideline_version_id=guideline_version_id,
         filter_guideline_version=guideline_version_id is not None,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -330,12 +334,14 @@ def create_correction(
 @router.get("/corrections", response_model=list[AnnotationCorrectionRead])
 def list_corrections(
     project_id: int | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if project_id is not None:
         assert_project_member(db, current_user, project_id)
-    return service.list_corrections(db, project_id, user=current_user)
+    return service.list_corrections(db, project_id, user=current_user, limit=limit, offset=offset)
 
 
 @router.get(
@@ -349,6 +355,8 @@ def list_evidence_commands(
     target_version_id: int | None = Query(None),
     structure_version_id: int | None = Query(None),
     guideline_version_id: int | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     member=Depends(require_project_access()),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -373,6 +381,8 @@ def list_evidence_commands(
             else None
         ),
         user=current_user,
+        limit=limit,
+        offset=offset,
     )
 
 

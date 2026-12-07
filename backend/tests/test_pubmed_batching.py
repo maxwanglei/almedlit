@@ -208,3 +208,122 @@ def test_upstream_errors_do_not_expose_request_parameters(monkeypatch, failure):
     assert len(message) < 300
     for private_value in (api_key, email, pmid, "https://", "api_key=", "email="):
         assert private_value not in message
+
+
+def test_batch_import_handles_oversized_article_title_without_500(db, monkeypatch):
+    from al_medlit.auth.models import User
+
+    workspace = workspace_service.ensure_default_workspace(db)
+    user = User(username="batch-title-manager", password_hash="pw", is_active=True)
+    db.add(user)
+    db.flush()
+    workspace_service.add_member(db, workspace.id, user.id, role="admin")
+    project = Project(name="long-title-batch", workspace_id=workspace.id)
+    db.add(project)
+    db.commit()
+
+    long_title = "Long Biomedical Title " * 120  # > 2,000 chars
+    assert len(long_title) > 2000
+    xml = (
+        "<PubmedArticleSet>"
+        "<PubmedArticle><MedlineCitation><PMID>11111</PMID><Article>"
+        f"<ArticleTitle>{long_title}</ArticleTitle>"
+        "<Abstract><AbstractText>Abstract for 11111.</AbstractText></Abstract>"
+        "</Article></MedlineCitation></PubmedArticle>"
+        "<PubmedArticle><MedlineCitation><PMID>22222</PMID><Article>"
+        "<ArticleTitle>Normal Title</ArticleTitle>"
+        "<Abstract><AbstractText>Abstract for 22222.</AbstractText></Abstract>"
+        "</Article></MedlineCitation></PubmedArticle>"
+        "</PubmedArticleSet>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "idconv" in request.url.path:
+            return httpx.Response(200, json={"records": []})
+        return httpx.Response(200, text=xml)
+
+    actor = importer_service.ImportActor(user.id, user.session_version)
+    db.rollback()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        fetched = importer_service.fetch_import(client, ["11111", "22222"], existing={})
+    # Also test when mocked _gather produces >2000-char PubMedMeta directly
+    fetched.metadata["22222"] = pubmed.PubMedMeta(
+        pmid="22222", title="Z" * 2400, abstract="Abstract for 22222."
+    )
+    with db.begin():
+        result = importer_service.run_import(
+            db, project.id, fetched, include_abstract_only=True, actor=actor
+        )
+
+    assert [item.pmid for item in result.created] == ["11111", "22222"]
+    docs = {
+        doc.external_id: doc
+        for doc in db.query(Document).filter_by(project_id=project.id).all()
+    }
+    assert len(docs["11111"].title) == 2000
+    assert len(docs["22222"].title) == 2000
+
+
+def test_batch_import_handles_concurrent_duplicate_pmid_per_item(
+    db, testing_session_factory, monkeypatch
+):
+    from al_medlit.auth.models import User
+    from al_medlit.corpus import service as corpus_service
+    from al_medlit.corpus.schemas import DocumentCreate
+
+    workspace = workspace_service.ensure_default_workspace(db)
+    user = User(username="concurrent-dup-manager", password_hash="pw", is_active=True)
+    db.add(user)
+    db.flush()
+    workspace_service.add_member(db, workspace.id, user.id, role="admin")
+    project = Project(name="concurrent-dup-batch", workspace_id=workspace.id)
+    db.add(project)
+    db.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        operation, batch = _request_ids(request)
+        if operation == "converter":
+            return httpx.Response(200, json={"records": []})
+        return _successful_response(operation, batch)
+
+    actor = importer_service.ImportActor(user.id, user.session_version)
+    db.rollback()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        fetched = importer_service.fetch_import(
+            client, ["10000000", "10000001", "10000002"], existing={}
+        )
+
+    original_create_document = importer_service._create_document
+    concurrent_doc_id: int | None = None
+
+    def race_on_middle_pmid(session, proj_id, pmid, **kwargs):
+        nonlocal concurrent_doc_id
+        if pmid == "10000001" and concurrent_doc_id is None:
+            with testing_session_factory() as other_db:
+                raced = corpus_service.create_document(
+                    other_db,
+                    DocumentCreate(
+                        project_id=proj_id,
+                        external_id=pmid,
+                        title="Concurrent Winner",
+                        text="Winner abstract.",
+                        source="pubmed_abstract",
+                    ),
+                )
+                concurrent_doc_id = raced.id
+        return original_create_document(session, proj_id, pmid, **kwargs)
+
+    monkeypatch.setattr(importer_service, "_create_document", race_on_middle_pmid)
+    with db.begin():
+        result = importer_service.run_import(
+            db, project.id, fetched, include_abstract_only=True, actor=actor
+        )
+
+    assert [item.pmid for item in result.created] == ["10000000", "10000002"]
+    assert len(result.skipped) == 1
+    assert result.skipped[0].pmid == "10000001"
+    assert result.skipped[0].document_id == concurrent_doc_id
+    assert "duplicate" in (result.skipped[0].reason or "").lower()
+    assert (
+        db.query(Document).filter_by(project_id=project.id).count() == 3
+    )

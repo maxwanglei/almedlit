@@ -1,7 +1,7 @@
 from unicodedata import category
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,7 @@ from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_project_member, lock_project_member_for_mutation
 from al_medlit.core.database import get_db
+from al_medlit.core.exceptions import UnauthorizedError
 from al_medlit.core.storage import ObjectStorage, get_object_storage
 from al_medlit.export import service
 from al_medlit.export.registry import export_formats
@@ -55,28 +56,44 @@ def create_export(
     db: Session = Depends(get_db),
     storage: ObjectStorage = Depends(get_object_storage),
 ):
-    lock_project_member_for_mutation(
-        db, current_user, project_id, min_role="manager", lock_workspace=True
-    )
+    assert_project_member(db, current_user, project_id, min_role="manager")
     enforce_capability(db, project_id=project_id, key="export")
+    expected_session_version = current_user.session_version
+
+    def revalidate_before_register() -> None:
+        lock_project_member_for_mutation(
+            db, current_user, project_id, min_role="manager", lock_workspace=False
+        )
+        refreshed_user = db.get(User, current_user.id)
+        if (
+            refreshed_user is None
+            or not refreshed_user.is_active
+            or refreshed_user.session_version != expected_session_version
+        ):
+            raise UnauthorizedError("Invalid bearer token")
+        enforce_capability(db, project_id=project_id, key="export")
+
     return service.create_export(
         db,
         storage,
         project_id=project_id,
         data=payload,
         actor_user_id=current_user.id,
+        before_register=revalidate_before_register,
     )
 
 
 @router.get("/projects/{project_id}/exports", response_model=list[ExportArtifactRead])
 def list_exports(
     project_id: int,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     assert_project_member(db, current_user, project_id, min_role="trainer")
     enforce_capability(db, project_id=project_id, key="export")
-    return service.list_exports(db, project_id)
+    return service.list_exports(db, project_id, limit=limit, offset=offset)
 
 
 @router.get("/exports/{export_id}", response_model=ExportArtifactRead)

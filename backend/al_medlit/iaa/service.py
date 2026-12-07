@@ -67,10 +67,14 @@ def _compute_evidence_iaa(
                 "Evidence IAA cannot combine annotation rounds; specify structure_version_id"
             )
     raw_reviewer_ids = {row.reviewer_user_id for row in coverage_rows}
-    usernames = {
-        user.id: user.username
-        for user in db.query(User).filter(User.id.in_(raw_reviewer_ids)).all()
-    }
+    usernames = (
+        {
+            user.id: user.username
+            for user in db.query(User).filter(User.id.in_(raw_reviewer_ids)).all()
+        }
+        if raw_reviewer_ids
+        else {}
+    )
     reviewer_ids = sorted(
         raw_reviewer_ids,
         key=lambda user_id: (usernames.get(user_id, ""), user_id),
@@ -109,6 +113,39 @@ def _compute_evidence_iaa(
             [],
         ).append((row.start_sentence_ordinal, row.end_sentence_ordinal))
 
+    scope_structure_ids = sorted({scope[1] for scope in coverage_by_scope})
+    preloaded_annotations = (
+        db.query(Annotation)
+        .join(EvidenceBlockAnnotation)
+        .options(joinedload(Annotation.evidence_block))
+        .filter(
+            Annotation.project_id == project_id,
+            Annotation.document_id == document_id,
+            Annotation.annotation_type == "evidence_block",
+            Annotation.source == "human",
+            Annotation.status != "gold",
+            Annotation.annotator_user_id.in_(reviewer_ids),
+            EvidenceBlockAnnotation.target_version_id == target_version_id,
+            EvidenceBlockAnnotation.structure_version_id.in_(scope_structure_ids),
+        )
+        .all()
+        if scope_structure_ids
+        else []
+    )
+    spans_by_user_scope: dict[tuple[int, int, int | None], list[tuple[int, int]]] = {}
+    for annotation in preloaded_annotations:
+        block = annotation.evidence_block
+        if block is None or annotation.annotator_user_id is None:
+            continue
+        spans_by_user_scope.setdefault(
+            (
+                annotation.annotator_user_id,
+                block.structure_version_id,
+                annotation.guideline_version_id,
+            ),
+            [],
+        ).append((block.start_sentence_ordinal, block.end_sentence_ordinal))
+
     pair_reports = []
     reviewed_intervals_by_structure: dict[int, list[tuple[int, int]]] = {}
     for left_index, left_user_id in enumerate(reviewer_ids):
@@ -141,55 +178,17 @@ def _compute_evidence_iaa(
                 reviewed_intervals_by_structure.setdefault(current_structure_id, []).extend(
                     intersection
                 )
-                annotations = (
-                    db.query(Annotation)
-                    .join(EvidenceBlockAnnotation)
-                    .filter(
-                        Annotation.project_id == project_id,
-                        Annotation.document_id == document_id,
-                        Annotation.annotation_type == "evidence_block",
-                        Annotation.source == "human",
-                        Annotation.status != "gold",
-                        Annotation.annotator_user_id.in_([left_user_id, right_user_id]),
-                        EvidenceBlockAnnotation.target_version_id == target_version_id,
-                        EvidenceBlockAnnotation.structure_version_id
-                        == current_structure_id,
-                    )
-                    .all()
-                )
-                if current_guideline_id is None:
-                    annotations = [
-                        annotation
-                        for annotation in annotations
-                        if annotation.guideline_version_id is None
-                    ]
-                else:
-                    annotations = [
-                        annotation
-                        for annotation in annotations
-                        if annotation.guideline_version_id == current_guideline_id
-                    ]
                 spans_by_user = {
                     left_user_id: evidence_metrics.clip_spans(
-                        [
-                            (
-                                annotation.evidence_block.start_sentence_ordinal,
-                                annotation.evidence_block.end_sentence_ordinal,
-                            )
-                            for annotation in annotations
-                            if annotation.annotator_user_id == left_user_id
-                        ],
+                        spans_by_user_scope.get(
+                            (left_user_id, current_structure_id, current_guideline_id), []
+                        ),
                         intersection,
                     ),
                     right_user_id: evidence_metrics.clip_spans(
-                        [
-                            (
-                                annotation.evidence_block.start_sentence_ordinal,
-                                annotation.evidence_block.end_sentence_ordinal,
-                            )
-                            for annotation in annotations
-                            if annotation.annotator_user_id == right_user_id
-                        ],
+                        spans_by_user_scope.get(
+                            (right_user_id, current_structure_id, current_guideline_id), []
+                        ),
                         intersection,
                     ),
                 }

@@ -1,5 +1,5 @@
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from al_medlit.annotation import types as annotation_types
 from al_medlit.annotation.models import Annotation, AnnotationCorrection
@@ -487,8 +487,16 @@ def list_annotations(
     guideline_version_id: int | None = None,
     filter_guideline_version: bool = False,
     annotation_type: str | None = None,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[Annotation]:
-    query = db.query(Annotation)
+    query = db.query(Annotation).options(
+        selectinload(Annotation.evidence_block).options(
+            joinedload(EvidenceBlockAnnotation.start_sentence),
+            joinedload(EvidenceBlockAnnotation.end_sentence),
+        )
+    )
     if project_id is not None:
         query = query.filter(Annotation.project_id == project_id)
     if document_id is not None:
@@ -540,7 +548,13 @@ def list_annotations(
                 structure_version_id=EvidenceBlockAnnotation.structure_version_id,
             )
         )
-    return query.order_by(Annotation.created_at.desc()).all()
+    query = query.order_by(Annotation.created_at.desc(), Annotation.id.desc())
+    safe_offset = max(offset, 0)
+    if safe_offset:
+        query = query.offset(safe_offset)
+    if limit is not None:
+        query = query.limit(min(max(limit, 1), 500))
+    return query.all()
 
 
 def _query_dependent_relation_ids(
@@ -969,6 +983,9 @@ def list_corrections(
     db: Session,
     project_id: int | None = None,
     user: User | None = None,
+    *,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[AnnotationCorrection]:
     query = db.query(AnnotationCorrection)
     if project_id is not None:
@@ -1002,4 +1019,11 @@ def list_corrections(
                 document_id=AnnotationCorrection.document_id,
             ),
         )
-    return query.order_by(AnnotationCorrection.created_at.desc()).all()
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 500)
+    return (
+        query.order_by(AnnotationCorrection.created_at.desc(), AnnotationCorrection.id.desc())
+        .offset(safe_offset)
+        .limit(safe_limit)
+        .all()
+    )

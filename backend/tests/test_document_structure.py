@@ -398,3 +398,45 @@ def test_activation_is_blocked_by_open_evidence_assignment(db):
     corpus_service.activate_document_structure(db, document.id, candidate.id)
     db.refresh(document)
     assert document.active_structure_version_id == candidate.id
+
+
+def test_document_create_bounds_text_and_metadata(client):
+    from pydantic import ValidationError
+
+    from al_medlit.corpus.schemas import (
+        MAX_DOCUMENT_METADATA_BYTES,
+        MAX_DOCUMENT_TEXT_LENGTH,
+    )
+
+    with pytest.raises(ValidationError):
+        DocumentCreate(project_id=1, text="x" * (MAX_DOCUMENT_TEXT_LENGTH + 1))
+
+    with pytest.raises(ValidationError):
+        DocumentCreate(
+            project_id=1,
+            text="ok",
+            metadata_={"blob": "x" * MAX_DOCUMENT_METADATA_BYTES},
+        )
+
+    with pytest.raises(ValidationError):
+        DocumentCreate(project_id=1, text="ok", metadata_={"bad": float("nan")})
+
+    project = client.post("/api/projects", json={"name": "doc-bounds"}).json()
+    oversized_meta = client.post(
+        "/api/documents",
+        json={
+            "project_id": project["id"],
+            "text": "ok",
+            "metadata_": {"blob": "x" * MAX_DOCUMENT_METADATA_BYTES},
+        },
+    )
+    assert oversized_meta.status_code == 422
+
+    oversized_text = client.post(
+        "/api/documents",
+        json={
+            "project_id": project["id"],
+            "text": "x" * (MAX_DOCUMENT_TEXT_LENGTH + 1),
+        },
+    )
+    assert oversized_text.status_code == 422

@@ -1,6 +1,11 @@
+import json
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+MAX_DOCUMENT_TITLE_LENGTH = 2_000
+MAX_DOCUMENT_TEXT_LENGTH = 2_000_000
+MAX_DOCUMENT_METADATA_BYTES = 1_048_576
 
 
 class DocumentBase(BaseModel):
@@ -15,8 +20,23 @@ class DocumentBase(BaseModel):
 class DocumentCreate(DocumentBase):
     project_id: int = Field(ge=1)
     external_id: str | None = Field(default=None, max_length=255)
-    title: str | None = Field(default=None, max_length=2_000)
+    title: str | None = Field(default=None, max_length=MAX_DOCUMENT_TITLE_LENGTH)
+    text: str = Field(max_length=MAX_DOCUMENT_TEXT_LENGTH)
     source: str | None = Field(default=None, max_length=100)
+
+    @field_validator("metadata_")
+    @classmethod
+    def validate_metadata_size(cls, value: dict) -> dict:
+        """Reject non-finite JSON values and oversized metadata payloads."""
+        try:
+            encoded = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("metadata_ must contain valid finite JSON") from exc
+        if len(encoded) > MAX_DOCUMENT_METADATA_BYTES:
+            raise ValueError(
+                f"metadata_ must be at most {MAX_DOCUMENT_METADATA_BYTES} bytes"
+            )
+        return value
 
 
 class DocumentRead(DocumentBase):

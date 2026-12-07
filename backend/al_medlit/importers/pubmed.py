@@ -24,6 +24,20 @@ from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring as _safe_fromstring
 
 from al_medlit.core.config import settings
+from al_medlit.corpus.schemas import MAX_DOCUMENT_TITLE_LENGTH
+
+MAX_PMID_LENGTH = 64
+
+
+def is_valid_pmid_token(token: str) -> bool:
+    """Return True when a normalized token is a bounded ASCII-digit PMID."""
+    return bool(token) and len(token) <= MAX_PMID_LENGTH and token.isascii() and token.isdigit()
+
+
+def normalize_pmid_token(raw: str) -> str | None:
+    """Normalize a single PMID input token or return None when invalid or oversized."""
+    token = raw.strip().removeprefix("PMID:").removeprefix("pmid:").strip()
+    return token if is_valid_pmid_token(token) else None
 
 
 class ImporterFetchError(Exception):
@@ -123,7 +137,7 @@ def parse_pubmed_xml(xml: str) -> dict[str, PubMedMeta]:
     out: dict[str, PubMedMeta] = {}
     for citation in root.findall(".//MedlineCitation"):
         pmid = _text(citation.find("./PMID"))
-        if not pmid:
+        if not is_valid_pmid_token(pmid):
             continue
         article = citation.find("./Article")
         if article is None:
@@ -131,7 +145,7 @@ def parse_pubmed_xml(xml: str) -> dict[str, PubMedMeta]:
             continue
         out[pmid] = PubMedMeta(
             pmid=pmid,
-            title=_text(article.find("./ArticleTitle")),
+            title=_text(article.find("./ArticleTitle"))[:MAX_DOCUMENT_TITLE_LENGTH],
             journal=_text(article.find("./Journal/Title")),
             year=_text(article.find("./Journal/JournalIssue/PubDate/Year")),
             abstract=_parse_abstract(article),
@@ -141,7 +155,9 @@ def parse_pubmed_xml(xml: str) -> dict[str, PubMedMeta]:
 
 def _normalize_pmcid(raw: str) -> str:
     digits = "".join(ch for ch in raw if ch.isdigit())
-    return f"PMC{digits}" if digits else ""
+    if not digits or len(digits) > MAX_PMID_LENGTH - 3:
+        return ""
+    return f"PMC{digits}"
 
 
 PMC_ID_TYPES = {"pmc", "pmcid", "pmcaid", "pmcaiid"}
@@ -299,13 +315,16 @@ def parse_idconv_json(data: object) -> dict[str, str]:
         pmid = record.get("pmid")
         pmcid = record.get("pmcid")
         if pmid and pmcid:
-            if not isinstance(pmid, str) or not pmid.isascii() or not pmid.isdigit():
-                raise ValueError("PMC ID Converter PMID must contain ASCII digits")
+            if not isinstance(pmid, str) or not is_valid_pmid_token(pmid):
+                raise ValueError("PMC ID Converter PMID must contain bounded ASCII digits")
             if (
-                not isinstance(pmcid, str) or not pmcid.startswith("PMC")
-                or not pmcid[3:].isascii() or not pmcid[3:].isdigit()
+                not isinstance(pmcid, str)
+                or len(pmcid) > MAX_PMID_LENGTH
+                or not pmcid.startswith("PMC")
+                or not pmcid[3:].isascii()
+                or not pmcid[3:].isdigit()
             ):
-                raise ValueError("PMC ID Converter PMCID must be a PMC accession")
+                raise ValueError("PMC ID Converter PMCID must be a bounded PMC accession")
             out[pmid] = pmcid
     return out
 

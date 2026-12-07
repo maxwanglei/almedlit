@@ -1,14 +1,17 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from al_medlit.importers.pubmed import MAX_PMID_LENGTH
+
 MAX_PMIDS_PER_REQUEST = 1000
+BoundedPmidStr = Annotated[str, Field(max_length=MAX_PMID_LENGTH)]
 
 ImportStatus = Literal["full_text", "abstract_only", "not_found", "error"]
 
 
 class ImportPreviewRequest(BaseModel):
-    pmids: list[str] = Field(default_factory=list, max_length=MAX_PMIDS_PER_REQUEST)
+    pmids: list[BoundedPmidStr] = Field(default_factory=list, max_length=MAX_PMIDS_PER_REQUEST)
 
 
 class ImportPreviewItem(BaseModel):
@@ -27,7 +30,7 @@ class ImportPreviewResponse(BaseModel):
 
 
 class ImportRequest(BaseModel):
-    pmids: list[str] = Field(default_factory=list, max_length=MAX_PMIDS_PER_REQUEST)
+    pmids: list[BoundedPmidStr] = Field(default_factory=list, max_length=MAX_PMIDS_PER_REQUEST)
     include_abstract_only: bool = False
 
 

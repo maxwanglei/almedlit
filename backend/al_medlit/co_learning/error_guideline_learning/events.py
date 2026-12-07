@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from typing import cast
 
+from sqlalchemy import String, literal
 from sqlalchemy.orm import Session
 
 from al_medlit.annotation.models import AnnotationCorrection
@@ -10,6 +11,7 @@ from al_medlit.core.events import event_bus
 from al_medlit.lineage.models import CorpusSnapshot, CorpusSnapshotDocument
 from al_medlit.project.models import Project
 from al_medlit.workflow.models import DatasetItem, TaskVersion
+from al_medlit.workflow.services.holdout_queries import json_positive_int_str_member
 from al_medlit.workflow.services.holdouts import protected_dataset_item_ids
 from al_medlit.workspace.capability_service import effective_capabilities_for_workspace
 
@@ -58,7 +60,8 @@ def handle_annotation_correction_created(payload: dict) -> None:
                 return
             items = db.query(DatasetItem).filter(
                 DatasetItem.project_id == project.id,
-                DatasetItem.payload["document_id"].as_integer() == correction.document_id,
+                json_positive_int_str_member(db, DatasetItem.payload, "document_id")
+                == literal(str(correction.document_id), type_=String()),
             ).all()
             if items and any(
                 protected_dataset_item_ids(db, items, task_id)

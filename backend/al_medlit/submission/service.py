@@ -384,6 +384,8 @@ def list_submissions(
     annotator_id: str | None = None,
     kind: str | None = None,
     user: User | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[AnnotationSubmission]:
     if db.get(Project, project_id) is None:
         raise NotFoundError("Project not found")
@@ -417,7 +419,14 @@ def list_submissions(
                 ),
             )
         )
-    return query.order_by(AnnotationSubmission.created_at.desc()).all()
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 500)
+    return (
+        query.order_by(AnnotationSubmission.created_at.desc(), AnnotationSubmission.id.desc())
+        .offset(safe_offset)
+        .limit(safe_limit)
+        .all()
+    )
 
 
 def get_submission(db: Session, submission_id: int) -> AnnotationSubmission:

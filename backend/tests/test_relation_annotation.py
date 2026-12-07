@@ -1143,3 +1143,52 @@ def test_update_annotation_savepoint_raises_conflict_after_three_shifting_attemp
         db.query(User.display_name).filter(User.id == tester.id).scalar()
         == "OuterShiftIntact"
     )
+
+
+def test_list_annotations_and_corrections_support_bounded_pagination(client):
+    project = _create_project(client, "ann-corr-pagination")
+    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    spans = [(0, 9, "Ibuprofen"), (17, 33, "gastrointestinal"), (54, 62, "patients")]
+    for start, end, span in spans:
+        ann = _create_entity_annotation(
+            client,
+            project["id"],
+            document["id"],
+            label="Drug",
+            start_offset=start,
+            end_offset=end,
+            text_span=span,
+        )
+        corr = client.post(
+            "/api/annotations/corrections",
+            json={
+                "project_id": project["id"],
+                "document_id": document["id"],
+                "original_annotation_id": ann["id"],
+                "error_type": "boundary_error",
+            },
+        )
+        assert corr.status_code == 200, corr.text
+
+    for path in ("/api/annotations", "/api/annotations/corrections"):
+        page1 = client.get(path, params={"project_id": project["id"], "limit": 2, "offset": 0})
+        page2 = client.get(path, params={"project_id": project["id"], "limit": 2, "offset": 2})
+        assert page1.status_code == 200, page1.text
+        assert page2.status_code == 200, page2.text
+        assert len(page1.json()) == 2
+        assert len(page2.json()) == 1
+        assert {item["id"] for item in page1.json()}.isdisjoint(
+            {item["id"] for item in page2.json()}
+        )
+        assert (
+            client.get(path, params={"project_id": project["id"], "limit": 501}).status_code
+            == 422
+        )
+        assert (
+            client.get(path, params={"project_id": project["id"], "limit": 0}).status_code
+            == 422
+        )
+        assert (
+            client.get(path, params={"project_id": project["id"], "offset": -1}).status_code
+            == 422
+        )

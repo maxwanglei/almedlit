@@ -1248,3 +1248,43 @@ def test_reopen_personal_assignment_requires_enabled_task_and_active_versions(
         f"/api/projects/{project['id']}/assignments/{entity_assign['id']}/reopen"
     )
     assert resp.status_code == 409
+
+
+def test_list_submissions_supports_bounded_pagination(client):
+    project = client.post("/api/projects", json={"name": "sub-pagination"}).json()
+    doc = client.post(
+        "/api/documents",
+        json={"project_id": project["id"], "text": "Aspirin reduces fever."},
+    ).json()
+    for _ in range(3):
+        resp = client.post(
+            f"/api/projects/{project['id']}/documents/{doc['id']}/submissions",
+            json={"kind": "re_export"},
+        )
+        assert resp.status_code == 200, resp.text
+
+    page1 = client.get(
+        f"/api/projects/{project['id']}/submissions",
+        params={"limit": 2, "offset": 0},
+    )
+    page2 = client.get(
+        f"/api/projects/{project['id']}/submissions",
+        params={"limit": 2, "offset": 2},
+    )
+    assert page1.status_code == 200
+    assert page2.status_code == 200
+    assert len(page1.json()) == 2
+    assert len(page2.json()) == 1
+    assert {s["id"] for s in page1.json()}.isdisjoint({s["id"] for s in page2.json()})
+    assert (
+        client.get(
+            f"/api/projects/{project['id']}/submissions", params={"limit": 501}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            f"/api/projects/{project['id']}/submissions", params={"limit": 0}
+        ).status_code
+        == 422
+    )

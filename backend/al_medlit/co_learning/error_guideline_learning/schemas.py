@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ErrorPatternBase(BaseModel):
@@ -123,7 +123,18 @@ class MicroQuestionTemplateRead(MicroQuestionTemplateBase):
 class PatternToGuidelineRequest(BaseModel):
     manager_id: str | None = Field(default=None, max_length=120)
     use_llm: bool = False
-    rule_text_override: str | None = None
+    rule_text_override: str | None = Field(default=None, min_length=1, max_length=10_000)
+
+    @field_validator("rule_text_override")
+    @classmethod
+    def validate_rule_text_override(cls, value: str | None) -> str | None:
+        """Reject empty or whitespace-only overrides while normalizing padding."""
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("rule_text_override must not be blank")
+        return stripped
 
 
 class ApproveGuidelineAtomRequest(BaseModel):

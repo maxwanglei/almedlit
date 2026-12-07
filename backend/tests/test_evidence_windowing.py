@@ -192,3 +192,9 @@ def test_grouped_split_is_deterministic_and_never_splits_a_group():
     assert first == second
     assert first[1] == first[2]
     assert set(first.values()) == {"train", "validation", "test"}
+
+
+@pytest.mark.parametrize("overlap", [10, 11, 512])
+def test_window_builder_config_rejects_overlap_gte_max_tokens(overlap):
+    with pytest.raises(WindowBuildError, match="overlap_tokens"):
+        WindowBuilderConfig(max_tokens=10, overlap_tokens=overlap)

@@ -1016,3 +1016,133 @@ def test_compute_evidence_iaa_is_invariant_to_user_id_creation_order(db):
         assert getattr(report_ab.evidence_metrics.pairs[0], field) == getattr(
             report_ba.evidence_metrics.pairs[0], field
         )
+
+
+def test_compute_evidence_iaa_eager_loads_evidence_blocks_without_n_plus_one(db):
+    from sqlalchemy import event
+
+    from al_medlit.corpus import service as corpus_service
+    from al_medlit.corpus.schemas import DocumentCreate
+    from al_medlit.evidence.models import (
+        EvidenceBlockAnnotation,
+        EvidenceReviewCoverage,
+        EvidenceTarget,
+        EvidenceTargetVersion,
+    )
+
+    ws = workspace_service.ensure_default_workspace(db)
+    project = Project(
+        name="iaa-eager", annotation_schema={"labels": {}}, settings={}, workspace_id=ws.id
+    )
+    db.add(project)
+    db.flush()
+    task = ProjectTask(
+        project_id=project.id, annotation_type="evidence_block", display_name="Evidence"
+    )
+    db.add(task)
+    db.flush()
+    target = EvidenceTarget(
+        project_id=project.id, task_id=task.id, key="b", name="B", is_active=True
+    )
+    db.add(target)
+    db.flush()
+    tv = EvidenceTargetVersion(target_id=target.id, version_number=1, text="T")
+    db.add(tv)
+    db.flush()
+    guideline = GuidelineVersion(project_id=project.id, version_label="v1")
+    db.add(guideline)
+    db.flush()
+
+    doc = corpus_service.create_document(
+        db,
+        DocumentCreate(
+            project_id=project.id,
+            text=" ".join(f"Sentence {i}." for i in range(12)),
+        ),
+        commit=False,
+    )
+    db.flush()
+    sentences = doc.active_structure_version.sentences
+    users = [
+        User(username=f"eager-iaa-{i}", password_hash="pw", display_name=f"u{i}")
+        for i in range(3)
+    ]
+    db.add_all(users)
+    db.flush()
+    for user in users:
+        db.add(
+            TaskAssignment(
+                project_id=project.id,
+                task_id=task.id,
+                document_id=doc.id,
+                assignee_user_id=user.id,
+                annotator_id=user.username,
+                target_version_id=tv.id,
+                structure_version_id=doc.active_structure_version_id,
+                guideline_version_id=guideline.id,
+                assignment_scope_key=f"s-{user.id}",
+                status="submitted",
+            )
+        )
+        db.add(
+            EvidenceReviewCoverage(
+                project_id=project.id,
+                document_id=doc.id,
+                structure_version_id=doc.active_structure_version_id,
+                target_version_id=tv.id,
+                guideline_version_id=guideline.id,
+                reviewer_user_id=user.id,
+                start_sentence_id=sentences[0].id,
+                end_sentence_id=sentences[-1].id,
+                start_sentence_ordinal=0,
+                end_sentence_ordinal=len(sentences) - 1,
+            )
+        )
+        for idx in range(0, 10, 2):
+            ann = Annotation(
+                project_id=project.id,
+                document_id=doc.id,
+                annotation_type="evidence_block",
+                label="evidence_block",
+                start_offset=sentences[idx].start_offset,
+                end_offset=sentences[idx].end_offset,
+                source="human",
+                status="draft",
+                annotator_user_id=user.id,
+                annotator_id=user.username,
+                guideline_version_id=guideline.id,
+                structure_version_id=doc.active_structure_version_id,
+            )
+            ann.evidence_block = EvidenceBlockAnnotation(
+                structure_version_id=doc.active_structure_version_id,
+                target_version_id=tv.id,
+                start_sentence_id=sentences[idx].id,
+                end_sentence_id=sentences[idx].id,
+                start_sentence_ordinal=idx,
+                end_sentence_ordinal=idx,
+                labels=[],
+            )
+            db.add(ann)
+    db.commit()
+    db.expire_all()
+
+    statements: list[str] = []
+
+    def observe(_conn, _cursor, statement, _params, _ctx, _many):
+        statements.append(statement)
+
+    event.listen(db.get_bind(), "before_cursor_execute", observe)
+    try:
+        report = service.compute_iaa(
+            db,
+            project_id=project.id,
+            annotation_type="evidence_block",
+            document_id=doc.id,
+            target_version_id=tv.id,
+        )
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", observe)
+
+    assert report.status == "ok"
+    eb_queries = [s for s in statements if "FROM evidence_block_annotations" in s]
+    assert eb_queries == [], f"Unexpected lazy loads on evidence_block_annotations: {eb_queries}"

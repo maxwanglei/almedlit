@@ -97,6 +97,8 @@ def list_submissions(
     annotator_id: str | None = Query(None),
     kind: SubmissionKind | None = Query(None),
     scope: str | None = Query(None, pattern="^(mine|all)$"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -127,6 +129,8 @@ def list_submissions(
         annotator_id=annotator_id,
         kind=kind,
         user=current_user,
+        limit=limit,
+        offset=offset,
     )
 
 

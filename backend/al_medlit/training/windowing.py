@@ -126,6 +126,8 @@ class WindowBuilderConfig:
             raise WindowBuildError("max_tokens must be positive")
         if self.overlap_tokens < 0:
             raise WindowBuildError("overlap_tokens cannot be negative")
+        if self.overlap_tokens >= self.max_tokens:
+            raise WindowBuildError("overlap_tokens must be less than max_tokens")
         if self.reserved_special_tokens < 0:
             raise WindowBuildError("reserved_special_tokens cannot be negative")
         if not 0 <= self.prefer_boundary_min_fill <= 1:

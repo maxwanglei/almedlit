@@ -1,4 +1,7 @@
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
+
+from sqlalchemy.orm import Session, joinedload
 
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.corpus.models import Document, DocumentSentence
@@ -10,8 +13,73 @@ from al_medlit.training.windowing import (
     ReviewedInterval,
     TargetCondition,
     WindowBuilderConfig,
+    WindowBuildError,
     WindowSentenceInput,
 )
+
+_SQL_IN_BATCH_SIZE = 500
+
+
+def _chunked(values: Iterable[int], size: int = _SQL_IN_BATCH_SIZE) -> Iterable[list[int]]:
+    batch: list[int] = []
+    for value in values:
+        batch.append(value)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _load_by_ids(
+    db: Session,
+    model,
+    ids: Iterable[int],
+    *,
+    options: Sequence = (),
+) -> dict[int, object]:
+    unique_ids = sorted(set(ids))
+    if not unique_ids:
+        return {}
+    loaded: dict[int, object] = {}
+    for batch in _chunked(unique_ids):
+        query = db.query(model).filter(model.id.in_(batch))
+        if options:
+            query = query.options(*options)
+        for row in query.all():
+            loaded[row.id] = row
+    return loaded
+
+
+def _load_sentences_by_structure_version(
+    db: Session,
+    structure_version_ids: Iterable[int],
+) -> dict[int, list[DocumentSentence]]:
+    unique_ids = sorted(set(structure_version_ids))
+    if not unique_ids:
+        return {}
+    grouped: dict[int, list[DocumentSentence]] = defaultdict(list)
+    for batch in _chunked(unique_ids):
+        rows = (
+            db.query(DocumentSentence)
+            .filter(DocumentSentence.structure_version_id.in_(batch))
+            .options(
+                joinedload(DocumentSentence.paragraph),
+                joinedload(DocumentSentence.section),
+            )
+            .order_by(DocumentSentence.structure_version_id, DocumentSentence.ordinal)
+            .all()
+        )
+        for row in rows:
+            grouped[row.structure_version_id].append(row)
+    return grouped
+
+
+def _coerce_int_option(options: dict, key: str, default: int) -> int:
+    raw = options.get(key, default)
+    if isinstance(raw, bool):
+        raise ValidationError("Invalid training window options")
+    return int(raw)
 
 
 class EvidenceBlocksJSONLFormat:
@@ -27,9 +95,27 @@ class EvidenceBlocksJSONLFormat:
             document.document_id: document.split
             for document in annotation_set.corpus_snapshot.documents
         }
+        documents_by_id = _load_by_ids(
+            context.db,
+            Document,
+            (item.document_id for item in annotation_set.items),
+        )
+        target_versions_by_id = _load_by_ids(
+            context.db,
+            EvidenceTargetVersion,
+            (item.target_version_id for item in annotation_set.items),
+            options=(joinedload(EvidenceTargetVersion.target),),
+        )
         for item in annotation_set.items:
-            document = context.db.get(Document, item.document_id)
-            target_version = context.db.get(EvidenceTargetVersion, item.target_version_id)
+            document = documents_by_id.get(item.document_id)
+            target_version = target_versions_by_id.get(item.target_version_id)
+            if (
+                document is None
+                or target_version is None
+                or target_version.target is None
+                or item.document_id not in splits
+            ):
+                continue
             target = target_version.target
             yield {
                 "schema_version": "evidence-blocks-v1",
@@ -74,13 +160,15 @@ class TrainingWindowsJSONLFormat:
         options = context.options
         try:
             config = WindowBuilderConfig(
-                max_tokens=int(options.get("max_tokens", 4096)),
-                overlap_tokens=int(options.get("overlap_tokens", 512)),
-                reserved_special_tokens=int(options.get("reserved_special_tokens", 4)),
+                max_tokens=_coerce_int_option(options, "max_tokens", 4096),
+                overlap_tokens=_coerce_int_option(options, "overlap_tokens", 512),
+                reserved_special_tokens=_coerce_int_option(
+                    options, "reserved_special_tokens", 4
+                ),
                 target_conditioning=bool(options.get("target_conditioning", True)),
             )
-        except (ValueError, TypeError, OverflowError) as exc:
-            raise ValidationError("Invalid training window options") from exc
+        except (ValueError, TypeError, OverflowError, WindowBuildError) as exc:
+            raise ValidationError(f"Invalid training window options: {exc}") from exc
         # Export-time counts are deterministic estimates. The trainer invokes the
         # same builder with its exact pinned tokenizer before launching a job.
         builder = EvidenceBlockWindowBuilder(_whitespace_token_count, config)
@@ -88,26 +176,55 @@ class TrainingWindowsJSONLFormat:
         for item in annotation_set.items:
             blocks_by_scope[(item.document_id, item.target_version_id)].append(item)
         reviews_by_scope = defaultdict(list)
+        reviewed_doc_ids: set[int] = set()
         for region in annotation_set.reviewed_regions:
             reviews_by_scope[(region.document_id, region.target_version_id)].append(region)
+            reviewed_doc_ids.add(region.document_id)
 
-        for snapshot_document in annotation_set.corpus_snapshot.documents:
-            document = context.db.get(Document, snapshot_document.document_id)
-            sentences = (
-                context.db.query(DocumentSentence)
-                .filter(
-                    DocumentSentence.structure_version_id
-                    == snapshot_document.structure_version_id
-                )
-                .order_by(DocumentSentence.ordinal)
-                .all()
-            )
+        reviewed_snapshot_docs = [
+            snapshot_document
+            for snapshot_document in annotation_set.corpus_snapshot.documents
+            if snapshot_document.document_id in reviewed_doc_ids
+        ]
+        if not reviewed_snapshot_docs:
+            return
+
+        documents_by_id = _load_by_ids(
+            context.db,
+            Document,
+            (snapshot_document.document_id for snapshot_document in reviewed_snapshot_docs),
+        )
+        sentences_by_sv = _load_sentences_by_structure_version(
+            context.db,
+            (
+                snapshot_document.structure_version_id
+                for snapshot_document in reviewed_snapshot_docs
+            ),
+        )
+        target_versions_by_id = _load_by_ids(
+            context.db,
+            EvidenceTargetVersion,
+            annotation_set.target_version_ids,
+            options=(joinedload(EvidenceTargetVersion.target),),
+        )
+
+        for snapshot_document in reviewed_snapshot_docs:
+            document = documents_by_id.get(snapshot_document.document_id)
+            if document is None:
+                continue
+            sentences = sentences_by_sv.get(snapshot_document.structure_version_id, [])
             sentence_inputs = [
                 WindowSentenceInput(
                     id=sentence.id,
                     ordinal=sentence.ordinal,
-                    paragraph_ordinal=sentence.paragraph.ordinal,
-                    section_path=tuple(sentence.section.path or []),
+                    paragraph_ordinal=(
+                        sentence.paragraph.ordinal if sentence.paragraph is not None else 0
+                    ),
+                    section_path=(
+                        tuple(sentence.section.path or [])
+                        if sentence.section is not None
+                        else ()
+                    ),
                     text=document.text[sentence.start_offset : sentence.end_offset],
                     start_char=sentence.start_offset,
                     end_char=sentence.end_offset,
@@ -121,8 +238,12 @@ class TrainingWindowsJSONLFormat:
                     # assigned for every target. Do not emit all-IGNORE training
                     # windows for those unreviewed scopes.
                     continue
-                target_version = context.db.get(EvidenceTargetVersion, target_version_id)
-                if target_version.target.project_id != context.project_id:
+                target_version = target_versions_by_id.get(target_version_id)
+                if (
+                    target_version is None
+                    or target_version.target is None
+                    or target_version.target.project_id != context.project_id
+                ):
                     continue
                 result = builder.build(
                     document_id=document.id,

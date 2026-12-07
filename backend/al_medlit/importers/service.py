@@ -10,14 +10,16 @@ from dataclasses import dataclass
 
 import httpx
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_project_member, lock_project_member_for_mutation
-from al_medlit.core.exceptions import UnauthorizedError
+from al_medlit.core.database import begin_savepoint
+from al_medlit.core.exceptions import ConflictError, UnauthorizedError
 from al_medlit.corpus import service as corpus_service
 from al_medlit.corpus.models import Document
-from al_medlit.corpus.schemas import DocumentCreate
+from al_medlit.corpus.schemas import MAX_DOCUMENT_TITLE_LENGTH, DocumentCreate
 from al_medlit.importers import pubmed
 from al_medlit.importers.pubmed import JATSBody, PubMedMeta
 from al_medlit.importers.schemas import (
@@ -29,12 +31,12 @@ from al_medlit.project import service as project_service
 
 
 def normalize_pmids(pmids: list[str]) -> list[str]:
-    """Strip whitespace and ``PMID:`` prefixes, keep digit-only tokens, dedupe."""
+    """Strip whitespace and ``PMID:`` prefixes, keep bounded digit-only tokens, dedupe."""
     seen: set[str] = set()
     out: list[str] = []
     for raw in pmids:
-        token = raw.strip().removeprefix("PMID:").removeprefix("pmid:").strip()
-        if token and token.isascii() and token.isdigit() and token not in seen:
+        token = pubmed.normalize_pmid_token(raw)
+        if token is not None and token not in seen:
             seen.add(token)
             out.append(token)
     return out
@@ -193,16 +195,7 @@ def run_import(
     response = ImportResponse()
     for pmid in normalized:
         if pmid in existing:
-            document = existing[pmid]
-            response.skipped.append(
-                ImportOutcome(
-                    pmid=pmid,
-                    status="full_text" if document.source == "pmc" else "abstract_only",
-                    title=document.title or "",
-                    document_id=document.id,
-                    reason="Duplicate: already in this project; available to reuse",
-                )
-            )
+            _append_duplicate_skip(response, pmid=pmid, document=existing[pmid])
             continue
         meta = metadata.get(pmid)
         if meta is None:
@@ -211,15 +204,18 @@ def run_import(
             )
             continue
 
+        bounded_title = meta.title[:MAX_DOCUMENT_TITLE_LENGTH]
         pmcid = pmcids.get(pmid)
         body = fulltext.get(pmcid) if pmcid else None
 
         if body:
-            doc = _create_document(
+            _import_single_document(
                 db,
-                project_id,
-                pmid,
-                title=meta.title,
+                response,
+                project_id=project_id,
+                pmid=pmid,
+                outcome_status="full_text",
+                title=bounded_title,
                 text=body.text,
                 source="pmc",
                 metadata={
@@ -231,22 +227,16 @@ def run_import(
                 },
                 structure_source_metadata=body.structure_source,
             )
-            response.created.append(
-                ImportOutcome(
-                    pmid=pmid,
-                    status="full_text",
-                    title=meta.title,
-                    document_id=doc.id,
-                )
-            )
             continue
 
         if meta.abstract and include_abstract_only:
-            doc = _create_document(
+            _import_single_document(
                 db,
-                project_id,
-                pmid,
-                title=meta.title,
+                response,
+                project_id=project_id,
+                pmid=pmid,
+                outcome_status="abstract_only",
+                title=bounded_title,
                 text=meta.abstract,
                 source="pubmed_abstract",
                 metadata={
@@ -254,14 +244,6 @@ def run_import(
                     "journal": meta.journal,
                     "year": meta.year,
                 },
-            )
-            response.created.append(
-                ImportOutcome(
-                    pmid=pmid,
-                    status="abstract_only",
-                    title=meta.title,
-                    document_id=doc.id,
-                )
             )
             continue
 
@@ -272,8 +254,10 @@ def run_import(
         )
         response.skipped.append(
             ImportOutcome(
-                pmid=pmid, status="abstract_only" if meta.abstract else "error",
-                title=meta.title, reason=reason
+                pmid=pmid,
+                status="abstract_only" if meta.abstract else "error",
+                title=bounded_title,
+                reason=reason,
             )
         )
 
@@ -290,6 +274,78 @@ def run_import(
     return response
 
 
+def _append_duplicate_skip(
+    response: ImportResponse,
+    *,
+    pmid: str,
+    document: Document | None,
+    fallback_status: str = "abstract_only",
+    fallback_title: str = "",
+) -> None:
+    if document is not None:
+        status = "full_text" if document.source == "pmc" else "abstract_only"
+        title = document.title or ""
+        document_id = document.id
+    else:
+        status = fallback_status
+        title = fallback_title
+        document_id = None
+    response.skipped.append(
+        ImportOutcome(
+            pmid=pmid,
+            status=status,
+            title=title,
+            document_id=document_id,
+            reason="Duplicate: already in this project; available to reuse",
+        )
+    )
+
+
+def _import_single_document(
+    db: Session,
+    response: ImportResponse,
+    *,
+    project_id: int,
+    pmid: str,
+    outcome_status: str,
+    title: str,
+    text: str,
+    source: str,
+    metadata: dict,
+    structure_source_metadata: dict | None = None,
+) -> None:
+    try:
+        with begin_savepoint(db):
+            doc = _create_document(
+                db,
+                project_id,
+                pmid,
+                title=title,
+                text=text,
+                source=source,
+                metadata=metadata,
+                structure_source_metadata=structure_source_metadata,
+            )
+    except (ConflictError, IntegrityError):
+        winner = project_documents_by_pmid(db, project_id, [pmid]).get(pmid)
+        _append_duplicate_skip(
+            response,
+            pmid=pmid,
+            document=winner,
+            fallback_status=outcome_status,
+            fallback_title=title,
+        )
+        return
+    response.created.append(
+        ImportOutcome(
+            pmid=pmid,
+            status=outcome_status,
+            title=title,
+            document_id=doc.id,
+        )
+    )
+
+
 def _create_document(
     db: Session,
     project_id: int,
@@ -301,12 +357,13 @@ def _create_document(
     metadata: dict,
     structure_source_metadata: dict | None = None,
 ) -> Document:
+    bounded_title = title[:MAX_DOCUMENT_TITLE_LENGTH] if title else None
     return corpus_service.create_document(
         db,
         DocumentCreate(
             project_id=project_id,
             external_id=pmid,
-            title=title or None,
+            title=bounded_title,
             text=text,
             source=source,
             metadata_=metadata,

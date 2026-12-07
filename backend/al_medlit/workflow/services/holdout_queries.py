@@ -376,7 +376,8 @@ def _json_int_or_str_member(db: Session, root_col, *keys):
     )
 
 
-def _json_positive_int_str_member(db: Session, root_col, key: str):
+def json_positive_int_str_member(db: Session, root_col, key: str):
+    """Return the string form of a strictly positive JSON integer member, or NULL."""
     if db.get_bind().dialect.name == "postgresql":
         k = literal(key, type_=String())
         leaf = root_col.op("->", return_type=JSONType())(k)
@@ -410,6 +411,9 @@ def _json_positive_int_str_member(db: Session, root_col, key: str):
         ),
         else_=literal(None, type_=String()),
     )
+
+
+_json_positive_int_str_member = json_positive_int_str_member
 
 
 def _normalize_pmid_token_sql(expr):

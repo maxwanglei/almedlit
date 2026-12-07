@@ -73,11 +73,13 @@ def create_error_pattern(
 def list_error_patterns(
     project_id: int = Query(...),
     status: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     _enforce_project_access_and_capability(db, current_user, project_id)
-    return service.list_error_patterns(db, project_id, status)
+    return service.list_error_patterns(db, project_id, status, limit=limit, offset=offset)
 
 
 @router.post("/patterns/from-correction/{correction_id}", response_model=ErrorPatternRead)
@@ -141,11 +143,13 @@ def draft_guideline_atom(
 def list_guideline_atoms(
     project_id: int = Query(...),
     status: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     _enforce_project_access_and_capability(db, current_user, project_id)
-    return service.list_guideline_atoms(db, project_id, status)
+    return service.list_guideline_atoms(db, project_id, status, limit=limit, offset=offset)
 
 
 @router.post("/guideline-atoms/{atom_id}/approve", response_model=GuidelineAtomRead)
@@ -198,11 +202,13 @@ def create_training_action(
 @router.get("/training-actions", response_model=list[TrainingActionRead])
 def list_training_actions(
     project_id: int = Query(...),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     _enforce_project_access_and_capability(db, current_user, project_id)
-    return service.list_training_actions(db, project_id)
+    return service.list_training_actions(db, project_id, limit=limit, offset=offset)
 
 
 @router.post("/micro-question-templates", response_model=MicroQuestionTemplateRead)
@@ -256,9 +262,11 @@ def create_micro_question_template(
 @router.get("/micro-question-templates", response_model=list[MicroQuestionTemplateRead])
 def list_micro_question_templates(
     project_id: int | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if project_id is not None:
         _enforce_project_access_and_capability(db, current_user, project_id)
-    return service.list_micro_question_templates(db, project_id)
+    return service.list_micro_question_templates(db, project_id, limit=limit, offset=offset)
