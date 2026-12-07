@@ -74,6 +74,13 @@ from al_medlit.training.runner import (
     _resolve_torch_device,
     sha256_file,
 )
+from al_medlit.training.windowing import (
+    EvidenceBlockWindowBuilder,
+    TargetCondition,
+    WindowBuilderConfig,
+    WindowBuildError,
+    WindowSentenceInput,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +182,192 @@ class _ParsedRemoteWindow:
     end_sentence_ordinal: int
     token_count: int
     logits: dict[int, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _DetachedLocalSentence:
+    id: int
+    ordinal: int
+    paragraph_ordinal: int
+    section_path: tuple[str, ...]
+    text: str
+    start_char: int
+    end_char: int
+
+
+@dataclass(frozen=True, slots=True)
+class _DetachedLocalTarget:
+    id: int
+    key: str
+    name: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalWindowSpec:
+    stable_key: str
+    document_id: int
+    structure_version_id: int
+    target_version_id: int
+    start_sentence_ordinal: int
+    end_sentence_ordinal: int
+    token_count: int
+
+
+def _preload_local_inference_inputs(
+    db: Session,
+    run: InferenceRun,
+) -> tuple[
+    tuple[tuple[int, int], ...],
+    dict[int, tuple[_DetachedLocalSentence, ...]],
+    tuple[_DetachedLocalTarget, ...],
+    tuple[_LocalWindowSpec, ...],
+]:
+    snapshot_docs = tuple(
+        (item.document_id, item.structure_version_id)
+        for item in run.corpus_snapshot.documents
+    )
+    sentences_by_sv_id: dict[int, tuple[_DetachedLocalSentence, ...]] = {}
+    for document_id, structure_version_id in snapshot_docs:
+        if structure_version_id in sentences_by_sv_id:
+            continue
+        document = db.get(Document, document_id)
+        sentence_models = (
+            db.query(DocumentSentence)
+            .options(
+                joinedload(DocumentSentence.paragraph),
+                joinedload(DocumentSentence.section),
+            )
+            .filter(DocumentSentence.structure_version_id == structure_version_id)
+            .order_by(DocumentSentence.ordinal)
+            .all()
+        )
+        sentences_by_sv_id[structure_version_id] = tuple(
+            _DetachedLocalSentence(
+                id=sentence.id,
+                ordinal=sentence.ordinal,
+                paragraph_ordinal=sentence.paragraph.ordinal,
+                section_path=tuple(sentence.section.path or ()),
+                text=document.text[sentence.start_offset : sentence.end_offset],
+                start_char=sentence.start_offset,
+                end_char=sentence.end_offset,
+            )
+            for sentence in sentence_models
+        )
+
+    targets: list[_DetachedLocalTarget] = []
+    for target_id in run.target_version_ids:
+        target_version = db.get(EvidenceTargetVersion, target_id)
+        targets.append(
+            _DetachedLocalTarget(
+                id=target_version.id,
+                key=target_version.target.key,
+                name=target_version.target.name,
+                text=target_version.text,
+            )
+        )
+
+    existing_windows = tuple(
+        _LocalWindowSpec(
+            stable_key=window.stable_key,
+            document_id=window.document_id,
+            structure_version_id=window.structure_version_id,
+            target_version_id=window.target_version_id,
+            start_sentence_ordinal=window.start_sentence_ordinal,
+            end_sentence_ordinal=window.end_sentence_ordinal,
+            token_count=window.token_count,
+        )
+        for window in run.windows
+    )
+    return snapshot_docs, sentences_by_sv_id, tuple(targets), existing_windows
+
+
+def _build_detached_local_windows(
+    *,
+    snapshot_docs: tuple[tuple[int, int], ...],
+    sentences_by_sv_id: dict[int, tuple[_DetachedLocalSentence, ...]],
+    targets: tuple[_DetachedLocalTarget, ...],
+    existing_windows: tuple[_LocalWindowSpec, ...],
+    window_config: dict,
+    token_counter,
+    max_tokens: int,
+    reserved_special_tokens: int,
+    target_conditioning: bool,
+    marker_tokenizer=None,
+) -> list[_LocalWindowSpec]:
+    config = WindowBuilderConfig(
+        max_tokens=max_tokens,
+        overlap_tokens=window_config["overlap_tokens"],
+        target_conditioning=target_conditioning,
+        require_reviewed_gold=False,
+        reject_oversized_sentences=True,
+        reserved_special_tokens=reserved_special_tokens,
+    )
+    builder = EvidenceBlockWindowBuilder(token_counter, config)
+    existing_keys = {window.stable_key for window in existing_windows}
+    built_windows = list(existing_windows)
+
+    for document_id, structure_version_id in snapshot_docs:
+        sentences = sentences_by_sv_id[structure_version_id]
+        sentence_inputs = [
+            WindowSentenceInput(
+                id=sentence.id,
+                ordinal=sentence.ordinal,
+                paragraph_ordinal=sentence.paragraph_ordinal,
+                section_path=sentence.section_path,
+                text=sentence.text,
+                start_char=sentence.start_char,
+                end_char=sentence.end_char,
+                token_count=(
+                    1 + len(marker_tokenizer.encode(sentence.text, add_special_tokens=False))
+                    if marker_tokenizer is not None
+                    else None
+                ),
+            )
+            for sentence in sentences
+        ]
+        for target in targets:
+            target_token_count = (
+                (
+                    1 + len(marker_tokenizer.encode(target.text, add_special_tokens=False))
+                    if target_conditioning
+                    else 0
+                )
+                if marker_tokenizer is not None
+                else None
+            )
+            try:
+                result = builder.build(
+                    document_id=document_id,
+                    structure_version_id=structure_version_id,
+                    target=TargetCondition(
+                        id=target.id,
+                        key=target.key,
+                        name=target.name,
+                        text=target.text,
+                    ),
+                    sentences=sentence_inputs,
+                    target_token_count=target_token_count,
+                )
+            except WindowBuildError as exc:
+                raise ValidationError(str(exc)) from exc
+            for window in result.windows:
+                if window.id in existing_keys:
+                    continue
+                built_windows.append(
+                    _LocalWindowSpec(
+                        stable_key=window.id,
+                        document_id=document_id,
+                        structure_version_id=structure_version_id,
+                        target_version_id=target.id,
+                        start_sentence_ordinal=window.start_sentence_ordinal,
+                        end_sentence_ordinal=window.end_sentence_ordinal,
+                        token_count=window.token_count,
+                    )
+                )
+                existing_keys.add(window.id)
+
+    return built_windows
 
 
 def _extract_package_spec(package) -> _PackageSpec:
@@ -458,7 +651,10 @@ def _execute_claimed_local_inference(
         run.checkpoint,
         include_base_model=True,
     )
-    # End any read transaction before downloading checkpoints/base models from S3.
+    snapshot_docs, sentences_by_sv_id, targets, existing_windows = (
+        _preload_local_inference_inputs(db, run)
+    )
+    # End all read transactions before S3 downloads, windowing, inference, and decoding.
     db.rollback()
 
     synthetic_mode = bool(checkpoint_spec.manifest.get("synthetic_mode"))
@@ -615,14 +811,17 @@ def _execute_claimed_local_inference(
                 len(predictor.tokenizer.encode(text, add_special_tokens=False)),
             )
 
-    windows = service.materialize_inference_windows(
-        db,
-        run_id=run_id,
+    window_specs = _build_detached_local_windows(
+        snapshot_docs=snapshot_docs,
+        sentences_by_sv_id=sentences_by_sv_id,
+        targets=targets,
+        existing_windows=existing_windows,
+        window_config=window_config,
         token_counter=token_counter,
         max_tokens=(
             min(int(window_config["max_tokens"]), predictor.config.max_length)
             if marker_tokenizer is not None
-            else None
+            else int(window_config["max_tokens"])
         ),
         reserved_special_tokens=(
             (3 if predictor.config.target_conditioning else 2)
@@ -630,32 +829,33 @@ def _execute_claimed_local_inference(
             else 4
         ),
         target_conditioning=(
-            predictor.config.target_conditioning if marker_tokenizer is not None else None
+            predictor.config.target_conditioning
+            if marker_tokenizer is not None
+            else checkpoint_spec.training_mode == "conditioned"
         ),
         marker_tokenizer=marker_tokenizer,
-        commit=False,
-        persist=False,
     )
 
-    windows_by_scope: dict[tuple[int, int, int], list[InferenceWindow]] = defaultdict(list)
-    for window in windows:
+    targets_by_id = {target.id: target for target in targets}
+    windows_by_scope: dict[tuple[int, int, int], list[_LocalWindowSpec]] = defaultdict(list)
+    for window in window_specs:
         windows_by_scope[
             (window.document_id, window.structure_version_id, window.target_version_id)
         ].append(window)
 
+    conventional_threshold = (
+        predictor.config.sentence_score_threshold
+        if conventional and not synthetic_mode and predictor.produces_sentence_scores
+        else None
+    )
     decoded_by_scope = {}
     diagnostics_scopes = []
     for (document_id, structure_version_id, target_version_id), scope_windows in sorted(
         windows_by_scope.items()
     ):
-        sentences = (
-            db.query(DocumentSentence)
-            .filter(DocumentSentence.structure_version_id == structure_version_id)
-            .order_by(DocumentSentence.ordinal)
-            .all()
-        )
+        sentences = sentences_by_sv_id[structure_version_id]
         window_logits = []
-        target_version = db.get(EvidenceTargetVersion, target_version_id)
+        target = targets_by_id[target_version_id]
         doc_conventional_probabilities: dict[int, tuple[float, float, float]] = {}
         if conventional and not synthetic_mode:
             from al_medlit.training.model_types.evidence_conventional.model import (
@@ -664,19 +864,14 @@ def _execute_claimed_local_inference(
 
             values = predict_window(
                 predictor,
-                target_text=target_version.text,
-                sentences=[
-                    sentence.structure_version.document.text[
-                        sentence.start_offset : sentence.end_offset
-                    ]
-                    for sentence in sentences
-                ],
+                target_text=target.text,
+                sentences=[sentence.text for sentence in sentences],
                 sentence_ordinals=[sentence.ordinal for sentence in sentences],
             )
             if predictor.produces_sentence_scores:
                 probabilities = sentence_score_probabilities(
                     values,
-                    threshold=predictor.config.sentence_score_threshold,
+                    threshold=conventional_threshold,
                     sentence_ordinals=[sentence.ordinal for sentence in sentences],
                 )
             else:
@@ -716,11 +911,9 @@ def _execute_claimed_local_inference(
                     EvidenceTextDocument(
                         document_id=str(document_id),
                         target_id=target_version_id,
-                        target_text=target_version.text,
+                        target_text=target.text,
                         sentences=tuple(
-                            sentence.structure_version.document.text[
-                                sentence.start_offset : sentence.end_offset
-                            ]
+                            sentence.text
                             for sentence in selected_sentences[offset : offset + chunk_size]
                         ),
                         sentence_ordinals=tuple(
@@ -752,13 +945,11 @@ def _execute_claimed_local_inference(
 
                 row = {
                     "document_id": str(document_id),
-                    "target": {"id": target_version_id, "text": target_version.text},
+                    "target": {"id": target_version_id, "text": target.text},
                     "sentences": [
                         {
                             "ordinal": sentence.ordinal,
-                            "text": sentence.structure_version.document.text[
-                                sentence.start_offset : sentence.end_offset
-                            ],
+                            "text": sentence.text,
                         }
                         for sentence in selected_sentences
                     ],
@@ -802,13 +993,8 @@ def _execute_claimed_local_inference(
 
                 encoded = encode_sentence_markers(
                     predictor.tokenizer,
-                    target_text=target_version.text,
-                    sentences=[
-                        sentence.structure_version.document.text[
-                            sentence.start_offset : sentence.end_offset
-                        ]
-                        for sentence in selected_sentences
-                    ],
+                    target_text=target.text,
+                    sentences=[sentence.text for sentence in selected_sentences],
                     target_marker_token=predictor.config.target_marker_token,
                     sentence_marker_token=predictor.config.sentence_marker_token,
                     target_conditioning=predictor.config.target_conditioning,
@@ -842,9 +1028,9 @@ def _execute_claimed_local_inference(
                 SentenceDecodingInput(
                     id=sentence.id,
                     ordinal=sentence.ordinal,
-                    start_char=sentence.start_offset,
-                    end_char=sentence.end_offset,
-                    section_path=tuple(sentence.section.path or []),
+                    start_char=sentence.start_char,
+                    end_char=sentence.end_char,
+                    section_path=sentence.section_path,
                 )
                 for sentence in sentences
             ],
@@ -853,11 +1039,7 @@ def _execute_claimed_local_inference(
                 block_threshold=float(decoder_config["block_threshold"]),
                 allow_cross_section=bool(decoder_config["allow_cross_section"]),
                 merge_adjacent=bool(decoder_config["merge_adjacent"]),
-                sentence_score_threshold=(
-                    predictor.config.sentence_score_threshold
-                    if conventional and not synthetic_mode and predictor.produces_sentence_scores
-                    else None
-                ),
+                sentence_score_threshold=conventional_threshold,
             ),
         )
         decoded_by_scope[(document_id, structure_version_id, target_version_id)] = (
@@ -883,18 +1065,6 @@ def _execute_claimed_local_inference(
             }
         )
 
-    window_specs = [
-        (
-            window.stable_key,
-            window.document_id,
-            window.structure_version_id,
-            window.target_version_id,
-            window.start_sentence_ordinal,
-            window.end_sentence_ordinal,
-            window.token_count,
-        )
-        for window in windows
-    ]
     diagnostics_payload = {
         "schema_version": "inference-diagnostics-v1",
         "synthetic_mode": synthetic_mode,
@@ -905,8 +1075,6 @@ def _execute_claimed_local_inference(
         "score_kind": score_kind,
         "scopes": diagnostics_scopes,
     }
-    # End any read transaction before uploading diagnostics to object storage.
-    db.rollback()
 
     stored_diagnostics = None
     if existing_diagnostics_artifact_id is None:
@@ -931,30 +1099,22 @@ def _execute_claimed_local_inference(
 
     windows_by_key = {window.stable_key: window for window in run.windows}
     new_windows: list[InferenceWindow] = []
-    for (
-        stable_key,
-        doc_id,
-        sv_id,
-        tv_id,
-        start_ord,
-        end_ord,
-        tok_count,
-    ) in window_specs:
-        if stable_key in windows_by_key:
+    for window_spec in window_specs:
+        if window_spec.stable_key in windows_by_key:
             continue
         model = InferenceWindow(
             run_id=run.id,
-            document_id=doc_id,
-            structure_version_id=sv_id,
-            target_version_id=tv_id,
-            stable_key=stable_key,
-            start_sentence_ordinal=start_ord,
-            end_sentence_ordinal=end_ord,
-            token_count=tok_count,
+            document_id=window_spec.document_id,
+            structure_version_id=window_spec.structure_version_id,
+            target_version_id=window_spec.target_version_id,
+            stable_key=window_spec.stable_key,
+            start_sentence_ordinal=window_spec.start_sentence_ordinal,
+            end_sentence_ordinal=window_spec.end_sentence_ordinal,
+            token_count=window_spec.token_count,
             status="pending",
         )
         new_windows.append(model)
-        windows_by_key[stable_key] = model
+        windows_by_key[window_spec.stable_key] = model
     if new_windows:
         db.add_all(new_windows)
     db.flush()

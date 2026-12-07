@@ -634,6 +634,8 @@ def test_execute_local_inference_holds_no_locks_during_io_and_orders_project_bef
 ):
     import zipfile
 
+    from al_medlit.training.windowing import EvidenceBlockWindowBuilder
+
     archive = tmp_path / "checkpoint.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("checkpoint/model.json", "{}")
@@ -654,6 +656,10 @@ def test_execute_local_inference_holds_no_locks_during_io_and_orders_project_bef
     try:
         orig_download = object_storage.download_file
         orig_put_stream = object_storage.put_stream
+        orig_window_build = EvidenceBlockWindowBuilder.build
+        orig_synthetic_logits = execution.synthetic_logits
+        orig_aggregate = execution.aggregate_window_logits
+        orig_decode = execution.decode_evidence_blocks
         stages: list[str] = []
 
         def checked_download(*args, **kwargs):
@@ -661,12 +667,37 @@ def test_execute_local_inference_holds_no_locks_during_io_and_orders_project_bef
             observer.assert_no_locks_or_open_tx("local storage.download_file")
             return orig_download(*args, **kwargs)
 
+        def checked_window_build(self, *args, **kwargs):
+            stages.append("window_build")
+            observer.assert_no_locks_or_open_tx("local window_build")
+            return orig_window_build(self, *args, **kwargs)
+
+        def checked_synthetic_logits(*args, **kwargs):
+            if "model_inference" not in stages:
+                stages.append("model_inference")
+            observer.assert_no_locks_or_open_tx("local model_inference")
+            return orig_synthetic_logits(*args, **kwargs)
+
+        def checked_aggregate(*args, **kwargs):
+            stages.append("aggregate")
+            observer.assert_no_locks_or_open_tx("local aggregate_window_logits")
+            return orig_aggregate(*args, **kwargs)
+
+        def checked_decode(*args, **kwargs):
+            stages.append("decode")
+            observer.assert_no_locks_or_open_tx("local decode_evidence_blocks")
+            return orig_decode(*args, **kwargs)
+
         def checked_put_stream(*args, **kwargs):
             stages.append("put_stream")
             observer.assert_no_locks_or_open_tx("local storage.put_stream")
             return orig_put_stream(*args, **kwargs)
 
         monkeypatch.setattr(object_storage, "download_file", checked_download)
+        monkeypatch.setattr(EvidenceBlockWindowBuilder, "build", checked_window_build)
+        monkeypatch.setattr(execution, "synthetic_logits", checked_synthetic_logits)
+        monkeypatch.setattr(execution, "aggregate_window_logits", checked_aggregate)
+        monkeypatch.setattr(execution, "decode_evidence_blocks", checked_decode)
         monkeypatch.setattr(object_storage, "put_stream", checked_put_stream)
 
         run = execution.execute_local_inference(
@@ -676,7 +707,14 @@ def test_execute_local_inference_holds_no_locks_during_io_and_orders_project_bef
             work_root=tmp_path / "work",
         )
         assert run.status == "succeeded"
-        assert stages == ["download_file", "put_stream"]
+        assert stages == [
+            "download_file",
+            "window_build",
+            "model_inference",
+            "aggregate",
+            "decode",
+            "put_stream",
+        ]
         assert any(
             "projects" in seq and "inference_runs" in seq
             for seq in observer.tx_sequences
