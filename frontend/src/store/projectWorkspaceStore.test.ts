@@ -299,4 +299,141 @@ describe("project workspace store", () => {
     ]);
     expect(useProjectWorkspaceStore.getState().selectedDocumentId).toBe(20);
   });
+
+  it("clears previous project state when loadProjects changes selectedProjectId (fetched and cached)", async () => {
+    useProjectWorkspaceStore.setState({
+      projects: [project(1, "First"), project(2, "Second")],
+      documents: [documentItem(10, 1)],
+      assignments: [assignment(100, 1, 10)],
+      projectProgress: progress(1),
+      selectedProjectId: 1,
+      selectedDocumentId: 10,
+      projectsLoaded: true,
+      dataLoadedProjectId: 1,
+      dataLoadedScope: "mine",
+      busy: true,
+    });
+
+    await expect(
+      useProjectWorkspaceStore.getState().loadProjects(2, false, 1),
+    ).resolves.toBe(2);
+
+    expect(useProjectWorkspaceStore.getState()).toMatchObject({
+      selectedProjectId: 2,
+      documents: [],
+      assignments: [],
+      projectProgress: null,
+      selectedDocumentId: null,
+      dataLoadedProjectId: null,
+      dataLoadedScope: null,
+      busy: false,
+    });
+
+    useProjectWorkspaceStore.setState({
+      documents: [documentItem(20, 2)],
+      assignments: [assignment(200, 2, 20)],
+      projectProgress: progress(2),
+      selectedProjectId: 2,
+      selectedDocumentId: 20,
+      dataLoadedProjectId: 2,
+      dataLoadedScope: "all",
+      busy: true,
+    });
+    vi.mocked(listProjects).mockResolvedValueOnce([]);
+
+    await expect(
+      useProjectWorkspaceStore.getState().loadProjects(undefined, true, 1),
+    ).resolves.toBeNull();
+
+    expect(useProjectWorkspaceStore.getState()).toMatchObject({
+      projects: [],
+      selectedProjectId: null,
+      documents: [],
+      assignments: [],
+      projectProgress: null,
+      selectedDocumentId: null,
+      dataLoadedProjectId: null,
+      dataLoadedScope: null,
+      busy: false,
+    });
+  });
+
+  it("preserves project data when loadProjects keeps the same selectedProjectId", async () => {
+    useProjectWorkspaceStore.setState({
+      projects: [project(1, "First"), project(2, "Second")],
+      documents: [documentItem(10, 1)],
+      assignments: [assignment(100, 1, 10)],
+      projectProgress: progress(1),
+      selectedProjectId: 1,
+      selectedDocumentId: 10,
+      projectsLoaded: true,
+      dataLoadedProjectId: 1,
+      dataLoadedScope: "mine",
+    });
+
+    await expect(
+      useProjectWorkspaceStore.getState().loadProjects(1, false, 1),
+    ).resolves.toBe(1);
+
+    expect(useProjectWorkspaceStore.getState()).toMatchObject({
+      selectedProjectId: 1,
+      documents: [documentItem(10, 1)],
+      assignments: [assignment(100, 1, 10)],
+      selectedDocumentId: 10,
+      dataLoadedProjectId: 1,
+    });
+  });
+
+  it("invalidates in-flight project data and protects busy when loadProjects switches projects", async () => {
+    const project1Documents = deferred<Document[]>();
+    const project1Assignments = deferred<TaskAssignment[]>();
+    const project1Progress = deferred<ProjectProgress>();
+    const project2Documents = deferred<Document[]>();
+    const project2Assignments = deferred<TaskAssignment[]>();
+    const project2Progress = deferred<ProjectProgress>();
+
+    vi.mocked(listDocumentSummaries).mockImplementation((projectId) =>
+      projectId === 1 ? project1Documents.promise : project2Documents.promise,
+    );
+    vi.mocked(listTaskAssignments).mockImplementation((projectId) =>
+      projectId === 1 ? project1Assignments.promise : project2Assignments.promise,
+    );
+    vi.mocked(getProjectProgress).mockImplementation((projectId) =>
+      projectId === 1 ? project1Progress.promise : project2Progress.promise,
+    );
+    vi.mocked(listProjects).mockResolvedValueOnce([project(2, "Second")]);
+
+    useProjectWorkspaceStore.getState().setSelectedProjectId(1);
+    const load1 = useProjectWorkspaceStore.getState().loadProjectData(1, true, "mine");
+
+    await expect(
+      useProjectWorkspaceStore.getState().loadProjects(undefined, true, 1),
+    ).resolves.toBe(2);
+    expect(useProjectWorkspaceStore.getState().busy).toBe(false);
+
+    const load2 = useProjectWorkspaceStore.getState().loadProjectData(2, true, "mine");
+    expect(useProjectWorkspaceStore.getState().busy).toBe(true);
+
+    project1Documents.reject(new Error("Stale project 1 failure"));
+    project1Assignments.reject(new Error("Stale project 1 failure"));
+    project1Progress.reject(new Error("Stale project 1 failure"));
+    await expect(load1).resolves.toBeNull();
+
+    expect(useProjectWorkspaceStore.getState().busy).toBe(true);
+    expect(useProjectWorkspaceStore.getState().error).toBeNull();
+
+    project2Documents.resolve([documentItem(20, 2)]);
+    project2Assignments.resolve([assignment(200, 2, 20)]);
+    project2Progress.resolve(progress(2));
+    await expect(load2).resolves.toBe(20);
+
+    expect(useProjectWorkspaceStore.getState()).toMatchObject({
+      selectedProjectId: 2,
+      selectedDocumentId: 20,
+      documents: [documentItem(20, 2)],
+      dataLoadedProjectId: 2,
+      busy: false,
+      error: null,
+    });
+  });
 });

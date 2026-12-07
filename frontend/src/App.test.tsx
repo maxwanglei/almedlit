@@ -134,12 +134,24 @@ vi.mock("@/pages/LoginPage", () => ({
   ),
 }));
 vi.mock("@/pages/AcceptInvitePage", () => ({
-  default: ({ token, signedIn }: { token: string; signedIn: boolean }) => (
+  default: ({
+    token,
+    signedIn,
+    onAccepted,
+  }: {
+    token: string;
+    signedIn: boolean;
+    onAccepted: (workspaceId: number) => void;
+  }) => (
     <main
       aria-label="Mock invite acceptance"
       data-token={token}
       data-signed-in={String(signedIn)}
-    />
+    >
+      <button type="button" onClick={() => onAccepted(20)}>
+        Complete mock invite
+      </button>
+    </main>
   ),
 }));
 vi.mock("@/pages/AccountActionPage", () => ({
@@ -1798,5 +1810,170 @@ describe("App workspace selection", () => {
     const page = await screen.findByLabelText("Mock account action");
     expect(page.getAttribute("data-token")).toBe("reset-token");
     expect(window.location.pathname).toBe("/account-actions/reset-token");
+  });
+
+  it.each([
+    { path: "/admin/unknown", isSuperuser: false },
+    { path: "/admin/users/extra", isSuperuser: false },
+    { path: "/admin/unknown", isSuperuser: true },
+  ])("renders 404 instead of SystemAdministration at $path (isSuperuser=$isSuperuser)", async ({ path, isSuperuser }) => {
+    window.history.replaceState(null, "", path);
+    mocks.getMe.mockResolvedValue({
+      ...me,
+      user: { ...me.user, is_superuser: isSuperuser },
+      memberships: [
+        {
+          workspace_id: 10,
+          workspace_name: "Personal",
+          workspace_kind: "individual",
+          role: "admin",
+        },
+      ],
+    });
+
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Page not found" }),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Mock system administration")).toBeNull();
+    expect(document.title).toBe("Page not found | AL-MedLit");
+    if (!isSuperuser) {
+      expect(
+        screen.queryByRole("link", { name: "Open Administration" }),
+      ).toBeNull();
+    }
+  });
+
+  it("blocks legacy /projects/:id/train for users lacking Training access", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/projects/81/train?status=running#runs",
+    );
+    Object.assign(mocks.projectState, {
+      selectedProjectId: null,
+      projects: [{
+        id: 81,
+        name: "Annotation study",
+        description: null,
+        annotation_schema: [],
+        annotation_validation_mode: "relaxed",
+        tasks: [],
+        settings: {},
+        workspace_id: 20,
+      }],
+    });
+    mocks.getMe.mockResolvedValue({
+      ...me,
+      memberships: [
+        {
+          workspace_id: 20,
+          workspace_name: "Annotation team",
+          workspace_kind: "team",
+          role: "annotator",
+        },
+      ],
+    });
+
+    render(<App />);
+
+    await screen.findByLabelText("Mock annotator workspace");
+    expect(screen.queryByLabelText("Mock training workspace")).toBeNull();
+    expect(window.location.pathname).toBe("/my-work");
+    expect(window.location.search).toBe("?status=running");
+    expect(window.location.hash).toBe("#runs");
+    expect(mocks.projectState.setSelectedProjectId).not.toHaveBeenCalledWith(81);
+    expect(
+      screen.queryByText("Training is now an independent workspace. Training loaded."),
+    ).toBeNull();
+    expect(
+      screen.getByText(
+        "That destination is unavailable in this workspace. Your default workspace loaded.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("redirects legacy /projects/:id/train for trainers with Training capability", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/projects/81/train?status=running#runs",
+    );
+    mocks.getMe.mockResolvedValue({
+      ...me,
+      memberships: [
+        {
+          workspace_id: 40,
+          workspace_name: "Training team",
+          workspace_kind: "team",
+          role: "trainer",
+        },
+      ],
+    });
+    mocks.getWorkspaceCapabilities.mockResolvedValue({
+      workspace_id: 40,
+      preset: "annotate_train",
+      overrides: [],
+      effective: ["annotation", "training"],
+      blocked: {},
+    });
+
+    render(<App />);
+
+    await screen.findByLabelText("Mock training workspace");
+    expect(window.location.pathname).toBe("/training");
+    expect(window.location.search).toBe("?status=running&projectId=81");
+    expect(window.location.hash).toBe("#runs");
+  });
+
+  it("resets workspace state and invalidates stale membership refreshes on signed-in invite acceptance", async () => {
+    window.history.replaceState(null, "", "/my-work");
+    render(<App />);
+    await screen.findByLabelText("Mock annotator workspace");
+    expect((screen.getByLabelText("Workspace") as HTMLSelectElement).value).toBe("10");
+
+    act(() => {
+      window.history.pushState(null, "", "/invites/team-invite");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    const invitation = await screen.findByLabelText("Mock invite acceptance");
+    expect(invitation.getAttribute("data-signed-in")).toBe("true");
+
+    let resolveStaleRefresh!: (value: typeof me) => void;
+    const staleRefresh = new Promise<typeof me>((resolve) => {
+      resolveStaleRefresh = resolve;
+    });
+    mocks.getMe.mockClear();
+    mocks.projectState.reset.mockClear();
+    mocks.evidenceState.reset.mockClear();
+    mocks.projectState.setError.mockClear();
+    mocks.getMe
+      .mockImplementationOnce(() => staleRefresh)
+      .mockResolvedValueOnce(me);
+
+    act(() => {
+      publishMembershipChange();
+      fireEvent.click(screen.getByRole("button", { name: "Complete mock invite" }));
+    });
+
+    await screen.findByLabelText("Mock annotator workspace");
+    expect((screen.getByLabelText("Workspace") as HTMLSelectElement).value).toBe("20");
+    expect(mocks.projectState.reset).toHaveBeenCalledTimes(1);
+    expect(mocks.evidenceState.reset).toHaveBeenCalledTimes(1);
+    expect(mocks.getWorkspaceCapabilities).toHaveBeenLastCalledWith(20);
+
+    await act(async () => {
+      resolveStaleRefresh({
+        ...me,
+        memberships: [me.memberships[0]],
+      });
+      await staleRefresh;
+    });
+
+    expect((screen.getByLabelText("Workspace") as HTMLSelectElement).value).toBe("20");
+    expect(
+      mocks.projectState.setError.mock.calls.filter(([message]) => message !== null),
+    ).toEqual([]);
   });
 });

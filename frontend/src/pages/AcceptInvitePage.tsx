@@ -66,11 +66,18 @@ export default function AcceptInvitePage({
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const actionInFlightRef = useRef(false);
+  const activeTokenRef = useRef(token);
+  activeTokenRef.current = token;
 
   useEffect(() => {
     let cancelled = false;
+    actionInFlightRef.current = false;
+    setBusy(false);
     setLoading(true);
+    setPreview(null);
     setPreviewError(null);
+    setError(null);
 
     async function loadPreview(): Promise<void> {
       try {
@@ -99,22 +106,44 @@ export default function AcceptInvitePage({
     };
   }, [token]);
 
-  async function handleConfirm(): Promise<void> {
+  async function runTokenAction(
+    action: (requestToken: string) => Promise<void>,
+    formatError: (caught: unknown) => string,
+  ): Promise<void> {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    const requestToken = token;
     setBusy(true);
     setError(null);
     try {
-      // The shared request helper authenticates with the HttpOnly session cookie.
-      const accepted = await acceptInvite(token);
-      onAccepted(accepted.workspace_id);
+      await action(requestToken);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not accept the invite");
+      if (activeTokenRef.current === requestToken) {
+        setError(formatError(caught));
+      }
     } finally {
-      setBusy(false);
+      if (activeTokenRef.current === requestToken) {
+        actionInFlightRef.current = false;
+        setBusy(false);
+      }
     }
+  }
+
+  async function handleConfirm(): Promise<void> {
+    await runTokenAction(
+      async (requestToken) => {
+        // The shared request helper authenticates with the HttpOnly session cookie.
+        const accepted = await acceptInvite(requestToken);
+        if (activeTokenRef.current !== requestToken) return;
+        onAccepted(accepted.workspace_id);
+      },
+      (caught) => (caught instanceof Error ? caught.message : "Could not accept the invite"),
+    );
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
+    if (actionInFlightRef.current) return;
     const trimmedUsername = username.trim();
     const nextUsernameError = trimmedUsername ? null : "Enter your username.";
     const nextPasswordError = password ? null : "Enter your password.";
@@ -136,24 +165,23 @@ export default function AcceptInvitePage({
       }
     }
 
-    setBusy(true);
-    try {
-      const accepted = await acceptInvite(token, mode === "register" ? {
-          username: trimmedUsername,
-          password,
-          display_name: displayName.trim() || undefined,
-          create_account: true,
-        } : {
-          username: trimmedUsername,
-          password,
-          create_account: false,
-        });
-      onAccepted(accepted.workspace_id);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not accept the invite");
-    } finally {
-      setBusy(false);
-    }
+    await runTokenAction(
+      async (requestToken) => {
+        const accepted = await acceptInvite(requestToken, mode === "register" ? {
+            username: trimmedUsername,
+            password,
+            display_name: displayName.trim() || undefined,
+            create_account: true,
+          } : {
+            username: trimmedUsername,
+            password,
+            create_account: false,
+          });
+        if (activeTokenRef.current !== requestToken) return;
+        onAccepted(accepted.workspace_id);
+      },
+      (caught) => (caught instanceof Error ? caught.message : "Could not accept the invite"),
+    );
   }
 
   function renderBody(): ReactElement {
@@ -197,8 +225,10 @@ export default function AcceptInvitePage({
             variant="ghost"
             isDisabled={busy}
             onClick={() => {
-              setBusy(true);
-              void logout().catch(() => setError("Could not sign out. Try again.")).finally(() => setBusy(false));
+              void runTokenAction(
+                () => logout(),
+                () => "Could not sign out. Try again.",
+              );
             }}
           />
           <Button

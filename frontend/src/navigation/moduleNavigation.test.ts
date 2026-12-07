@@ -225,7 +225,55 @@ describe("module navigation model", () => {
     expect(compatibilityRedirectNotice("/projects/12/train")).toContain(
       "independent workspace",
     );
+    expect(compatibilityRedirectNotice("/projects/12/train", trainer)).toContain(
+      "independent workspace",
+    );
     expect(compatibilityRedirectNotice("/admin/users")).toBeNull();
+  });
+
+  it("guards legacy project train and models aliases by workspace module access", () => {
+    const annotator = context();
+    const managerWithoutTraining = context({
+      role: "manager",
+      capabilities: ["annotation"],
+    });
+    const inferenceTrainer = context({
+      role: "trainer",
+      capabilities: ["inference"],
+    });
+    const noModules = context({
+      workspaceKind: null,
+      role: null,
+      capabilities: [],
+    });
+
+    expect(authorizedRedirectPath("/projects/12/train", annotator)).toBe("/my-work");
+    expect(authorizedRedirectPath("/projects/12/models", annotator)).toBe("/my-work");
+    expect(authorizedRedirectPath("/projects/12/train", managerWithoutTraining)).toBe(
+      "/my-work",
+    );
+    expect(authorizedRedirectPath("/projects/12/models", managerWithoutTraining)).toBe(
+      "/my-work",
+    );
+    expect(authorizedRedirectPath("/projects/12/train", inferenceTrainer)).toBe(
+      "/projects",
+    );
+    expect(authorizedRedirectPath("/projects/12/models", inferenceTrainer)).toBe(
+      "/models?projectId=12",
+    );
+    expect(authorizedRedirectPath("/projects/12/train", noModules)).toBe("/no-access");
+    expect(compatibilityRedirectNotice("/projects/12/train", annotator)).toBeNull();
+    expect(compatibilityRedirectNotice("/projects/12/models", annotator)).toBeNull();
+  });
+
+  it("treats unknown and nested admin routes as not-found rather than redirecting", () => {
+    expect(resolveWorkspaceRoute("/admin/unknown")).toBe("/not-found");
+    expect(resolveWorkspaceRoute("/admin/users/extra")).toBe("/not-found");
+    expect(authorizedRedirectPath("/admin/unknown", context())).toBeNull();
+    expect(
+      authorizedRedirectPath("/admin/unknown", context({ isSuperuser: true })),
+    ).toBeNull();
+    expect(authorizedRedirectPath("/admin/users/extra", context())).toBeNull();
   });
 
   it("redirects known unauthorized routes to the role default", () => {

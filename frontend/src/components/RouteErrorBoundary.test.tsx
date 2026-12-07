@@ -116,4 +116,47 @@ describe("RouteErrorBoundary", () => {
 
     expect(reload).toHaveBeenCalledOnce();
   });
+
+  it("calls onRetry when resetKey changes after a failure without calling it on healthy navigation", () => {
+    let shouldThrow = false;
+    const onRetry = vi.fn(() => {
+      shouldThrow = false;
+    });
+    function Screen({ label }: { label: string }): React.ReactElement {
+      if (shouldThrow) throw new Error("Render failure");
+      return <p>{label}</p>;
+    }
+
+    const { rerender } = render(
+      <RouteErrorBoundary resetKey="/work" onRetry={onRetry}>
+        <Screen label="Work" />
+      </RouteErrorBoundary>,
+    );
+
+    rerender(
+      <RouteErrorBoundary resetKey="/projects" onRetry={onRetry}>
+        <Screen label="Projects" />
+      </RouteErrorBoundary>,
+    );
+    expect(onRetry).not.toHaveBeenCalled();
+
+    shouldThrow = true;
+    rerender(
+      <RouteErrorBoundary resetKey="/broken" onRetry={onRetry}>
+        <Screen label="Broken" />
+      </RouteErrorBoundary>,
+    );
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(onRetry).not.toHaveBeenCalled();
+
+    rerender(
+      <RouteErrorBoundary resetKey="/broken?retry=1" onRetry={onRetry}>
+        <Screen label="Recovered after resetKey" />
+      </RouteErrorBoundary>,
+    );
+
+    expect(onRetry).toHaveBeenCalledOnce();
+    expect(screen.getByText("Recovered after resetKey")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

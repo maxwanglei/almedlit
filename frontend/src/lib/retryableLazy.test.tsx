@@ -108,4 +108,36 @@ describe("retryableLazy", () => {
     expect(await screen.findByText("Recovered render")).toBeTruthy();
     expect(load).toHaveBeenCalledOnce();
   });
+
+  it("retries a rejected lazy module when resetKey changes", async () => {
+    function LoadedScreen({ title }: { title: string }) {
+      return <p>{title}</p>;
+    }
+    const load = vi.fn()
+      .mockRejectedValueOnce(new Error("Chunk fetch failed"))
+      .mockResolvedValueOnce({ default: LoadedScreen });
+    const { Component: Screen, retry } = retryableLazy<{ title: string }>(load);
+
+    const { rerender } = render(
+      <RouteErrorBoundary resetKey="/screen?workspace=10" onRetry={retry}>
+        <Suspense fallback={<p>Loading screen</p>}>
+          <Screen title="Workspace 10" />
+        </Suspense>
+      </RouteErrorBoundary>,
+    );
+    await screen.findByRole("alert");
+    expect(load).toHaveBeenCalledOnce();
+
+    rerender(
+      <RouteErrorBoundary resetKey="/screen?workspace=20" onRetry={retry}>
+        <Suspense fallback={<p>Loading screen</p>}>
+          <Screen title="Workspace 20" />
+        </Suspense>
+      </RouteErrorBoundary>,
+    );
+
+    expect(await screen.findByText("Workspace 20")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
 });

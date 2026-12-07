@@ -30,9 +30,13 @@ export default class RouteErrorBoundary extends Component<
     props: RouteErrorBoundaryProps,
     state: RouteErrorBoundaryState,
   ): Partial<RouteErrorBoundaryState> | null {
-    return props.resetKey !== state.resetKey
-      ? { failed: false, resetKey: props.resetKey }
-      : null;
+    if (props.resetKey !== state.resetKey) {
+      if (state.failed) {
+        props.onRetry?.();
+      }
+      return { failed: false, resetKey: props.resetKey };
+    }
+    return null;
   }
 
   private retry = (): void => {

@@ -327,22 +327,36 @@ function projectAliasTarget(pathname: string): string | null {
   return `/${match[2] === "train" ? "training" : "models"}?projectId=${match[1]}`;
 }
 
-export function compatibilityRedirectNotice(pathname: string): string | null {
+export function compatibilityRedirectNotice(
+  pathname: string,
+  context?: ModuleNavigationContext,
+): string | null {
   const normalizedPathname = normalizePathname(pathname);
+  const canAccess = (moduleId: ModuleId): boolean =>
+    context === undefined ||
+    availableModules(context).some((module) => module.id === moduleId);
   if (normalizedPathname === "/annotator/workbench") {
-    return "The annotation workbench moved. My Work loaded.";
+    return canAccess("my-work")
+      ? "The annotation workbench moved. My Work loaded."
+      : null;
   }
   if (normalizedPathname === "/manager/projects") {
-    return "The project console moved. Projects loaded.";
+    return canAccess("projects")
+      ? "The project console moved. Projects loaded."
+      : null;
   }
   if (
     normalizedPathname === "/trainer/training" ||
     /^\/projects\/\d+\/train$/.test(normalizedPathname)
   ) {
-    return "Training is now an independent workspace. Training loaded.";
+    return canAccess("training")
+      ? "Training is now an independent workspace. Training loaded."
+      : null;
   }
   if (/^\/projects\/\d+\/models$/.test(normalizedPathname)) {
-    return "Models is now an independent workspace. Models loaded.";
+    return canAccess("models")
+      ? "Models is now an independent workspace. Models loaded."
+      : null;
   }
   return null;
 }
@@ -381,9 +395,10 @@ export function authorizedRedirectPath(
           : projectAliasTarget(normalizedPathname);
 
   if (legacyTarget !== null) {
-    const targetModule = currentModuleId(legacyTarget, context);
+    const targetPathname = legacyTarget.split(/[?#]/, 1)[0];
+    const targetModule = currentModuleId(targetPathname, context);
     if (
-      targetModule !== null &&
+      targetModule === null ||
       !availableModules(context).some((module) => module.id === targetModule)
     ) {
       return defaultModulePath(context);

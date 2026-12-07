@@ -156,4 +156,49 @@ describe("AcceptInvitePage", () => {
     expect(await screen.findByText(/Invite is invalid or already used/)).toBeTruthy();
     expect(onAccepted).not.toHaveBeenCalled();
   });
+
+  it("prevents duplicate signed-in acceptance requests while confirmation is pending", async () => {
+    let resolveAccept!: (value: { workspace_id: number }) => void;
+    mocks.acceptInvite.mockImplementationOnce(
+      () =>
+        new Promise<{ workspace_id: number }>((resolve) => {
+          resolveAccept = resolve;
+        }),
+    );
+    const onAccepted = vi.fn();
+    render(<AcceptInvitePage token="tok-1" signedIn onAccepted={onAccepted} />);
+    await screen.findByText(/Lab Team/);
+
+    const button = acceptButton();
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    expect(mocks.acceptInvite).toHaveBeenCalledTimes(1);
+    resolveAccept({ workspace_id: 42 });
+    await waitFor(() => expect(onAccepted).toHaveBeenCalledExactlyOnceWith(42));
+  });
+
+  it("ignores stale signed-in invite acceptance if the token changes before resolution", async () => {
+    let resolveFirstAccept!: (value: { workspace_id: number }) => void;
+    mocks.acceptInvite.mockImplementationOnce(
+      () =>
+        new Promise<{ workspace_id: number }>((resolve) => {
+          resolveFirstAccept = resolve;
+        }),
+    );
+    const onAccepted = vi.fn();
+    const { rerender } = render(
+      <AcceptInvitePage token="tok-1" signedIn onAccepted={onAccepted} />,
+    );
+    await screen.findByText(/Lab Team/);
+
+    fireEvent.click(acceptButton());
+    rerender(<AcceptInvitePage token="tok-2" signedIn onAccepted={onAccepted} />);
+    await waitFor(() => expect(mocks.getInvitePreview).toHaveBeenCalledWith("tok-2"));
+
+    resolveFirstAccept({ workspace_id: 42 });
+    await Promise.resolve();
+
+    expect(onAccepted).not.toHaveBeenCalled();
+  });
 });

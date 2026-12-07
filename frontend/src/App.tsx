@@ -603,28 +603,18 @@ function Application(): React.ReactElement {
   const navigatePathRef = useRef(navigatePath);
   navigatePathRef.current = navigatePath;
 
-  const resetForSessionChange = useCallback((authenticated: boolean): void => {
+  const resetWorkspaceState = useCallback((): void => {
     sessionGenerationRef.current += 1;
     setSessionGeneration(sessionGenerationRef.current);
-    setSessionUserId(null);
     useProjectWorkspaceStore.getState().reset();
     useEvidenceBlockStore.getState().reset();
-    setAuthed(authenticated);
-    setLogoutError(null);
-    setSessionReady(!authenticated);
+    setSessionReady(false);
     setSessionLoadError(false);
-    setJustRegistered(false);
-    setOnboarded(false);
     setActiveWorkspaceId(null);
     setActiveMembership(null);
-    setMemberships([]);
-    setCurrentUserId(null);
-    setCurrentUsername(null);
     setCaps([]);
     setBlockedCaps({});
     setProjectsReady(false);
-    setIsSuperuser(false);
-    setWorkspaceDialogOpen(false);
     setWorkbench(null);
     setResolvedRoundContext(null);
     setRoundContexts([]);
@@ -635,9 +625,25 @@ function Application(): React.ReactElement {
     setRoundResolutionLoading(false);
     setRoundResolutionError(null);
     setPlatformDialog(null);
+    setWorkspaceDialogOpen(false);
+  }, []);
+
+  const resetForSessionChange = useCallback((authenticated: boolean): void => {
+    resetWorkspaceState();
+    setSessionUserId(null);
+    setAuthed(authenticated);
+    setLogoutError(null);
+    setSessionReady(!authenticated);
+    setJustRegistered(false);
+    setOnboarded(false);
+    setMemberships([]);
+    setCurrentUserId(null);
+    setCurrentUsername(null);
+    setIsSuperuser(false);
     pendingWorkspaceSwitchRef.current = false;
     requestedWorkspaceRef.current = null;
-  }, []);
+    acceptedInviteWorkspaceRef.current = null;
+  }, [resetWorkspaceState]);
 
   async function refreshWorkspaceConfiguration(
     workspaceId: number,
@@ -708,26 +714,8 @@ function Application(): React.ReactElement {
 
     storePreferredWorkspaceId(currentUserId, nextMembership.workspace_id);
     requestedWorkspaceRef.current = { userId: currentUserId, workspaceId: nextMembership.workspace_id };
-    sessionGenerationRef.current += 1;
-    setSessionGeneration(sessionGenerationRef.current);
-    useProjectWorkspaceStore.getState().reset();
-    useEvidenceBlockStore.getState().reset();
-    setSessionReady(false);
-    setActiveWorkspaceId(null);
-    setActiveMembership(null);
-    setCaps([]);
-    setBlockedCaps({});
-    setProjectsReady(false);
-    setWorkbench(null);
-    setResolvedRoundContext(null);
-    setRoundContexts([]);
-    setRoundContextsLoading(false);
-    setRoundContextsError(null);
-    roundContextRequestIdRef.current += 1;
-    roundQueueRequestIdRef.current += 1;
-    setRoundResolutionLoading(false);
-    setRoundResolutionError(null);
-    setPlatformDialog(null);
+    acceptedInviteWorkspaceRef.current = null;
+    resetWorkspaceState();
     pendingWorkspaceSwitchRef.current = true;
   }
 
@@ -736,28 +724,9 @@ function Application(): React.ReactElement {
       storePreferredWorkspaceId(currentUserId, workspaceId);
       requestedWorkspaceRef.current = { userId: currentUserId, workspaceId };
     }
+    acceptedInviteWorkspaceRef.current = null;
+    resetWorkspaceState();
     pendingWorkspaceSwitchRef.current = true;
-    sessionGenerationRef.current += 1;
-    setSessionGeneration(sessionGenerationRef.current);
-    useProjectWorkspaceStore.getState().reset();
-    useEvidenceBlockStore.getState().reset();
-    setSessionReady(false);
-    setActiveWorkspaceId(null);
-    setActiveMembership(null);
-    setCaps([]);
-    setBlockedCaps({});
-    setProjectsReady(false);
-    setWorkbench(null);
-    setResolvedRoundContext(null);
-    setRoundContexts([]);
-    setRoundContextsLoading(false);
-    setRoundContextsError(null);
-    roundContextRequestIdRef.current += 1;
-    roundQueueRequestIdRef.current += 1;
-    setRoundResolutionLoading(false);
-    setRoundResolutionError(null);
-    setPlatformDialog(null);
-    setWorkspaceDialogOpen(false);
   }
 
   const refreshMemberships = useCallback(async (): Promise<void> => {
@@ -812,8 +781,11 @@ function Application(): React.ReactElement {
     if (!authed || !sessionReady) return;
     let active = true;
     const unsubscribe = subscribeMembershipChanges(() => {
+      const generation = sessionGenerationRef.current;
       void refreshMemberships().catch((caught: unknown) => {
-        if (active) setError(caught instanceof Error ? caught.message : "Workspace memberships could not be refreshed.");
+        if (active && generation === sessionGenerationRef.current) {
+          setError(caught instanceof Error ? caught.message : "Workspace memberships could not be refreshed.");
+        }
       });
     });
     return () => { active = false; unsubscribe(); };
@@ -920,14 +892,15 @@ function Application(): React.ReactElement {
       legacyProjectId !== null &&
       projectsReady &&
       projects.some((project) => project.id === legacyProjectId) &&
-      selectedProjectId !== legacyProjectId
+      selectedProjectId !== legacyProjectId &&
+      (routeRedirect === null || compatibilityRedirectNotice(pathname, navigationContext) !== null)
     ) {
       setSelectedProjectId(legacyProjectId);
     }
 
     if (routeRedirect !== null && routeRedirect !== pathname) {
       pendingRouteNoticeRef.current =
-        compatibilityRedirectNotice(pathname) ??
+        compatibilityRedirectNotice(pathname, navigationContext) ??
         (pathname === "/"
           ? null
           : "That destination is unavailable in this workspace. Your default workspace loaded.");
@@ -944,6 +917,7 @@ function Application(): React.ReactElement {
     location.hash,
     location.search,
     navigatePath,
+    navigationContext,
     routeRedirect,
     selectedProjectId,
     sessionReady,
@@ -1545,9 +1519,10 @@ function Application(): React.ReactElement {
         signedIn={authed && sessionReady}
         onAccepted={(workspaceId) => {
           acceptedInviteWorkspaceRef.current = workspaceId;
+          requestedWorkspaceRef.current = null;
+          resetWorkspaceState();
           pendingWorkspaceSwitchRef.current = true;
-          setSessionReady(false);
-          setSessionRetryAttempt((attempt) => attempt + 1);
+          setAuthed(true);
           setJustRegistered(false);
           setOnboarded(true);
           navigatePath("/", "replace");
@@ -1698,7 +1673,9 @@ function Application(): React.ReactElement {
   );
 
   const renderWorkspaceSettings = (): React.ReactElement =>
-    activeWorkspaceId === null || activeMembership === null ? (
+    !canPerform(access, "workspace:manage") ? (
+      renderNotFound()
+    ) : activeWorkspaceId === null || activeMembership === null ? (
       <main id="main-content" tabIndex={-1}>
         <LoadingState label="Loading workspace settings…" />
       </main>
@@ -1715,9 +1692,12 @@ function Application(): React.ReactElement {
         }}
       />
     );
-  const renderSystemAdministration = (): React.ReactElement => (
-    <SystemAdministration pathname={pathname} onNavigate={navigatePath} />
-  );
+  const renderSystemAdministration = (): React.ReactElement =>
+    workspaceRoute !== "/admin" || !canPerform(access, "system:admin") ? (
+      renderNotFound()
+    ) : (
+      <SystemAdministration pathname={pathname} onNavigate={navigatePath} />
+    );
 
   const renderProjects = (): React.ReactElement => (
       <ProjectsWorkspace
@@ -1861,7 +1841,9 @@ function Application(): React.ReactElement {
     view: TrainingRouteView,
     runId: number | null,
   ): React.ReactElement =>
-    activeWorkspaceId === null ||
+    !canPerform(access, "training:read") ? (
+      renderNotFound()
+    ) : activeWorkspaceId === null ||
     currentUserId === null ||
     currentUsername === null ||
     !projectsReady ? (
@@ -1899,7 +1881,9 @@ function Application(): React.ReactElement {
     modelId: number | null,
     versionId: number | null,
   ): React.ReactElement =>
-    activeWorkspaceId === null || !projectsReady ? (
+    !canPerform(access, "models:read") ? (
+      renderNotFound()
+    ) : activeWorkspaceId === null || !projectsReady ? (
       <main id="main-content" tabIndex={-1}>
         <LoadingState label="Loading model registry…" />
       </main>
@@ -2190,7 +2174,14 @@ function Application(): React.ReactElement {
           path="/workspace-settings"
           element={<WorkspaceSettingsRoute />}
         />
-        <Route path="/admin/*" element={<SystemAdministrationRoute />} />
+        <Route path="/admin">
+          <Route index element={<SystemAdministrationRoute />} />
+          <Route path="users" element={<SystemAdministrationRoute />} />
+          <Route path="plugins" element={<SystemAdministrationRoute />} />
+          <Route path="health" element={<SystemAdministrationRoute />} />
+          <Route path="audit" element={<SystemAdministrationRoute />} />
+          <Route path="settings" element={<SystemAdministrationRoute />} />
+        </Route>
         <Route path="/no-access" element={<NoAccessRoute />} />
         <Route path="*" element={<NotFoundRoute />} />
         </Route>
