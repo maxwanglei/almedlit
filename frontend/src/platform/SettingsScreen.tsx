@@ -1,5 +1,5 @@
 import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeField";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 
 import ConfirmDialog from "@/components/ConfirmDialog";
@@ -28,9 +28,10 @@ const MODULE_OPTIONS: Array<{
 ];
 
 const MODULE_DEPENDENTS: Partial<
-  Record<ReleasedProjectModule, ReleasedProjectModule[]>
+  Record<ReleasedProjectModule, readonly ProjectModule[]>
 > = {
-  data: ["annotate", "train"],
+  data: ["annotate", "train", "learning", "guidelines"],
+  annotate: ["learning", "guidelines"],
   models: ["train"],
 };
 
@@ -74,14 +75,28 @@ export default function SettingsScreen({
   );
   const [moduleToDisable, setModuleToDisable] = useState<ReleasedProjectModule | null>(null);
   const [nameTouched, setNameTouched] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const saveRequestIdRef = useRef(0);
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const prevProjectIdRef = useRef(project.id);
+  const working = busy || saving;
   const workspaceCapabilities = new Set(data.projectModules.workspace_capabilities);
 
   useEffect(() => {
     setName(project.name);
     setDescription(project.description ?? "");
     setValidationMode(project.annotation_validation_mode);
+  }, [
+    project.name,
+    project.description,
+    project.annotation_validation_mode,
+  ]);
+
+  useEffect(() => {
     setEnvironmentId(
       String(project.settings.default_environment_id ?? ""),
     );
@@ -91,13 +106,67 @@ export default function SettingsScreen({
     setEvaluationSplit(
       String(project.settings.default_evaluation_split ?? "validation"),
     );
+  }, [
+    project.settings.default_environment_id,
+    project.settings.default_storage_policy_id,
+    project.settings.default_evaluation_split,
+  ]);
+
+  useEffect(() => {
+    if (prevProjectIdRef.current === project.id) return;
+    prevProjectIdRef.current = project.id;
+    const currentProject = projectRef.current;
+    saveRequestIdRef.current += 1;
+    savingRef.current = false;
+    setSaving(false);
+    setName(currentProject.name);
+    setDescription(currentProject.description ?? "");
+    setValidationMode(currentProject.annotation_validation_mode);
+    setEnvironmentId(
+      String(currentProject.settings.default_environment_id ?? ""),
+    );
+    setStoragePolicyId(
+      String(currentProject.settings.default_storage_policy_id ?? ""),
+    );
+    setEvaluationSplit(
+      String(currentProject.settings.default_evaluation_split ?? "validation"),
+    );
     setMessage(null);
     setLocalError(null);
     setNameTouched(false);
     setModuleToDisable(null);
-  }, [project]);
+  }, [project.id]);
+
+  async function runSave(
+    action: () => Promise<void>,
+    successMessage: string,
+    fallbackError: string,
+    onSuccess?: () => void,
+  ): Promise<void> {
+    if (working || savingRef.current) return;
+    const requestId = ++saveRequestIdRef.current;
+    savingRef.current = true;
+    setSaving(true);
+    setMessage(null);
+    setLocalError(null);
+    try {
+      await action();
+      if (saveRequestIdRef.current !== requestId) return;
+      setMessage(successMessage);
+      onSuccess?.();
+    } catch (caught) {
+      if (saveRequestIdRef.current !== requestId) return;
+      setLocalError(caught instanceof Error ? caught.message : fallbackError);
+    } finally {
+      if (saveRequestIdRef.current === requestId) {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    }
+  }
 
   async function updateModules(module: ReleasedProjectModule, enabled: boolean): Promise<void> {
+    if (working || savingRef.current) return;
     const selected = new Set(data.projectModules.selected);
     if (enabled) {
       selected.add(module);
@@ -105,62 +174,48 @@ export default function SettingsScreen({
       selected.delete(module);
       for (const dependent of MODULE_DEPENDENTS[module] ?? []) selected.delete(dependent);
     }
-    setMessage(null);
-    setLocalError(null);
-    try {
-      await onUpdateModules([...selected]);
-      setMessage("Project modules saved.");
-      setModuleToDisable(null);
-    } catch (caught) {
-      setLocalError(caught instanceof Error ? caught.message : "Project modules could not be saved.");
-    }
+    await runSave(
+      () => onUpdateModules([...selected]),
+      "Project modules saved.",
+      "Project modules could not be saved.",
+      () => setModuleToDisable(null),
+    );
   }
 
   async function saveIdentity(): Promise<void> {
+    if (working || savingRef.current) return;
     setNameTouched(true);
     if (!name.trim()) return;
-    setMessage(null);
-    setLocalError(null);
-    try {
-      await onUpdateProject({
-        name: name.trim(),
-        description: description.trim() || null,
-        annotation_validation_mode: validationMode,
-      });
-      setMessage("Project settings saved.");
-    } catch (caught) {
-      setLocalError(
-        caught instanceof Error
-          ? caught.message
-          : "Project settings could not be saved.",
-      );
-    }
+    await runSave(
+      () =>
+        onUpdateProject({
+          name: name.trim(),
+          description: description.trim() || null,
+          annotation_validation_mode: validationMode,
+        }),
+      "Project settings saved.",
+      "Project settings could not be saved.",
+    );
   }
 
   async function saveDefaults(): Promise<void> {
-    setMessage(null);
-    setLocalError(null);
-    try {
-      await onUpdateProject({
-        settings: {
-          ...project.settings,
-          default_environment_id: environmentId
-            ? Number(environmentId)
-            : null,
-          default_storage_policy_id: storagePolicyId
-            ? Number(storagePolicyId)
-            : null,
-          default_evaluation_split: evaluationSplit,
-        },
-      });
-      setMessage("Training defaults saved.");
-    } catch (caught) {
-      setLocalError(
-        caught instanceof Error
-          ? caught.message
-          : "Project defaults could not be saved.",
-      );
-    }
+    await runSave(
+      () =>
+        onUpdateProject({
+          settings: {
+            ...project.settings,
+            default_environment_id: environmentId
+              ? Number(environmentId)
+              : null,
+            default_storage_policy_id: storagePolicyId
+              ? Number(storagePolicyId)
+              : null,
+            default_evaluation_split: evaluationSplit,
+          },
+        }),
+      "Training defaults saved.",
+      "Project defaults could not be saved.",
+    );
   }
 
   return (
@@ -217,9 +272,9 @@ export default function SettingsScreen({
           </label>
           <div className="platform-settings-actions">
             <Button
-              label={busy ? "Saving…" : "Save project"}
+              label={working ? "Saving…" : "Save project"}
               variant="primary"
-              isDisabled={busy || !name.trim()}
+              isDisabled={working || !name.trim()}
               onClick={() => void saveIdentity()}
             />
           </div>
@@ -230,7 +285,7 @@ export default function SettingsScreen({
         title="Enabled modules"
         description="Training and Models open in their own workspaces. Module selection controls this project's data and authorization scope."
       >
-        <fieldset className="platform-module-options" disabled={busy}>
+        <fieldset className="platform-module-options" disabled={working}>
           <legend className="sr-only">Enabled project modules</legend>
           {MODULE_OPTIONS.map((module) => {
             const checked = data.projectModules.selected.includes(module.id);
@@ -242,8 +297,9 @@ export default function SettingsScreen({
                 <NativeInput
                   type="checkbox"
                   checked={checked}
-                  disabled={!available}
+                  disabled={working || !available}
                   onChange={(event) => {
+                    if (working || savingRef.current) return;
                     if (event.target.checked) void updateModules(module.id, true);
                     else {
                       setLocalError(null);
@@ -331,9 +387,9 @@ export default function SettingsScreen({
 
           <div className="platform-settings-actions">
             <Button
-              label={busy ? "Saving…" : "Save defaults"}
+              label={working ? "Saving…" : "Save defaults"}
               variant="primary"
-              isDisabled={busy}
+              isDisabled={working}
               onClick={() => void saveDefaults()}
             />
           </div>
@@ -344,7 +400,7 @@ export default function SettingsScreen({
         title="Disable project module?"
         description={moduleToDisable ? `Disable ${MODULE_OPTIONS.find((module) => module.id === moduleToDisable)?.label.toLowerCase()} for this project? Dependent modules will also be disabled. Existing scientific records remain saved.` : ""}
         confirmLabel="Disable module"
-        busy={busy}
+        busy={working}
         error={localError}
         onCancel={() => { setModuleToDisable(null); setLocalError(null); }}
         onConfirm={async () => { if (moduleToDisable) await updateModules(moduleToDisable, false); }}
