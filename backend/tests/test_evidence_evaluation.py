@@ -333,3 +333,335 @@ def test_bootstrap_is_document_deterministic_and_checkpoint_selection_never_uses
     test_report = exact.model_copy(update={"split": "test"})
     with pytest.raises(ValueError, match="validation results only"):
         checkpoint_selection_key(test_report, checkpoint_ordinal=1)
+
+
+def test_union_adjudication_rejects_unreviewed_gap_sentences(client, db):
+    from test_evidence_blocks import _block_payload, _setup_evidence_project
+
+    from al_medlit.project.models import TaskAssignment
+
+    ctx = _setup_evidence_project(client, "union-adjudication-gap")
+    project_id = ctx["project"]["id"]
+    document_id = ctx["document"]["id"]
+    structure_id = ctx["structure"]["structure_version"]["id"]
+    target_id = ctx["version"]["id"]
+    guideline_id = ctx["guideline"]["id"]
+    sentences = ctx["structure"]["sentences"]
+    assert len(sentences) == 3
+
+    for username in ("alice-union", "bob-union"):
+        resp = client.post(
+            f"/api/projects/{project_id}/assignments",
+            json={
+                "task_id": ctx["task"]["id"],
+                "document_id": document_id,
+                "annotator_id": username,
+                "target_version_id": target_id,
+                "guideline_version_id": guideline_id,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+    alice_block = client.post(
+        "/api/annotations",
+        json=_block_payload(ctx, 0, 0, annotator_id="alice-union"),
+    ).json()
+    bob_block = client.post(
+        "/api/annotations",
+        json=_block_payload(ctx, 2, 2, annotator_id="bob-union"),
+    ).json()
+
+    coverage_url = (
+        f"/api/projects/{project_id}/documents/{document_id}"
+        "/evidence-review-coverage/mark-reviewed"
+    )
+    for username, idx in (("alice-union", 0), ("bob-union", 2)):
+        token = client._token_for(username)
+        assert (
+            client.post(
+                coverage_url,
+                json={
+                    "target_version_id": target_id,
+                    "structure_version_id": structure_id,
+                    "guideline_version_id": guideline_id,
+                    "start_sentence_id": sentences[idx]["id"],
+                    "end_sentence_id": sentences[idx]["id"],
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            ).status_code
+            == 200
+        )
+
+    for assignment in db.query(TaskAssignment).filter_by(
+        project_id=project_id, target_version_id=target_id
+    ):
+        assignment.status = "submitted"
+    db.commit()
+
+    adjudication_url = (
+        f"/api/projects/{project_id}/documents/{document_id}/evidence-adjudication"
+    )
+    # Sentence 1 was NOT reviewed by either annotator -> union [0, 2] must be rejected.
+    rejected_union = client.post(
+        adjudication_url,
+        json={
+            "target_version_id": target_id,
+            "structure_version_id": structure_id,
+            "guideline_version_id": guideline_id,
+            "strategy": "union",
+            "source_annotation_ids": [alice_block["id"], bob_block["id"]],
+        },
+    )
+    assert rejected_union.status_code == 422
+    assert "reviewed coverage" in rejected_union.json()["detail"].lower()
+
+    # Once Bob also marks sentence 1 reviewed, union of coverages covers [0, 2].
+    bob_token = client._token_for("bob-union")
+    bob_assign = (
+        db.query(TaskAssignment)
+        .filter_by(project_id=project_id, annotator_id="bob-union")
+        .one()
+    )
+    bob_assign.status = "in_progress"
+    db.commit()
+    assert (
+        client.post(
+            coverage_url,
+            json={
+                "target_version_id": target_id,
+                "structure_version_id": structure_id,
+                "guideline_version_id": guideline_id,
+                "start_sentence_id": sentences[1]["id"],
+                "end_sentence_id": sentences[1]["id"],
+            },
+            headers={"Authorization": f"Bearer {bob_token}"},
+        ).status_code
+        == 200
+    )
+    bob_assign.status = "submitted"
+    db.commit()
+
+    accepted_union = client.post(
+        adjudication_url,
+        json={
+            "target_version_id": target_id,
+            "structure_version_id": structure_id,
+            "guideline_version_id": guideline_id,
+            "strategy": "union",
+            "source_annotation_ids": [alice_block["id"], bob_block["id"]],
+        },
+    )
+    assert accepted_union.status_code == 201, accepted_union.text
+
+
+def test_zero_sentence_or_unpinned_evidence_does_not_vacuously_complete_review(
+    client, db
+):
+    from test_evidence_blocks import _setup_evidence_project
+
+    from al_medlit.evidence import service as evidence_service
+    from al_medlit.project.models import TaskAssignment
+
+    ctx = _setup_evidence_project(client, "zero-sentence-vacuous-review")
+    project_id = ctx["project"]["id"]
+
+    empty_doc = client.post(
+        "/api/documents",
+        json={
+            "project_id": project_id,
+            "title": "Empty",
+            "text": "   ",
+        },
+    ).json()
+    empty_struct = client.get(f"/api/documents/{empty_doc['id']}/structure").json()
+    assert empty_struct["sentences"] == []
+
+    assign_resp = client.post(
+        f"/api/projects/{project_id}/assignments",
+        json={
+            "task_id": ctx["task"]["id"],
+            "document_id": empty_doc["id"],
+            "annotator_id": "alice-zero",
+            "target_version_id": ctx["version"]["id"],
+        },
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
+    assign = db.get(TaskAssignment, assign_resp.json()["id"])
+
+    coverage = client.get(
+        f"/api/projects/{project_id}/documents/{empty_doc['id']}/evidence-review-coverage",
+        params={
+            "target_version_id": ctx["version"]["id"],
+            "structure_version_id": empty_struct["structure_version"]["id"],
+        },
+        headers={"Authorization": f"Bearer {client._token_for('alice-zero')}"},
+    )
+    assert coverage.status_code == 200, coverage.text
+    assert coverage.json()["fully_reviewed"] is False
+
+    mark_empty = client.post(
+        f"/api/projects/{project_id}/documents/{empty_doc['id']}/evidence-review-coverage/mark-reviewed",
+        json={
+            "target_version_id": ctx["version"]["id"],
+            "structure_version_id": empty_struct["structure_version"]["id"],
+        },
+        headers={"Authorization": f"Bearer {client._token_for('alice-zero')}"},
+    )
+    assert mark_empty.status_code == 422
+    reopen_empty = client.post(
+        f"/api/projects/{project_id}/documents/{empty_doc['id']}/evidence-review-coverage/reopen",
+        json={
+            "target_version_id": ctx["version"]["id"],
+            "structure_version_id": empty_struct["structure_version"]["id"],
+        },
+        headers={"Authorization": f"Bearer {client._token_for('alice-zero')}"},
+    )
+    assert reopen_empty.status_code == 422
+
+    submit_empty = client.post(
+        f"/api/projects/{project_id}/documents/{empty_doc['id']}/submissions",
+        json={"assignment_id": assign.id, "annotator_id": "alice-zero"},
+    )
+    assert submit_empty.status_code == 422
+    assert "full reviewed coverage" in submit_empty.json()["detail"]
+
+    # Missing target_version_id or structure_version_id must NOT vacuously pass.
+    unpinned_struct = TaskAssignment(
+        project_id=project_id,
+        task_id=ctx["task"]["id"],
+        document_id=empty_doc["id"],
+        assignee_user_id=assign.assignee_user_id,
+        annotator_id=assign.annotator_id,
+        target_version_id=ctx["version"]["id"],
+        structure_version_id=None,
+        guideline_version_id=ctx["guideline"]["id"],
+        assignment_scope_key="unpinned-struct",
+    )
+    unpinned_target = TaskAssignment(
+        project_id=project_id,
+        task_id=ctx["task"]["id"],
+        document_id=empty_doc["id"],
+        assignee_user_id=assign.assignee_user_id,
+        annotator_id=assign.annotator_id,
+        target_version_id=None,
+        structure_version_id=empty_struct["structure_version"]["id"],
+        guideline_version_id=ctx["guideline"]["id"],
+        assignment_scope_key="unpinned-target",
+    )
+    assert evidence_service.assignment_has_full_review_coverage(db, unpinned_struct) is False
+    assert evidence_service.assignment_has_full_review_coverage(db, unpinned_target) is False
+
+
+def test_list_evidence_commands_enforces_document_and_assignment_scope(client, db):
+    from test_evidence_blocks import _block_payload, _setup_evidence_project
+
+    from al_medlit.auth.models import User
+    from al_medlit.project.models import TaskAssignment
+    from al_medlit.workspace.models import WorkspaceMember
+
+    ctx = _setup_evidence_project(client, "evidence-commands-scoping")
+    project_id = ctx["project"]["id"]
+    doc1_id = ctx["document"]["id"]
+    doc2 = client.post(
+        "/api/documents",
+        json={
+            "project_id": project_id,
+            "title": "Second doc",
+            "text": "Delta. Epsilon.",
+        },
+    ).json()
+    second_target = client.post(
+        f"/api/projects/{project_id}/evidence-targets",
+        json={
+            "task_id": ctx["task"]["id"],
+            "key": "harm",
+            "name": "Harm",
+            "initial_version": {"text": "Does treatment harm?"},
+        },
+    ).json()
+    tv2 = second_target["versions"][0]["id"]
+    client.post(
+        f"/api/projects/{project_id}/evidence-targets/{second_target['id']}/activate",
+        json={"version_id": tv2},
+    )
+
+    alice_token = client._token_for("alice-cmd")
+    alice = db.query(User).filter_by(username="alice-cmd").one()
+    db.query(WorkspaceMember).filter_by(
+        workspace_id=ctx["project"]["workspace_id"], user_id=alice.id
+    ).update({"role": "annotator"})
+    db.commit()
+    alice_headers = {"Authorization": f"Bearer {alice_token}"}
+
+    a1 = client.post(
+        f"/api/projects/{project_id}/assignments",
+        json={
+            "task_id": ctx["task"]["id"],
+            "document_id": doc1_id,
+            "assignee_user_id": alice.id,
+            "target_version_id": ctx["version"]["id"],
+        },
+    ).json()
+    a2 = client.post(
+        f"/api/projects/{project_id}/assignments",
+        json={
+            "task_id": ctx["task"]["id"],
+            "document_id": doc1_id,
+            "assignee_user_id": alice.id,
+            "target_version_id": tv2,
+        },
+    ).json()
+
+    # Create one block on target1 and one on target2 (both on doc1).
+    b1 = client.post(
+        "/api/annotations", json=_block_payload(ctx, 0, 0), headers=alice_headers
+    )
+    assert b1.status_code == 200, b1.text
+    p2 = _block_payload(ctx, 1, 1)
+    p2["evidence_block"]["target_version_id"] = tv2
+    b2 = client.post("/api/annotations", json=p2, headers=alice_headers)
+    assert b2.status_code == 200, b2.text
+    cmd1 = b1.json()["evidence_block"]["last_command_group_key"]
+    cmd2 = b2.json()["evidence_block"]["last_command_group_key"]
+
+    # Withdraw target2 assignment; target1 remains active.
+    db.get(TaskAssignment, a2["id"]).status = "withdrawn"
+    db.commit()
+
+    # Unassigned document_id must be rejected with 403.
+    unassigned = client.get(
+        "/api/annotations/evidence-blocks/commands",
+        params={"project_id": project_id, "document_id": doc2["id"]},
+        headers=alice_headers,
+    )
+    assert unassigned.status_code == 403
+
+    # Listing commands for project or doc1 must exclude withdrawn target2 commands.
+    for extra in ({}, {"document_id": doc1_id}):
+        listed = client.get(
+            "/api/annotations/evidence-blocks/commands",
+            params={"project_id": project_id, **extra},
+            headers=alice_headers,
+        )
+        assert listed.status_code == 200, listed.text
+        assert [row["command_group_key"] for row in listed.json()] == [cmd1]
+        assert cmd2 not in [row["command_group_key"] for row in listed.json()]
+
+    # Withdraw target1 assignment too -> doc1 now returns 403 and project returns [].
+    db.get(TaskAssignment, a1["id"]).status = "withdrawn"
+    db.commit()
+    assert (
+        client.get(
+            "/api/annotations/evidence-blocks/commands",
+            params={"project_id": project_id, "document_id": doc1_id},
+            headers=alice_headers,
+        ).status_code
+        == 403
+    )
+    project_wide = client.get(
+        "/api/annotations/evidence-blocks/commands",
+        params={"project_id": project_id},
+        headers=alice_headers,
+    )
+    assert project_wide.status_code == 200
+    assert project_wide.json() == []

@@ -9,6 +9,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from al_medlit.annotation.models import Annotation
 from al_medlit.annotation.types import AnnotationValidationError
+from al_medlit.auth.models import User
+from al_medlit.auth.tenancy import resource_access_clause
 from al_medlit.core.exceptions import (
     ConflictError,
     ForbiddenError,
@@ -1658,15 +1660,18 @@ def get_review_coverage(
         db.query(
             func.min(DocumentSentence.ordinal),
             func.max(DocumentSentence.ordinal),
+            func.count(DocumentSentence.id),
         )
         .filter(DocumentSentence.structure_version_id == structure_version_id)
         .one()
     )
     fully_reviewed = bool(
         bounds[0] is not None
+        and bounds[2] > 0
         and len(intervals) == 1
         and intervals[0].start_sentence_ordinal == bounds[0]
         and intervals[0].end_sentence_ordinal == bounds[1]
+        and (bounds[1] - bounds[0] + 1) == bounds[2]
     )
     return {
         "project_id": project_id,
@@ -1685,7 +1690,7 @@ def assignment_has_full_review_coverage(
     db: Session, assignment: TaskAssignment
 ) -> bool:
     if assignment.target_version_id is None or assignment.structure_version_id is None:
-        return True
+        return False
     _lock_evidence_scope(db, assignment.target_version_id)
     report = get_review_coverage(
         db,
@@ -1749,6 +1754,52 @@ def _coverage_contains(
         .first()
         is not None
     )
+
+
+def _union_coverage_contains(
+    db: Session,
+    *,
+    project_id: int,
+    document_id: int,
+    structure_version_id: int,
+    target_version_id: int,
+    guideline_version_id: int,
+    reviewer_user_ids: set[int],
+    start_ordinal: int,
+    end_ordinal: int,
+) -> bool:
+    if not reviewer_user_ids:
+        return False
+    intervals = (
+        db.query(
+            EvidenceReviewCoverage.start_sentence_ordinal,
+            EvidenceReviewCoverage.end_sentence_ordinal,
+        )
+        .filter(
+            EvidenceReviewCoverage.project_id == project_id,
+            EvidenceReviewCoverage.document_id == document_id,
+            EvidenceReviewCoverage.structure_version_id == structure_version_id,
+            EvidenceReviewCoverage.target_version_id == target_version_id,
+            EvidenceReviewCoverage.guideline_version_id == guideline_version_id,
+            EvidenceReviewCoverage.reviewer_user_id.in_(sorted(reviewer_user_ids)),
+            EvidenceReviewCoverage.start_sentence_ordinal <= end_ordinal,
+            EvidenceReviewCoverage.end_sentence_ordinal >= start_ordinal,
+        )
+        .order_by(
+            EvidenceReviewCoverage.start_sentence_ordinal.asc(),
+            EvidenceReviewCoverage.end_sentence_ordinal.asc(),
+        )
+        .all()
+    )
+    cursor = start_ordinal
+    for interval_start, interval_end in intervals:
+        if interval_start > cursor:
+            return False
+        if interval_end >= cursor:
+            cursor = interval_end + 1
+            if cursor > end_ordinal:
+                return True
+    return cursor > end_ordinal
 
 
 def _has_adjudication_ready_assignment(
@@ -2155,6 +2206,23 @@ def adjudicate(
         if source_annotator_ids and source_annotator_ids != {actor_user_id}:
             raise ValidationError("Solo-gold sources must belong to the acting owner")
 
+    if data.strategy == "union":
+        coverage_reviewer_ids = source_annotator_ids | finalized_reviewer_ids
+        if not _union_coverage_contains(
+            db,
+            project_id=project_id,
+            document_id=document_id,
+            structure_version_id=data.structure_version_id,
+            target_version_id=data.target_version_id,
+            guideline_version_id=data.guideline_version_id,
+            reviewer_user_ids=coverage_reviewer_ids,
+            start_ordinal=adjudicated_start.ordinal,
+            end_ordinal=adjudicated_end.ordinal,
+        ):
+            raise ValidationError(
+                "Union adjudication span must be completely within reviewed coverage"
+            )
+
     if data.strategy == "custom":
         reviewers = (
             source_annotator_ids
@@ -2276,6 +2344,7 @@ def list_commands(
     structure_version_id: int | None = None,
     guideline_version_id: int | None = None,
     actor_user_id: int | None = None,
+    user: User | None = None,
 ) -> list[dict]:
     query = db.query(EvidenceBlockRevision).filter(
         EvidenceBlockRevision.project_id == project_id,
@@ -2294,6 +2363,30 @@ def list_commands(
         )
     if actor_user_id is not None:
         query = query.filter(EvidenceBlockRevision.actor_user_id == actor_user_id)
+    if user is not None:
+        query = (
+            query.join(
+                Project,
+                Project.id == EvidenceBlockRevision.project_id,
+            )
+            .join(
+                Document,
+                Document.id == EvidenceBlockRevision.document_id,
+            )
+            .filter(
+                Document.project_id == EvidenceBlockRevision.project_id,
+                resource_access_clause(
+                    user,
+                    workspace_id=Project.workspace_id,
+                    project_id=EvidenceBlockRevision.project_id,
+                    document_id=EvidenceBlockRevision.document_id,
+                    annotation_type="evidence_block",
+                    owner_user_id=EvidenceBlockRevision.actor_user_id,
+                    target_version_id=EvidenceBlockRevision.target_version_id,
+                    structure_version_id=EvidenceBlockRevision.structure_version_id,
+                ),
+            )
+        )
     rows = query.order_by(
         EvidenceBlockRevision.created_at.desc(), EvidenceBlockRevision.id.desc()
     ).all()

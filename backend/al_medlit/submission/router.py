@@ -39,6 +39,13 @@ def create_submission(
         document_id=document_id,
         lock_assignment=(payload.kind == "re_export" and payload.assignment_id is None),
     )
+    if "annotation_types" in payload.metadata_:
+        payload.metadata_ = {
+            key: value
+            for key, value in payload.metadata_.items()
+            if key != "annotation_types"
+        }
+    bypass = has_assignment_bypass(current_user, member)
     if payload.kind == "re_export":
         target_user_id = payload.annotator_user_id
         target_username = payload.annotator_id
@@ -52,7 +59,14 @@ def create_submission(
                 raise NotFoundError("Task assignment not found in document")
             target_user_id = assignment.assignee_user_id
             target_username = assignment.annotator_id
-        if not has_assignment_bypass(current_user, member) and (
+            if not bypass:
+                if assignment.assignee_user_id != current_user.id:
+                    raise ForbiddenError("Cannot re-export another annotator's work")
+                if assignment.status == "withdrawn":
+                    raise ForbiddenError("Cannot re-export a withdrawn task assignment")
+                if not assignment.task.enabled:
+                    raise ForbiddenError("Cannot re-export a disabled project task")
+        if not bypass and (
             target_user_id not in (None, current_user.id)
             or target_username not in (None, current_user.username)
         ):

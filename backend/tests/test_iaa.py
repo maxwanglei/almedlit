@@ -806,3 +806,213 @@ def test_compute_relation_iaa_rejects_uncomparable_endpoints(db, malformation):
 
     with pytest.raises(ValidationError, match="relation endpoint"):
         service.compute_iaa(db, project_id=project.id, annotation_type="relation")
+
+
+def test_evidence_pair_metrics_are_symmetric_and_order_invariant():
+    from al_medlit.iaa import evidence_metrics
+
+    cases = [
+        ([(0, 1)], [(1, 3)]),
+        ([(2, 3), (0, 0)], [(0, 1), (2, 2)]),
+        ([], [(0, 1)]),
+        ([], []),
+    ]
+    for spans_a, spans_b in cases:
+        forward = evidence_metrics.pair_metrics(
+            spans_a, spans_b, reviewed_sentence_count=5
+        )
+        reverse = evidence_metrics.pair_metrics(
+            list(reversed(spans_b)), list(reversed(spans_a)), reviewed_sentence_count=5
+        )
+        for key in (
+            "reviewed_sentence_count",
+            "sentence_precision",
+            "sentence_recall",
+            "sentence_f1",
+            "exact_f1",
+            "iou_f1",
+            "coverage",
+            "overreach",
+            "mean_start_boundary_deviation",
+            "mean_end_boundary_deviation",
+            "document_presence_agreement",
+        ):
+            assert forward[key] == pytest.approx(reverse[key]) if isinstance(
+                forward[key], float
+            ) else forward[key] == reverse[key]
+        assert forward["sentence_precision"] == pytest.approx(forward["sentence_recall"])
+
+    # Asymmetric counts check exact symmetric formulas:
+    # A={0,1} (2 sentences), B={1,2,3} (3 sentences) -> tp=1, union=4, sym_diff=3
+    asym = evidence_metrics.pair_metrics([(0, 1)], [(1, 3)], reviewed_sentence_count=5)
+    assert asym["sentence_precision"] == pytest.approx(0.5 * (1 / 3 + 1 / 2))
+    assert asym["sentence_recall"] == pytest.approx(0.5 * (1 / 3 + 1 / 2))
+    assert asym["overreach"] == pytest.approx(3 / 4)
+
+    empty_vs_nonempty = evidence_metrics.pair_metrics(
+        [], [(0, 1)], reviewed_sentence_count=5
+    )
+    assert empty_vs_nonempty["sentence_precision"] == pytest.approx(0.0)
+    assert empty_vs_nonempty["sentence_recall"] == pytest.approx(0.0)
+    assert empty_vs_nonempty["overreach"] == pytest.approx(1.0)
+
+
+def test_compute_evidence_iaa_is_invariant_to_user_id_creation_order(db):
+    from al_medlit.corpus import service as corpus_service
+    from al_medlit.corpus.schemas import DocumentCreate
+    from al_medlit.evidence.models import (
+        EvidenceBlockAnnotation,
+        EvidenceReviewCoverage,
+        EvidenceTarget,
+        EvidenceTargetVersion,
+    )
+
+    def run_for_order(first_username: str, second_username: str):
+        first_user = User(
+            username=f"{first_username}-{first_username}-order-{second_username}",
+            password_hash="test",
+            display_name=first_username,
+        )
+        second_user = User(
+            username=f"{second_username}-{first_username}-order-{second_username}",
+            password_hash="test",
+            display_name=second_username,
+        )
+        db.add_all([first_user, second_user])
+        db.flush()
+        # Normalize usernames to alice/bob after controlling User.id order.
+        alice = first_user if first_username == "alice" else second_user
+        bob = second_user if first_username == "alice" else first_user
+        ws = workspace_service.ensure_default_workspace(db)
+        project = Project(
+            name=f"iaa-order-{first_username}-{second_username}",
+            annotation_schema={"labels": {}},
+            settings={},
+            workspace_id=ws.id,
+        )
+        db.add(project)
+        db.flush()
+        task = ProjectTask(
+            project_id=project.id,
+            annotation_type="evidence_block",
+            display_name="Evidence",
+        )
+        db.add(task)
+        db.flush()
+        target = EvidenceTarget(
+            project_id=project.id,
+            task_id=task.id,
+            key="benefit",
+            name="Benefit",
+            is_active=True,
+        )
+        db.add(target)
+        db.flush()
+        tv = EvidenceTargetVersion(target_id=target.id, version_number=1, text="T")
+        db.add(tv)
+        db.flush()
+        target.active_version_id = tv.id
+        guideline = GuidelineVersion(project_id=project.id, version_label="v1")
+        db.add(guideline)
+        db.flush()
+        doc = corpus_service.create_document(
+            db,
+            DocumentCreate(
+                project_id=project.id,
+                text="One. Two. Three. Four.",
+            ),
+            commit=False,
+        )
+        db.flush()
+        sentences = doc.active_structure_version.sentences
+        for reviewer, start_idx, end_idx in ((alice, 0, 1), (bob, 1, 3)):
+            db.add(
+                TaskAssignment(
+                    project_id=project.id,
+                    task_id=task.id,
+                    document_id=doc.id,
+                    assignee_user_id=reviewer.id,
+                    annotator_id=reviewer.username,
+                    target_version_id=tv.id,
+                    structure_version_id=doc.active_structure_version_id,
+                    guideline_version_id=guideline.id,
+                    assignment_scope_key=f"scope-{reviewer.id}",
+                    status="submitted",
+                )
+            )
+            db.add(
+                EvidenceReviewCoverage(
+                    project_id=project.id,
+                    document_id=doc.id,
+                    structure_version_id=doc.active_structure_version_id,
+                    target_version_id=tv.id,
+                    guideline_version_id=guideline.id,
+                    reviewer_user_id=reviewer.id,
+                    start_sentence_id=sentences[0].id,
+                    end_sentence_id=sentences[3].id,
+                    start_sentence_ordinal=0,
+                    end_sentence_ordinal=3,
+                )
+            )
+            ann = Annotation(
+                project_id=project.id,
+                document_id=doc.id,
+                annotation_type="evidence_block",
+                label="evidence_block",
+                start_offset=sentences[start_idx].start_offset,
+                end_offset=sentences[end_idx].end_offset,
+                source="human",
+                status="draft",
+                annotator_user_id=reviewer.id,
+                annotator_id=reviewer.username,
+                guideline_version_id=guideline.id,
+                structure_version_id=doc.active_structure_version_id,
+            )
+            ann.evidence_block = EvidenceBlockAnnotation(
+                structure_version_id=doc.active_structure_version_id,
+                target_version_id=tv.id,
+                start_sentence_id=sentences[start_idx].id,
+                end_sentence_id=sentences[end_idx].id,
+                start_sentence_ordinal=start_idx,
+                end_sentence_ordinal=end_idx,
+                labels=[],
+            )
+            db.add(ann)
+        # Ensure lexical sort matches alice < bob while DB IDs flip!
+        alice.username = f"a-alice-{first_username}"
+        bob.username = f"b-bob-{first_username}"
+        db.commit()
+        return service.compute_iaa(
+            db,
+            project_id=project.id,
+            annotation_type="evidence_block",
+            document_id=doc.id,
+            target_version_id=tv.id,
+        )
+
+    report_ab = run_for_order("alice", "bob")
+    # Rename usernames identically across both runs for comparison
+    report_ba = run_for_order("bob", "alice")
+
+    assert report_ab.annotator_ids[0].startswith("a-alice-")
+    assert report_ba.annotator_ids[0].startswith("a-alice-")
+    assert report_ab.evidence_metrics.pairs[0].left_annotator_id.startswith("a-alice-")
+    assert report_ba.evidence_metrics.pairs[0].left_annotator_id.startswith("a-alice-")
+    assert report_ab.evidence_metrics.pairs[0].left_block_count == (
+        report_ba.evidence_metrics.pairs[0].left_block_count
+    )
+    assert report_ab.evidence_metrics.aggregate == report_ba.evidence_metrics.aggregate
+    for field in (
+        "sentence_precision",
+        "sentence_recall",
+        "sentence_f1",
+        "exact_f1",
+        "iou_f1",
+        "coverage",
+        "overreach",
+        "mean_start_boundary_deviation",
+        "mean_end_boundary_deviation",
+    ):
+        assert getattr(report_ab.evidence_metrics.pairs[0], field) == getattr(
+            report_ba.evidence_metrics.pairs[0], field
+        )

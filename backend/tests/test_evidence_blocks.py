@@ -3,7 +3,6 @@ import json
 import pytest
 
 from al_medlit.annotation.models import Annotation
-from al_medlit.annotation.types import AnnotationValidationError
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_task_assigned
 from al_medlit.core.exceptions import ForbiddenError
@@ -2011,12 +2010,13 @@ def test_gold_block_policies_are_scoped_to_guideline_version(
         "end_sentence_id": sentences[sentence_index]["id"],
         "solo_gold": True,
     }
-    with pytest.raises(AnnotationValidationError, match=expected_error):
-        client.post(
-            adjudication_url,
-            json={**payload, "guideline_version_id": old_guideline_id},
-            headers=manager_headers,
-        )
+    rejected_old = client.post(
+        adjudication_url,
+        json={**payload, "guideline_version_id": old_guideline_id},
+        headers=manager_headers,
+    )
+    assert rejected_old.status_code == 422, rejected_old.text
+    assert expected_error in rejected_old.json()["detail"]
 
     new_gold = client.post(
         adjudication_url,

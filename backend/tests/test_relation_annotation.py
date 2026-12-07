@@ -521,3 +521,181 @@ def test_relaxed_mode_ignores_relation_constraints(client):
         tail_id=second["id"],
     )
     assert response.status_code == 200
+
+
+def test_patch_endpoint_revalidates_dependent_relations_in_strict_mode(client):
+    project = _create_strict_constrained_project(client, "strict-patch-endpoint-revalidation")
+    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    drug = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=0,
+        end_offset=9,
+        text_span="Ibuprofen",
+    )
+    adverse_event = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="AdverseEvent",
+        start_offset=17,
+        end_offset=42,
+        text_span="gastrointestinal bleeding",
+    )
+    relation = _create_relation(
+        client,
+        project["id"],
+        document["id"],
+        label="causes",
+        head_id=drug["id"],
+        tail_id=adverse_event["id"],
+    )
+    assert relation.status_code == 200
+
+    # Changing head label from Drug -> Disease violates causes(head=["Drug"]).
+    bad_head_patch = client.patch(
+        f"/api/annotations/{drug['id']}",
+        json={"label": "Disease"},
+    )
+    assert bad_head_patch.status_code == 422
+    assert "head" in bad_head_patch.json()["detail"]
+    assert client.get(f"/api/annotations/{drug['id']}").json()["label"] == "Drug"
+
+    # Changing tail label from AdverseEvent -> Disease violates causes(tail=["AdverseEvent"]).
+    bad_tail_patch = client.patch(
+        f"/api/annotations/{adverse_event['id']}",
+        json={"label": "Disease"},
+    )
+    assert bad_tail_patch.status_code == 422
+    assert "tail" in bad_tail_patch.json()["detail"]
+    assert (
+        client.get(f"/api/annotations/{adverse_event['id']}").json()["label"]
+        == "AdverseEvent"
+    )
+
+    # Valid update (e.g. keeping valid label or updating offsets) still succeeds.
+    good_patch = client.patch(
+        f"/api/annotations/{drug['id']}",
+        json={"label": "Drug", "status": "accepted"},
+    )
+    assert good_patch.status_code == 200
+    assert good_patch.json()["status"] == "accepted"
+
+
+def test_human_patch_strips_confidence_while_validating_bounds(client, db):
+    from al_medlit.annotation import service as annotation_service
+    from al_medlit.annotation.schemas import AnnotationUpdate
+
+    project = _create_project(client, "patch-strip-confidence")
+    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    entity = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=0,
+        end_offset=9,
+        text_span="Ibuprofen",
+    )
+    assert entity["confidence"] is None
+
+    patched = client.patch(
+        f"/api/annotations/{entity['id']}",
+        json={"label": "Medicine", "confidence": 0.99},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["label"] == "Medicine"
+    assert patched.json()["confidence"] is None
+
+    null_patch = client.patch(
+        f"/api/annotations/{entity['id']}",
+        json={"confidence": None},
+    )
+    assert null_patch.status_code == 200
+    assert null_patch.json()["confidence"] is None
+
+    out_of_range = client.patch(
+        f"/api/annotations/{entity['id']}",
+        json={"confidence": 1.5},
+    )
+    assert out_of_range.status_code == 422
+
+    # Service-layer check too:
+    updated = annotation_service.update_annotation(
+        db,
+        entity["id"],
+        AnnotationUpdate(confidence=0.75),
+        actor_user_id=entity["annotator_user_id"],
+    )
+    assert updated is not None
+    assert updated.confidence is None
+
+
+def test_list_annotations_uses_document_member_when_project_id_omitted(client, db):
+    from al_medlit.auth.models import User
+    from al_medlit.auth.security import create_access_token
+    from al_medlit.corpus import service as corpus_service
+    from al_medlit.corpus.schemas import DocumentCreate
+    from al_medlit.project.models import Project
+    from al_medlit.workspace import service as workspace_service
+
+    owner_a = User(username="list-ann-owner-a", password_hash="x", display_name="OA")
+    owner_b = User(username="list-ann-owner-b", password_hash="x", display_name="OB")
+    hybrid = User(username="list-ann-hybrid", password_hash="x", display_name="HY")
+    annotator_b = User(username="list-ann-b", password_hash="x", display_name="AB")
+    db.add_all([owner_a, owner_b, hybrid, annotator_b])
+    db.flush()
+
+    ws_a = workspace_service.create_team_workspace(db, owner_a, "WS A")
+    ws_b = workspace_service.create_team_workspace(db, owner_b, "WS B")
+    # hybrid is annotator in WS A, manager in WS B
+    workspace_service.add_member(db, ws_a.id, hybrid.id, role="annotator")
+    workspace_service.add_member(db, ws_b.id, hybrid.id, role="manager")
+    workspace_service.add_member(db, ws_b.id, annotator_b.id, role="annotator")
+
+    project_b = Project(name="Proj B", workspace_id=ws_b.id)
+    db.add(project_b)
+    db.flush()
+    doc_b = corpus_service.create_document(
+        db,
+        DocumentCreate(project_id=project_b.id, text="Aspirin reduces fever."),
+        commit=False,
+    )
+    db.commit()
+
+    ab_headers = {"Authorization": f"Bearer {create_access_token(str(annotator_b.id))}"}
+    hybrid_headers = {"Authorization": f"Bearer {create_access_token(str(hybrid.id))}"}
+
+    created = client.post(
+        "/api/annotations",
+        json={
+            "project_id": project_b.id,
+            "document_id": doc_b.id,
+            "annotation_type": "entity",
+            "label": "Drug",
+            "start_offset": 0,
+            "end_offset": 7,
+            "text_span": "Aspirin",
+        },
+        headers=ab_headers,
+    )
+    assert created.status_code == 200, created.text
+
+    # Without project_id, hybrid (manager in WS B) must be allowed to filter by annotator_b.
+    manager_view = client.get(
+        "/api/annotations",
+        params={"document_id": doc_b.id, "annotator_id": annotator_b.username},
+        headers=hybrid_headers,
+    )
+    assert manager_view.status_code == 200, manager_view.text
+    assert [row["id"] for row in manager_view.json()] == [created.json()["id"]]
+
+    # Annotator in WS B cannot view hybrid's or owner_b's annotations via document_id only.
+    denied_view = client.get(
+        "/api/annotations",
+        params={"document_id": doc_b.id, "annotator_id": hybrid.username},
+        headers=ab_headers,
+    )
+    assert denied_view.status_code == 403

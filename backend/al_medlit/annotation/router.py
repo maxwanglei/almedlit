@@ -20,6 +20,7 @@ from al_medlit.auth.tenancy import (
     assert_annotation_references_access,
     assert_assigned_document_member,
     assert_assigned_document_member_if_exists,
+    assert_document_resource_access,
     assert_global_manager_scope,
     assert_guideline_version_member_if_exists,
     assert_project_member,
@@ -209,10 +210,17 @@ def list_annotations(
     db: Session = Depends(get_db),
 ):
     member = None
-    if project_id is not None:
+    if project_id is not None and document_id is not None:
+        member = assert_document_resource_access(
+            db,
+            current_user,
+            project_id=project_id,
+            document_id=document_id,
+        )
+    elif project_id is not None:
         member = assert_project_member(db, current_user, project_id)
-    if document_id is not None:
-        assert_assigned_document_member(db, current_user, document_id)
+    elif document_id is not None:
+        member = assert_assigned_document_member(db, current_user, document_id)
     if annotator_id is not None and annotator_id != current_user.username:
         if member is not None:
             if not has_assignment_bypass(current_user, member):
@@ -345,6 +353,13 @@ def list_evidence_commands(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if document_id is not None:
+        assert_document_resource_access(
+            db,
+            current_user,
+            project_id=project_id,
+            document_id=document_id,
+        )
     return evidence_service.list_commands(
         db,
         project_id=project_id,
@@ -357,6 +372,7 @@ def list_evidence_commands(
             if mine_only or not has_assignment_bypass(current_user, member)
             else None
         ),
+        user=current_user,
     )
 
 
@@ -577,6 +593,8 @@ def update_annotation(
                 document_id=existing.document_id,
                 annotation_ids=(head_id, tail_id),
             )
+    if "confidence" in payload.model_fields_set:
+        payload.confidence = None
     try:
         annotation = service.update_annotation(
             db,

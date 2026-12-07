@@ -67,6 +67,11 @@ def get_annotation_workbench(
         # every assignee here overlays foreign annotations as if they were local.
         assignee_user_id=current_user.id,
     )
+    assignments = [
+        assignment
+        for assignment in assignments
+        if assignment.status != "withdrawn"
+    ]
     active_guideline = guideline_service.get_active_guideline(db, project.id)
     project_tasks = project_service.list_project_tasks(
         db,
@@ -89,7 +94,7 @@ def get_annotation_workbench(
     assignments = [
         assignment
         for assignment in assignments
-        if assignment.task_id in visible_task_ids and assignment.status != "withdrawn"
+        if assignment.task_id in visible_task_ids
     ]
     pinned_guideline_ids = {
         assignment.guideline_version_id

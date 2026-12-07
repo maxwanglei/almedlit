@@ -1381,6 +1381,32 @@ def reopen_personal_task_assignment(
         raise ForbiddenError("Only the assignment owner can reopen personal work")
     if assignment.status != "submitted":
         raise ConflictError("Only a submitted personal assignment can be reopened")
+    if not task.enabled:
+        raise ConflictError("Disabled project tasks cannot be reopened")
+    active_structure_version_id = getattr(document, "active_structure_version_id", None)
+    if assignment.structure_version_id != active_structure_version_id:
+        raise ConflictError("Assignments for a superseded document structure cannot be reopened")
+    active_guideline = guideline_service.get_active_guideline(db, project_id)
+    active_guideline_id = active_guideline.id if active_guideline is not None else None
+    if assignment.guideline_version_id != active_guideline_id:
+        raise ConflictError("Assignments for an inactive guideline version cannot be reopened")
+    if task.annotation_type == "evidence_block":
+        target_version = (
+            db.get(EvidenceTargetVersion, assignment.target_version_id)
+            if assignment.target_version_id is not None
+            else None
+        )
+        target = target_version.target if target_version is not None else None
+        if (
+            target is None
+            or target.project_id != project_id
+            or target.task_id != task.id
+            or not target.is_active
+            or target.active_version_id != assignment.target_version_id
+        ):
+            raise ConflictError(
+                "Assignments for an inactive or superseded target version cannot be reopened"
+            )
     if _has_open_assignment_round(
         db,
         task_id=assignment.task_id,
@@ -1427,7 +1453,26 @@ def delete_task_assignment(db: Session, project_id: int, assignment_id: int) -> 
         raise ConflictError("Task assignment cannot be deleted after submissions or work exist")
     if assignment.status not in {"assigned", "in_progress", "blocked"}:
         raise ConflictError("Finalized task assignments cannot be deleted")
-    db.delete(assignment)
+    other_assignments_exist = (
+        db.query(TaskAssignment.id)
+        .filter(
+            TaskAssignment.project_id == project_id,
+            TaskAssignment.id != assignment.id,
+        )
+        .first()
+        is not None
+    )
+    if other_assignments_exist:
+        db.delete(assignment)
+    else:
+        metadata = dict(assignment.metadata_ or {})
+        metadata["withdrawal"] = {
+            "reason": "sole_assignment_deleted",
+            "withdrawn_at": utc_now().isoformat(),
+            "prior_status": assignment.status,
+        }
+        assignment.metadata_ = metadata
+        assignment.status = "withdrawn"
     _commit_or_conflict(
         db,
         "Task assignment cannot be deleted because dependent records exist",

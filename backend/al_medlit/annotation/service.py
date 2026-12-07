@@ -206,7 +206,12 @@ def _validate_annotation_values(
     _validate_relation_uniqueness(db, values, self_id=self_id)
 
 
-def _validate_project_annotation_config(db: Session, values: dict) -> None:
+def _validate_project_annotation_config(
+    db: Session,
+    values: dict,
+    *,
+    endpoint_label_overrides: dict[int, str] | None = None,
+) -> None:
     project = db.get(Project, values["project_id"])
     if project is None or project.annotation_validation_mode != "strict":
         return
@@ -251,8 +256,11 @@ def _validate_project_annotation_config(db: Session, values: dict) -> None:
         allowed_side_labels = constraint.get(side) or []
         if not allowed_side_labels:
             continue
-        target = db.get(Annotation, annotation_id)
-        target_label = target.label if target is not None else "missing"
+        if endpoint_label_overrides and annotation_id in endpoint_label_overrides:
+            target_label = endpoint_label_overrides[annotation_id]
+        else:
+            target = db.get(Annotation, annotation_id)
+            target_label = target.label if target is not None else "missing"
         if target_label not in allowed_side_labels:
             raise annotation_types.AnnotationValidationError(
                 f"Relation '{label}' requires a {side} annotation labeled one of "
@@ -552,13 +560,47 @@ def update_annotation(
             actor_user_id=actor_user_id,
             required_assignment_id=required_assignment_id,
         )
-    annotation = (
-        db.query(Annotation)
-        .filter(Annotation.id == annotation_id)
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
+    related_lock_ids: list[int] = []
+    if candidate.annotation_type != "relation":
+        related_lock_ids = [
+            row[0]
+            for row in db.query(Annotation.id)
+            .filter(
+                Annotation.project_id == candidate.project_id,
+                Annotation.document_id == candidate.document_id,
+                Annotation.annotation_type == "relation",
+                or_(
+                    Annotation.head_annotation_id == annotation_id,
+                    Annotation.tail_annotation_id == annotation_id,
+                ),
+            )
+            .order_by(Annotation.id.asc())
+            .all()
+        ]
+    else:
+        related_lock_ids = [
+            aid
+            for aid in (
+                candidate.head_annotation_id,
+                candidate.tail_annotation_id,
+                updates.get("head_annotation_id"),
+                updates.get("tail_annotation_id"),
+            )
+            if isinstance(aid, int) and not isinstance(aid, bool)
+        ]
+    lock_ids = sorted({annotation_id, *related_lock_ids})
+    locked_rows = {
+        row.id: row
+        for row in (
+            db.query(Annotation)
+            .filter(Annotation.id.in_(lock_ids))
+            .order_by(Annotation.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+    }
+    annotation = locked_rows.get(annotation_id)
     if annotation is None:
         return None
     if actor_user_id is not None:
@@ -566,6 +608,9 @@ def update_annotation(
             raise ForbiddenError("Annotation belongs to another annotator")
         if annotation.source != "human" or annotation.status == "gold":
             raise ConflictError("Model and gold annotations are read-only")
+    if actor_user_id is not None or annotation.source == "human":
+        if "confidence" in updates:
+            updates["confidence"] = None
     if evidence_payload is not None or expected_revision is not None:
         raise annotation_types.AnnotationValidationError(
             "Evidence mutation fields are only valid for evidence_block annotations"
@@ -591,6 +636,36 @@ def update_annotation(
     }
     _validate_annotation_values(db, merged_values, self_id=annotation.id)
     _validate_project_annotation_config(db, merged_values)
+    if annotation.annotation_type != "relation":
+        dependent_relations = (
+            db.query(Annotation)
+            .filter(
+                Annotation.project_id == annotation.project_id,
+                Annotation.document_id == annotation.document_id,
+                Annotation.annotation_type == "relation",
+                or_(
+                    Annotation.head_annotation_id == annotation.id,
+                    Annotation.tail_annotation_id == annotation.id,
+                ),
+            )
+            .order_by(Annotation.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        for dependent in dependent_relations:
+            _validate_project_annotation_config(
+                db,
+                {
+                    "project_id": dependent.project_id,
+                    "document_id": dependent.document_id,
+                    "annotation_type": dependent.annotation_type,
+                    "label": dependent.label,
+                    "head_annotation_id": dependent.head_annotation_id,
+                    "tail_annotation_id": dependent.tail_annotation_id,
+                },
+                endpoint_label_overrides={annotation.id: merged_values["label"]},
+            )
     document = db.get(Document, annotation.document_id)
     if document is not None:
         if {"start_offset", "end_offset"} & updates.keys() and "text_span" not in updates:
@@ -603,6 +678,8 @@ def update_annotation(
 
     for field, value in updates.items():
         setattr(annotation, field, value)
+    if actor_user_id is not None or annotation.source == "human":
+        annotation.confidence = None
 
     db.commit()
     db.refresh(annotation)

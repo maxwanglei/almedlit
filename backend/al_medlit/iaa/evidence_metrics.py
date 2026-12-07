@@ -95,23 +95,42 @@ def pair_metrics(
     *,
     reviewed_sentence_count: int,
 ) -> dict:
+    left_sorted = sorted(left)
+    right_sorted = sorted(right)
     left_sentences = {
-        ordinal for start, end in left for ordinal in range(start, end + 1)
+        ordinal for start, end in left_sorted for ordinal in range(start, end + 1)
     }
     right_sentences = {
-        ordinal for start, end in right for ordinal in range(start, end + 1)
+        ordinal for start, end in right_sorted for ordinal in range(start, end + 1)
     }
     sentence_tp = len(left_sentences & right_sentences)
-    sentence_precision, sentence_recall, sentence_f1 = _prf(
+    p_lr, r_lr, sentence_f1 = _prf(
         sentence_tp, len(right_sentences), len(left_sentences)
     )
-    matching = maximum_weight_matching(left, right)
-    exact_matches = sum(1 for _i, _j, iou in matching if iou == 1.0)
-    _exact_p, _exact_r, exact_f1 = _prf(exact_matches, len(right), len(left))
+    symmetric_pr = 0.5 * (p_lr + r_lr)
+    sentence_precision = symmetric_pr
+    sentence_recall = symmetric_pr
+
+    # Canonicalize pair order so Hungarian tie-breaking is invariant to argument order.
+    if left_sorted <= right_sorted:
+        matching = maximum_weight_matching(left_sorted, right_sorted)
+        matched_spans = [
+            (left_sorted[i], right_sorted[j], iou) for i, j, iou in matching
+        ]
+    else:
+        matching = maximum_weight_matching(right_sorted, left_sorted)
+        matched_spans = [
+            (right_sorted[i], left_sorted[j], iou) for i, j, iou in matching
+        ]
+
+    exact_matches = sum(1 for _l, _r, iou in matched_spans if iou == 1.0)
+    _exact_p, _exact_r, exact_f1 = _prf(
+        exact_matches, len(right_sorted), len(left_sorted)
+    )
     iou_f1 = {}
     for threshold in (0.25, 0.5, 0.75):
-        matches = sum(1 for _i, _j, iou in matching if iou >= threshold)
-        _p, _r, score = _prf(matches, len(right), len(left))
+        matches = sum(1 for _l, _r, iou in matched_spans if iou >= threshold)
+        _p, _r, score = _prf(matches, len(right_sorted), len(left_sorted))
         iou_f1[f"{threshold:.2f}"] = score
     positive_union = left_sentences | right_sentences
     positive_intersection = left_sentences & right_sentences
@@ -119,18 +138,24 @@ def pair_metrics(
         len(positive_intersection) / len(positive_union) if positive_union else 1.0
     )
     overreach = (
-        len(right_sentences - left_sentences) / len(right_sentences)
-        if right_sentences
+        len(left_sentences ^ right_sentences) / len(positive_union)
+        if positive_union
         else 0.0
     )
-    positive_matches = [(i, j) for i, j, iou in matching if iou > 0]
+    positive_matches = [
+        (left_span, right_span)
+        for left_span, right_span, iou in matched_spans
+        if iou > 0
+    ]
     if positive_matches:
-        start_deviation = sum(abs(left[i][0] - right[j][0]) for i, j in positive_matches) / len(
-            positive_matches
-        )
-        end_deviation = sum(abs(left[i][1] - right[j][1]) for i, j in positive_matches) / len(
-            positive_matches
-        )
+        start_deviation = sum(
+            abs(left_span[0] - right_span[0])
+            for left_span, right_span in positive_matches
+        ) / len(positive_matches)
+        end_deviation = sum(
+            abs(left_span[1] - right_span[1])
+            for left_span, right_span in positive_matches
+        ) / len(positive_matches)
     else:
         start_deviation = None
         end_deviation = None

@@ -6,8 +6,13 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
-from al_medlit.auth.tenancy import resource_access_clause
-from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
+from al_medlit.auth.tenancy import has_assignment_bypass, resource_access_clause
+from al_medlit.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from al_medlit.core.storage import ObjectStorage
 from al_medlit.corpus.models import Document
 from al_medlit.project import service as project_service
@@ -16,6 +21,7 @@ from al_medlit.storage_reclaim import service as storage_reclaim_service
 from al_medlit.submission.models import AnnotationSubmission
 from al_medlit.submission.schemas import SubmissionCreate
 from al_medlit.submission.snapshot import build_snapshot
+from al_medlit.workspace import service as workspace_service
 
 OPEN_ASSIGNMENT_STATUSES = ("assigned", "in_progress", "blocked")
 logger = logging.getLogger(__name__)
@@ -62,11 +68,17 @@ def _finalize_assignments(
     annotator_user_id: int,
     assignment_id: int | None = None,
 ) -> None:
-    query = db.query(TaskAssignment).filter(
-        TaskAssignment.project_id == project_id,
-        TaskAssignment.document_id == document_id,
-        TaskAssignment.status.in_(OPEN_ASSIGNMENT_STATUSES),
-        TaskAssignment.assignee_user_id == annotator_user_id,
+    query = (
+        db.query(TaskAssignment)
+        .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
+        .filter(
+            TaskAssignment.project_id == project_id,
+            TaskAssignment.document_id == document_id,
+            TaskAssignment.status.in_(OPEN_ASSIGNMENT_STATUSES),
+            TaskAssignment.assignee_user_id == annotator_user_id,
+            ProjectTask.project_id == project_id,
+            ProjectTask.enabled.is_(True),
+        )
     )
     if assignment_id is not None:
         query = query.filter(TaskAssignment.id == assignment_id)
@@ -134,7 +146,10 @@ def create_submission(
                 TaskAssignment.project_id == project_id,
                 TaskAssignment.document_id == document_id,
                 TaskAssignment.assignee_user_id == annotator_user_id,
+                TaskAssignment.status.in_(OPEN_ASSIGNMENT_STATUSES),
+                ProjectTask.project_id == project_id,
                 ProjectTask.annotation_type == "evidence_block",
+                ProjectTask.enabled.is_(True),
             )
             .first()
         )
@@ -147,64 +162,109 @@ def create_submission(
             )
             actor_has_assignment = (
                 db.query(TaskAssignment.id)
+                .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
                 .filter(
                     TaskAssignment.project_id == project_id,
                     TaskAssignment.document_id == document_id,
                     TaskAssignment.assignee_user_id == annotator_user_id,
+                    TaskAssignment.status != "withdrawn",
+                    ProjectTask.project_id == project_id,
+                    ProjectTask.enabled.is_(True),
                 )
                 .first()
                 is not None
             )
             if project_has_assignments and not actor_has_assignment:
                 raise ValidationError("assignment_id is required for assignment-managed team work")
-    if assignment is not None and assignment.task.annotation_type == "evidence_block":
-        from al_medlit.evidence.service import (
-            _lock_evidence_scope,
-            assignment_has_full_review_coverage,
-        )
-
-        if assignment.target_version_id is not None:
-            _lock_evidence_scope(db, assignment.target_version_id)
-        assignment = (
-            db.query(TaskAssignment)
-            .filter(TaskAssignment.id == assignment.id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
-        if not assignment_has_full_review_coverage(db, assignment):
-            raise ValidationError(
-                "Evidence assignment requires full reviewed coverage before submission"
+    if assignment is not None:
+        if assignment.task.annotation_type == "evidence_block":
+            from al_medlit.evidence.service import (
+                _lock_evidence_scope,
+                assignment_has_full_review_coverage,
             )
-    elif assignment is not None:
-        assignment = (
-            db.query(TaskAssignment)
-            .filter(TaskAssignment.id == assignment.id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
+
+            if assignment.target_version_id is not None:
+                _lock_evidence_scope(db, assignment.target_version_id)
+            assignment = (
+                db.query(TaskAssignment)
+                .filter(TaskAssignment.id == assignment.id)
+                .populate_existing()
+                .with_for_update()
+                .one()
+            )
+        else:
+            assignment = (
+                db.query(TaskAssignment)
+                .filter(TaskAssignment.id == assignment.id)
+                .populate_existing()
+                .with_for_update()
+                .one()
+            )
+
+    if data.kind == "re_export" and assignment is not None and actor is not None:
+        actor_member = workspace_service.get_member(db, project.workspace_id, actor.id)
+        if not actor.is_superuser and (
+            actor_member is None or not has_assignment_bypass(actor, actor_member)
+        ):
+            if assignment.assignee_user_id != actor.id:
+                raise ForbiddenError("Cannot re-export another annotator's work")
+            if assignment.status == "withdrawn":
+                raise ForbiddenError("Cannot re-export a withdrawn task assignment")
+            if not assignment.task.enabled:
+                raise ForbiddenError("Cannot re-export a disabled project task")
 
     if data.kind == "submission" and assignment is not None:
         if assignment.status not in OPEN_ASSIGNMENT_STATUSES:
             raise ConflictError("Task assignment has already reached a final status")
+        if not assignment.task.enabled:
+            raise ValidationError("Disabled project tasks cannot be submitted")
+        if assignment.task.annotation_type == "evidence_block" and not (
+            assignment_has_full_review_coverage(db, assignment)
+        ):
+            raise ValidationError(
+                "Evidence assignment requires full reviewed coverage before submission"
+            )
     elif data.kind == "submission" and annotator_user_id is not None:
         actor_assignments = (
             db.query(TaskAssignment)
+            .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
             .filter(
                 TaskAssignment.project_id == project_id,
                 TaskAssignment.document_id == document_id,
                 TaskAssignment.assignee_user_id == annotator_user_id,
+                TaskAssignment.status != "withdrawn",
+                ProjectTask.project_id == project_id,
+                ProjectTask.enabled.is_(True),
             )
             .order_by(TaskAssignment.id)
             .populate_existing()
-            .with_for_update()
+            .with_for_update(of=TaskAssignment)
             .all()
         )
         if actor_assignments and not any(
             candidate.status in OPEN_ASSIGNMENT_STATUSES for candidate in actor_assignments
         ):
             raise ConflictError("All task assignments for this document are finalized")
+        if not actor_assignments:
+            has_any_tasks = (
+                db.query(ProjectTask.id)
+                .filter(ProjectTask.project_id == project_id)
+                .first()
+                is not None
+            )
+            has_enabled_tasks = (
+                db.query(ProjectTask.id)
+                .filter(
+                    ProjectTask.project_id == project_id,
+                    ProjectTask.enabled.is_(True),
+                )
+                .first()
+                is not None
+            )
+            if (has_any_tasks and not has_enabled_tasks) or (
+                project.workspace.kind == "individual" and has_any_tasks
+            ):
+                raise ValidationError("No enabled task assignment is available to submit")
         mutable_assignments = [
             candidate for candidate in actor_assignments
             if candidate.status in OPEN_ASSIGNMENT_STATUSES
@@ -226,19 +286,18 @@ def create_submission(
     payload = json.dumps(snapshot, indent=2, ensure_ascii=False).encode("utf-8")
 
     submission_metadata = dict(data.metadata_)
-    if "annotation_types" not in submission_metadata:
-        if assignment is not None:
-            submission_metadata["annotation_types"] = [assignment.task.annotation_type]
-        else:
-            annotation_types = sorted(
-                {
-                    ann["annotation_type"]
-                    for ann in snapshot["annotations"]
-                    if isinstance(ann, dict) and ann.get("annotation_type")
-                }
-            )
-            if annotation_types:
-                submission_metadata["annotation_types"] = annotation_types
+    if assignment is not None:
+        submission_metadata["annotation_types"] = [assignment.task.annotation_type]
+    else:
+        annotation_types = sorted(
+            {
+                ann["annotation_type"]
+                for ann in snapshot["annotations"]
+                if isinstance(ann, dict) and ann.get("annotation_type")
+            }
+        )
+        if annotation_types:
+            submission_metadata["annotation_types"] = annotation_types
 
     token = uuid4().hex
     submission = AnnotationSubmission(

@@ -66,11 +66,15 @@ def _compute_evidence_iaa(
             raise ValidationError(
                 "Evidence IAA cannot combine annotation rounds; specify structure_version_id"
             )
-    reviewer_ids = sorted({row.reviewer_user_id for row in coverage_rows})
+    raw_reviewer_ids = {row.reviewer_user_id for row in coverage_rows}
     usernames = {
         user.id: user.username
-        for user in db.query(User).filter(User.id.in_(reviewer_ids)).all()
+        for user in db.query(User).filter(User.id.in_(raw_reviewer_ids)).all()
     }
+    reviewer_ids = sorted(
+        raw_reviewer_ids,
+        key=lambda user_id: (usernames.get(user_id, ""), user_id),
+    )
     annotator_ids = [usernames.get(user_id, str(user_id)) for user_id in reviewer_ids]
     report = IaaReport(
         project_id=project_id,

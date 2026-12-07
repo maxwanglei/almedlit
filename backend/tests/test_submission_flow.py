@@ -784,3 +784,467 @@ def test_submission_reference_blocks_assignment_delete_and_reassignment(client):
     assert reassigned.status_code == 409
     deleted = client.delete(f"/api/projects/{project['id']}/assignments/{assignment['id']}")
     assert deleted.status_code == 409
+
+
+def test_submission_overwrites_client_annotation_types_on_server(
+    client, db, object_storage
+):
+    from al_medlit.submission.schemas import SubmissionCreate
+    from al_medlit.submission.service import create_submission
+
+    ctx = _setup_project_with_annotation(client)
+    project_id = ctx["project"]["id"]
+    document_id = ctx["document"]["id"]
+    alice_headers = {"Authorization": f"Bearer {client._token_for('alice')}"}
+
+    forged_http = client.post(
+        f"/api/projects/{project_id}/documents/{document_id}/submissions",
+        json={
+            "assignment_id": ctx["assignment"]["id"],
+            "metadata_": {"annotation_types": ["doc_label"], "note": "keep"},
+        },
+        headers=alice_headers,
+    )
+    assert forged_http.status_code == 200, forged_http.text
+    assert forged_http.json()["metadata_"] == {
+        "annotation_types": ["entity"],
+        "note": "keep",
+    }
+
+    # Open assignmentless project with existing entity annotation: client cannot
+    # overwrite annotation_types over HTTP or via direct service call.
+    open_project = client.post(
+        "/api/projects",
+        json={
+            "name": "open-annotation-types-overwrite",
+            "tasks": [{"annotation_type": "entity", "labels": []}],
+        },
+    ).json()
+    open_doc = client.post(
+        "/api/documents",
+        json={"project_id": open_project["id"], "title": "Doc", "text": "Aspirin helps."},
+    ).json()
+    client.post(
+        "/api/annotations",
+        json={
+            "project_id": open_project["id"],
+            "document_id": open_doc["id"],
+            "annotation_type": "entity",
+            "label": "Drug",
+            "start_offset": 0,
+            "end_offset": 7,
+            "text_span": "Aspirin",
+            "annotator_id": "bob",
+        },
+    )
+    bob_headers = {"Authorization": f"Bearer {client._token_for('bob')}"}
+    service_sub = create_submission(
+        db,
+        object_storage,
+        project_id=open_project["id"],
+        document_id=open_doc["id"],
+        data=SubmissionCreate(
+            annotator_id="bob",
+            kind="submission",
+            metadata_={"annotation_types": ["doc_label"]},
+        ),
+    )
+    assert service_sub.metadata_["annotation_types"] == ["entity"]
+
+    # Empty assignmentless HTTP submission must strip client-supplied annotation_types.
+    empty_doc = client.post(
+        "/api/documents",
+        json={"project_id": open_project["id"], "title": "Empty", "text": "No marks."},
+    ).json()
+    empty_http = client.post(
+        f"/api/projects/{open_project['id']}/documents/{empty_doc['id']}/submissions",
+        json={"kind": "submission", "metadata_": {"annotation_types": ["doc_label"]}},
+        headers=bob_headers,
+    )
+    assert empty_http.status_code == 200, empty_http.text
+    assert "annotation_types" not in empty_http.json()["metadata_"]
+
+
+def test_workbench_excludes_withdrawn_assignments_and_enforces_submission_reexport_rules(
+    client, db
+):
+    from al_medlit.annotation_workbench import service as workbench_service
+    from al_medlit.auth.models import User
+    from al_medlit.project.models import ProjectTask, TaskAssignment
+    from al_medlit.workspace.models import WorkspaceMember
+
+    project = client.post(
+        "/api/projects",
+        json={
+            "name": "withdrawn-disabled-submission-rules",
+            "tasks": [
+                {"annotation_type": "entity", "labels": [{"name": "Drug", "color": "#111"}]},
+                {"annotation_type": "doc_label", "labels": [{"name": "RCT", "color": "#222"}]},
+                {"annotation_type": "evidence_block", "labels": []},
+            ],
+        },
+    ).json()
+    tasks = {task["annotation_type"]: task for task in project["tasks"]}
+    document = client.post(
+        "/api/documents",
+        json={
+            "project_id": project["id"],
+            "title": "Multi-task doc",
+            "text": "Aspirin reduces fever. Outcomes improved.",
+        },
+    ).json()
+    target = client.post(
+        f"/api/projects/{project['id']}/evidence-targets",
+        json={
+            "task_id": tasks["evidence_block"]["id"],
+            "key": "benefit",
+            "name": "Benefit",
+            "initial_version": {"text": "Does aspirin help?"},
+        },
+    ).json()
+    client.post(
+        f"/api/projects/{project['id']}/evidence-targets/{target['id']}/activate",
+        json={"version_id": target["versions"][0]["id"]},
+    )
+
+    alice_headers = {"Authorization": f"Bearer {client._token_for('alice-rules')}"}
+    alice_user = db.query(User).filter(User.username == "alice-rules").one()
+    member = (
+        db.query(WorkspaceMember)
+        .filter_by(workspace_id=project["workspace_id"], user_id=alice_user.id)
+        .one()
+    )
+    member.role = "annotator"
+    db.commit()
+
+    entity_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": tasks["entity"]["id"],
+            "document_id": document["id"],
+            "assignee_user_id": alice_user.id,
+        },
+    ).json()
+    doc_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": tasks["doc_label"]["id"],
+            "document_id": document["id"],
+            "assignee_user_id": alice_user.id,
+        },
+    ).json()
+    ev_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": tasks["evidence_block"]["id"],
+            "document_id": document["id"],
+            "assignee_user_id": alice_user.id,
+            "target_version_id": target["versions"][0]["id"],
+        },
+    ).json()
+
+    # Withdraw doc_label and evidence_block assignments; entity stays active.
+    db.get(TaskAssignment, doc_assign["id"]).status = "withdrawn"
+    db.get(TaskAssignment, ev_assign["id"]).status = "withdrawn"
+    db.commit()
+
+    workbench = workbench_service.get_annotation_workbench(
+        db, document["id"], current_user=alice_user, member=member
+    )
+    assert [task.id for task in workbench.tasks] == [tasks["entity"]["id"]]
+    assert [task.id for task in workbench.project.tasks] == [tasks["entity"]["id"]]
+    assert [a.id for a in workbench.assignments] == [entity_assign["id"]]
+
+    # Non-bypass annotator cannot re-export withdrawn assignment, while manager can.
+    sub_url = f"/api/projects/{project['id']}/documents/{document['id']}/submissions"
+    denied_reexport = client.post(
+        sub_url,
+        json={"kind": "re_export", "assignment_id": doc_assign["id"]},
+        headers=alice_headers,
+    )
+    assert denied_reexport.status_code == 403
+
+    manager_withdrawn_reexport = client.post(
+        sub_url,
+        json={"kind": "re_export", "assignment_id": doc_assign["id"]},
+    )
+    assert manager_withdrawn_reexport.status_code == 200, manager_withdrawn_reexport.text
+
+    # Manager can re-export an open evidence assignment without full review coverage,
+    # whereas submission still requires full coverage.
+    ev_open_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": tasks["evidence_block"]["id"],
+            "document_id": document["id"],
+            "annotator_id": "bob-rules",
+            "target_version_id": target["versions"][0]["id"],
+        },
+    ).json()
+    ev_reexport = client.post(
+        sub_url,
+        json={"kind": "re_export", "assignment_id": ev_open_assign["id"]},
+    )
+    assert ev_reexport.status_code == 200, ev_reexport.text
+
+    # Withdrawn evidence_block assignment must not block assignmentless submit of entity.
+    submitted_entity = client.post(sub_url, json={}, headers=alice_headers)
+    assert submitted_entity.status_code == 200, submitted_entity.text
+    assert submitted_entity.json()["assignment_id"] == entity_assign["id"]
+
+    # Disabled task cannot be submitted or re-exported by restricted annotator.
+    active_doc_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": tasks["doc_label"]["id"],
+            "document_id": document["id"],
+            "assignee_user_id": alice_user.id,
+        },
+    ).json()
+    active_entity_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": tasks["entity"]["id"],
+            "document_id": document["id"],
+            "assignee_user_id": alice_user.id,
+            "guideline_version_id": client.post(
+                "/api/guidelines",
+                json={"project_id": project["id"], "version_label": "v2"},
+            ).json()["id"],
+        },
+    ).json()
+    db.get(ProjectTask, tasks["doc_label"]["id"]).enabled = False
+    db.commit()
+
+    disabled_submit = client.post(
+        sub_url,
+        json={"assignment_id": active_doc_assign["id"]},
+        headers=alice_headers,
+    )
+    assert disabled_submit.status_code == 422
+
+    disabled_reexport = client.post(
+        sub_url,
+        json={"kind": "re_export", "assignment_id": active_doc_assign["id"]},
+        headers=alice_headers,
+    )
+    assert disabled_reexport.status_code == 403
+
+    # Disabled task assignment must not trigger "multiple tasks are open" on assignmentless submit.
+    single_enabled_submit = client.post(sub_url, json={}, headers=alice_headers)
+    assert single_enabled_submit.status_code == 200, single_enabled_submit.text
+    assert single_enabled_submit.json()["assignment_id"] == active_entity_assign["id"]
+
+
+def test_deleting_sole_assignment_withdraws_instead_of_reopening_project(client, db):
+    from al_medlit.auth.models import User
+    from al_medlit.project.models import TaskAssignment
+    from al_medlit.workspace.models import WorkspaceMember
+
+    project = client.post(
+        "/api/projects",
+        json={
+            "name": "sole-assignment-delete",
+            "tasks": [{"annotation_type": "entity", "labels": []}],
+        },
+    ).json()
+    doc = client.post(
+        "/api/documents",
+        json={"project_id": project["id"], "title": "Doc", "text": "Aspirin."},
+    ).json()
+    alice_token = client._token_for("sole-alice")
+    bob_token = client._token_for("sole-bob")
+    for username in ("sole-alice", "sole-bob"):
+        user = db.query(User).filter_by(username=username).one()
+        db.query(WorkspaceMember).filter_by(
+            workspace_id=project["workspace_id"], user_id=user.id
+        ).update({"role": "annotator"})
+    db.commit()
+
+    alice_assign = client.post(
+        f"/api/projects/{project['id']}/assignments",
+        json={
+            "task_id": project["tasks"][0]["id"],
+            "document_id": doc["id"],
+            "annotator_id": "sole-alice",
+        },
+    ).json()
+
+    # Bob is forbidden while project is assignment-managed.
+    assert (
+        client.get(
+            f"/api/documents/{doc['id']}",
+            headers={"Authorization": f"Bearer {bob_token}"},
+        ).status_code
+        == 403
+    )
+
+    deleted = client.delete(
+        f"/api/projects/{project['id']}/assignments/{alice_assign['id']}"
+    )
+    assert deleted.status_code == 204, deleted.text
+
+    db.expire_all()
+    preserved = db.get(TaskAssignment, alice_assign["id"])
+    assert preserved is not None
+    assert preserved.status == "withdrawn"
+
+    # Deleting the sole assignment must NOT reopen the project to Bob or Alice.
+    assert (
+        client.get(
+            f"/api/documents/{doc['id']}",
+            headers={"Authorization": f"Bearer {bob_token}"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            f"/api/documents/{doc['id']}",
+            headers={"Authorization": f"Bearer {alice_token}"},
+        ).status_code
+        == 403
+    )
+
+
+def test_reopen_personal_assignment_requires_enabled_task_and_active_versions(
+    auth_client, auth_user, db
+):
+    from al_medlit.project.models import ProjectTask, TaskAssignment
+
+    project = auth_client.post(
+        "/api/projects",
+        json={
+            "name": "personal-reopen-checks",
+            "workspace_id": auth_user["workspace_id"],
+            "tasks": [
+                {"annotation_type": "entity", "labels": []},
+                {"annotation_type": "evidence_block", "labels": []},
+            ],
+        },
+    ).json()
+    tasks = {t["annotation_type"]: t for t in project["tasks"]}
+    doc = auth_client.post(
+        "/api/documents",
+        json={"project_id": project["id"], "title": "Paper", "text": "Aspirin helps."},
+    ).json()
+    guideline_v1 = auth_client.post(
+        "/api/guidelines",
+        json={"project_id": project["id"], "version_label": "v1"},
+    ).json()
+    target = auth_client.post(
+        f"/api/projects/{project['id']}/evidence-targets",
+        json={
+            "task_id": tasks["evidence_block"]["id"],
+            "key": "benefit",
+            "name": "Benefit",
+            "initial_version": {"text": "v1"},
+        },
+    ).json()
+    tv1 = target["versions"][0]["id"]
+    auth_client.post(
+        f"/api/projects/{project['id']}/evidence-targets/{target['id']}/activate",
+        json={"version_id": tv1},
+    )
+    structure = auth_client.get(f"/api/documents/{doc['id']}/structure").json()
+    assignments = auth_client.get(
+        f"/api/projects/{project['id']}/assignments", params={"scope": "mine"}
+    ).json()
+    entity_assign = next(
+        a for a in assignments if a["task_id"] == tasks["entity"]["id"]
+    )
+    ev_assign = next(
+        a for a in assignments if a["task_id"] == tasks["evidence_block"]["id"]
+    )
+
+    # Submit both assignments cleanly.
+    assert (
+        auth_client.post(
+            f"/api/projects/{project['id']}/documents/{doc['id']}/submissions",
+            json={"assignment_id": entity_assign["id"]},
+        ).status_code
+        == 200
+    )
+    assert (
+        auth_client.post(
+            f"/api/projects/{project['id']}/documents/{doc['id']}/evidence-review-coverage/mark-reviewed",
+            json={
+                "target_version_id": tv1,
+                "structure_version_id": structure["structure_version"]["id"],
+                "guideline_version_id": guideline_v1["id"],
+                "start_sentence_id": structure["sentences"][0]["id"],
+                "end_sentence_id": structure["sentences"][0]["id"],
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        auth_client.post(
+            f"/api/projects/{project['id']}/documents/{doc['id']}/submissions",
+            json={"assignment_id": ev_assign["id"]},
+        ).status_code
+        == 200
+    )
+
+    # 1. Disabled task cannot be reopened.
+    db.get(ProjectTask, tasks["entity"]["id"]).enabled = False
+    db.commit()
+    resp = auth_client.post(
+        f"/api/projects/{project['id']}/assignments/{entity_assign['id']}/reopen"
+    )
+    assert resp.status_code == 409
+    db.get(ProjectTask, tasks["entity"]["id"]).enabled = True
+    db.commit()
+
+    # 2. Deactivated evidence target cannot be reopened.
+    auth_client.post(
+        f"/api/projects/{project['id']}/evidence-targets/{target['id']}/deactivate"
+    )
+    resp = auth_client.post(
+        f"/api/projects/{project['id']}/assignments/{ev_assign['id']}/reopen"
+    )
+    assert resp.status_code == 409
+
+    # 3. Superseded target version cannot be reopened.
+    tv2 = auth_client.post(
+        f"/api/projects/{project['id']}/evidence-targets/{target['id']}/versions",
+        json={"text": "v2"},
+    ).json()["id"]
+    auth_client.post(
+        f"/api/projects/{project['id']}/evidence-targets/{target['id']}/activate",
+        json={"version_id": tv2},
+    )
+    resp = auth_client.post(
+        f"/api/projects/{project['id']}/assignments/{ev_assign['id']}/reopen"
+    )
+    assert resp.status_code == 409
+
+    # 4. Superseded guideline version cannot be reopened (even if open v2 is removed/not open).
+    auth_client.post(
+        "/api/guidelines",
+        json={"project_id": project["id"], "version_label": "v2"},
+    )
+    # Remove any auto-provisioned v2 round so only the version pin check triggers.
+    db.query(TaskAssignment).filter(
+        TaskAssignment.project_id == project["id"],
+        TaskAssignment.id.notin_([entity_assign["id"], ev_assign["id"]]),
+    ).delete(synchronize_session=False)
+    db.commit()
+    resp = auth_client.post(
+        f"/api/projects/{project['id']}/assignments/{entity_assign['id']}/reopen"
+    )
+    assert resp.status_code == 409
+
+    # 5. Superseded document structure cannot be reopened.
+    auth_client.post(
+        f"/api/documents/{doc['id']}/structure/rebuild",
+        json={"activate": True},
+    )
+    db.query(TaskAssignment).filter(
+        TaskAssignment.project_id == project["id"],
+        TaskAssignment.id.notin_([entity_assign["id"], ev_assign["id"]]),
+    ).delete(synchronize_session=False)
+    db.commit()
+    resp = auth_client.post(
+        f"/api/projects/{project['id']}/assignments/{entity_assign['id']}/reopen"
+    )
+    assert resp.status_code == 409
