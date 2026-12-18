@@ -1,0 +1,168 @@
+/* ==========================================================================
+   Aether Design System — Tokens & Optical Canvas
+   Adapted for AL-MedLit from aether/css/system.css with WCAG 2 AA contrast
+   calibration and self-hosted font stacks (no external font CDN imports).
+   ========================================================================== */
+
+:root {
+  /* Color — surfaces */
+  --ae-bg: #eef1f6;
+  --ae-bg-deep: #e3e8f1;
+  --ae-glass: rgba(255, 255, 255, 0.58);
+  --ae-glass-strong: rgba(255, 255, 255, 0.78);
+  --ae-glass-soft: rgba(255, 255, 255, 0.38);
+  --ae-raised: rgba(255, 255, 255, 0.88);
+  --ae-surface-solid: #f7f9fc;
+
+  /* Color — ink (WCAG 2 AA calibrated on pearl & white glass) */
+  --ae-ink: #1d1d1f;
+  --ae-ink-secondary: #54545a;
+  --ae-ink-tertiary: #5e5e65;
+  --ae-ink-placeholder: #73737a;
+  --ae-ink-inverse: #f5f5f7;
+
+  /* Color — accent & aurora */
+  --ae-accent: #0a84ff;
+  --ae-accent-ink: #005ecb;
+  --ae-accent-soft: rgba(10, 132, 255, 0.14);
+  --ae-accent-ring: rgba(10, 132, 255, 0.34);
+  --ae-aurora-a: #c9d6ff;
+  --ae-aurora-b: #e3d3ff;
+  --ae-aurora-c: #d8e4ff;
+
+  /* Color — semantic status tints (AA-safe text on glass) */
+  --ae-success-ink: #1a6b31;
+  --ae-success-surface: rgba(52, 199, 89, 0.14);
+  --ae-success-border: rgba(52, 199, 89, 0.34);
+  --ae-success-dot: #1f8a3e;
+
+  --ae-info-ink: #0056b3;
+  --ae-info-surface: rgba(10, 132, 255, 0.12);
+  --ae-info-border: rgba(10, 132, 255, 0.28);
+  --ae-info-dot: #0a84ff;
+
+  --ae-warning-ink: #804d00;
+  --ae-warning-surface: rgba(255, 159, 10, 0.16);
+  --ae-warning-border: rgba(255, 159, 10, 0.38);
+  --ae-warning-dot: #c97700;
+
+  --ae-error-ink: #a61b1b;
+  --ae-error-surface: rgba(255, 69, 58, 0.12);
+  --ae-error-border: rgba(255, 69, 58, 0.3);
+  --ae-error-dot: #b91c1c;
+  --ae-danger-solid: #b91c1c;
+  --ae-danger-solid-hover: #991b1b;
+
+  --ae-neutral-ink: #4a4a50;
+  --ae-neutral-surface: rgba(15, 23, 42, 0.05);
+  --ae-neutral-border: rgba(15, 23, 42, 0.1);
+  --ae-neutral-dot: #73737a;
+
+  /* Color — hairlines & bevels */
+  --ae-hairline: rgba(15, 23, 42, 0.08);
+  --ae-hairline-strong: rgba(15, 23, 42, 0.15);
+  --ae-bevel-light: rgba(255, 255, 255, 0.9);
+  --ae-bevel-soft: rgba(255, 255, 255, 0.55);
+  --ae-bevel-dark: rgba(15, 23, 42, 0.06);
+
+  /* Typography */
+  --ae-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display",
+    "Helvetica Neue", Arial, sans-serif;
+  --ae-font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --ae-text-display: 2.5rem;
+  --ae-text-h1: 2rem;
+  --ae-text-h2: 1.375rem;
+  --ae-text-body: 0.9375rem;
+  --ae-text-label: 0.8125rem;
+
+  --ae-tracking-display: -0.022em;
+  --ae-tracking-heading: -0.014em;
+  --ae-tracking-body: -0.002em;
+  --ae-tracking-label: 0.01em;
+  --ae-tracking-micro: 0.06em;
+
+  /* Spacing */
+  --ae-space-2xs: 0.25rem;
+  --ae-space-xs: 0.5rem;
+  --ae-space-sm: 0.75rem;
+  --ae-space-md: 1rem;
+  --ae-space-lg: 1.5rem;
+  --ae-space-xl: 2rem;
+  --ae-space-2xl: 3rem;
+
+  /* Radii */
+  --ae-radius-sm: 8px;
+  --ae-radius-md: 12px;
+  --ae-radius-lg: 16px;
+  --ae-radius-xl: 24px;
+  --ae-radius-2xl: 32px;
+  --ae-radius-full: 9999px;
+
+  /* Glass elevation */
+  --ae-bevel-inset: inset 1.5px 1.5px 0 0 var(--ae-bevel-light),
+    inset -1px -1px 0 0 var(--ae-bevel-soft),
+    inset 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --ae-bevel-pressed: inset 1px 1px 1px 0 rgba(15, 23, 42, 0.08),
+    inset -1px -1px 0 0 var(--ae-bevel-soft);
+  --ae-shadow-resting: 0 1px 2px rgba(15, 23, 42, 0.04),
+    0 12px 28px -10px rgba(15, 23, 42, 0.16);
+  --ae-shadow-raised: 0 2px 4px rgba(15, 23, 42, 0.06),
+    0 22px 44px -14px rgba(15, 23, 42, 0.22);
+  --ae-shadow-floating: 0 4px 8px rgba(15, 23, 42, 0.08),
+    0 32px 64px -16px rgba(15, 23, 42, 0.28);
+
+  --ae-blur: blur(20px) saturate(180%);
+  --ae-blur-soft: blur(12px) saturate(160%);
+
+  /* Focus */
+  --ae-focus-ring: 0 0 0 3px var(--ae-accent-ring);
+
+  /* Motion */
+  --ae-ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --ae-ease-spring: cubic-bezier(0.5, 1.6, 0.4, 1);
+  --ae-dur-fast: 140ms;
+  --ae-dur-med: 220ms;
+  --ae-dur-slow: 360ms;
+}
+
+html,
+body {
+  min-height: 100%;
+  background-color: var(--ae-bg);
+}
+
+body {
+  margin: 0;
+  font-family: var(--ae-font-sans);
+  font-size: var(--ae-text-body);
+  line-height: 1.55;
+  letter-spacing: var(--ae-tracking-body);
+  color: var(--ae-ink);
+  background-color: var(--ae-bg);
+  background-image:
+    radial-gradient(
+      900px 540px at 12% -10%,
+      var(--ae-aurora-a) 0%,
+      transparent 60%
+    ),
+    radial-gradient(
+      720px 480px at 95% 10%,
+      var(--ae-aurora-b) 0%,
+      transparent 60%
+    ),
+    radial-gradient(
+      640px 420px at 55% 110%,
+      var(--ae-aurora-c) 0%,
+      transparent 60%
+    );
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--ae-accent-soft);
+  color: var(--ae-ink);
+}

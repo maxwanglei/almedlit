@@ -20,6 +20,8 @@
   "dependencies": {
     "@astryxdesign/core": "^0.1.1",
     "@astryxdesign/theme-neutral": "^0.1.1",
+    "@fontsource/inter": "^5.3.2",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "immer": "^10.1.0",
     "lucide-react": "^1.18.0",
     "react": "^19.0.0",
