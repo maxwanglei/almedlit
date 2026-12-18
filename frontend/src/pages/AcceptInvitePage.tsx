@@ -1,21 +1,12 @@
 import LoadingState from "@/components/LoadingState";
 import { useEffect, useRef, useState } from "react";
-import type {
-  ComponentType,
-  FormEvent,
-  InputHTMLAttributes,
-  ReactElement,
-} from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
-import {
-  TextInput,
-  type TextInputProps,
-} from "@astryxdesign/core/TextInput";
+import type { FormEvent, ReactElement } from "react";
+import { ArrowRight, Lock, User } from "lucide-react";
 
 import { acceptInvite, getInvitePreview, logout } from "@/api/client";
 import BrandLogo from "@/components/BrandLogo";
 import type { InvitePreview } from "@/types/api";
+import { Banner, Button, TextInput } from "@/ui";
 
 interface AcceptInvitePageProps {
   token: string;
@@ -23,16 +14,6 @@ interface AcceptInvitePageProps {
   /** Called once membership exists so the shell can reload the session. */
   onAccepted: (workspaceId: number) => void;
 }
-
-type AuthTextInputProps = TextInputProps & {
-  autoComplete?: InputHTMLAttributes<HTMLInputElement>["autoComplete"];
-  autoCapitalize?: InputHTMLAttributes<HTMLInputElement>["autoCapitalize"];
-  spellCheck?: InputHTMLAttributes<HTMLInputElement>["spellCheck"];
-};
-
-// Mirrors the shim in LoginPage: TextInput forwards native attributes but its
-// public type omits autoComplete.
-const AuthTextInput = TextInput as ComponentType<AuthTextInputProps>;
 
 const PASSWORD_MIN_BYTES = 12;
 const PASSWORD_MAX_BYTES = 72;
@@ -234,6 +215,7 @@ export default function AcceptInvitePage({
           <Button
             label="Accept invite"
             variant="primary"
+            chipIcon={<ArrowRight size={16} strokeWidth={1.75} />}
             isDisabled={busy}
             isLoading={busy}
             className="auth-submit"
@@ -257,10 +239,11 @@ export default function AcceptInvitePage({
             : "Sign in to join with your existing account."}
         </p>
         <form key={mode} className="auth-form" onSubmit={handleSubmit}>
-          <AuthTextInput
+          <TextInput
             ref={usernameRef}
             className="auth-field-control"
             label="Username"
+            leadingIcon={<User size={16} strokeWidth={1.75} />}
             value={username}
             onChange={(value) => {
               setUsername(value);
@@ -277,9 +260,10 @@ export default function AcceptInvitePage({
             width="100%"
           />
           {mode === "register" ? (
-            <AuthTextInput
+            <TextInput
               className="auth-field-control"
               label="Display name"
+              leadingIcon={<User size={16} strokeWidth={1.75} />}
               value={displayName}
               onChange={setDisplayName}
               htmlName="displayName"
@@ -287,10 +271,11 @@ export default function AcceptInvitePage({
               width="100%"
             />
           ) : null}
-          <AuthTextInput
+          <TextInput
             ref={passwordRef}
             className="auth-field-control"
             label="Password"
+            leadingIcon={<Lock size={16} strokeWidth={1.75} />}
             type="password"
             value={password}
             onChange={(value) => {
@@ -318,6 +303,7 @@ export default function AcceptInvitePage({
           <Button
             label="Accept invite"
             variant="primary"
+            chipIcon={<ArrowRight size={16} strokeWidth={1.75} />}
             type="submit"
             isDisabled={busy}
             isLoading={busy}

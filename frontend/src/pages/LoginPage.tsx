@@ -1,34 +1,14 @@
 import { useRef, useState } from "react";
-import type {
-  ComponentType,
-  FormEvent,
-  InputHTMLAttributes,
-  ReactElement,
-} from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
-import { Selector } from "@astryxdesign/core/Selector";
-import {
-  TextInput,
-  type TextInputProps,
-} from "@astryxdesign/core/TextInput";
+import type { FormEvent, ReactElement } from "react";
+import { ArrowRight, Building2, Lock, User } from "lucide-react";
 
 import { login, register } from "@/api/client";
 import BrandLogo from "@/components/BrandLogo";
+import { Banner, Button, Selector, TextInput } from "@/ui";
 
 interface LoginPageProps {
   onAuthed: (justRegistered: boolean) => void;
 }
-
-type AuthTextInputProps = TextInputProps & {
-  autoComplete?: InputHTMLAttributes<HTMLInputElement>["autoComplete"];
-  autoCapitalize?: InputHTMLAttributes<HTMLInputElement>["autoCapitalize"];
-  spellCheck?: InputHTMLAttributes<HTMLInputElement>["spellCheck"];
-};
-
-// TextInput forwards native attributes to its input, but its current public
-// type omits autoComplete. Keep the compatibility shim local to the auth form.
-const AuthTextInput = TextInput as ComponentType<AuthTextInputProps>;
 
 export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -118,10 +98,11 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
           </div>
         </div>
         <form key={mode} className="auth-form" onSubmit={handleSubmit}>
-          <AuthTextInput
+          <TextInput
             ref={usernameRef}
             className="auth-field-control"
             label="Username"
+            leadingIcon={<User size={16} strokeWidth={1.75} />}
             value={username}
             onChange={(value) => {
               setUsername(value);
@@ -143,9 +124,10 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
           />
           {mode === "register" ? (
             <>
-              <AuthTextInput
+              <TextInput
                 className="auth-field-control"
                 label="Display name"
+                leadingIcon={<User size={16} strokeWidth={1.75} />}
                 value={displayName}
                 onChange={setDisplayName}
                 htmlName="displayName"
@@ -164,9 +146,10 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
                 width="100%"
               />
               {workspaceKind === "team" ? (
-                <AuthTextInput
+                <TextInput
                   className="auth-field-control"
                   label="Team name"
+                  leadingIcon={<Building2 size={16} strokeWidth={1.75} />}
                   value={workspaceName}
                   onChange={setWorkspaceName}
                   htmlName="workspaceName"
@@ -176,10 +159,11 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
               ) : null}
             </>
           ) : null}
-          <AuthTextInput
+          <TextInput
             ref={passwordRef}
             className="auth-field-control"
             label="Password"
+            leadingIcon={<Lock size={16} strokeWidth={1.75} />}
             type="password"
             value={password}
             onChange={(value) => {
@@ -211,6 +195,7 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
           <Button
             label={mode === "register" ? "Register" : "Sign in"}
             variant="primary"
+            chipIcon={<ArrowRight size={16} strokeWidth={1.75} />}
             type="submit"
             isDisabled={busy}
             isLoading={busy}

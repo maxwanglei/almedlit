@@ -1,0 +1,251 @@
+/* ==========================================================================
+   Aether Design System — Phase A Flagship Surfaces
+   Section 1: Auth & Onboarding
+   Section 2: My Work Dashboard
+   Section 3: Projects Directory, Floating Project Command Strip & Overview
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Section 1: Auth & Onboarding
+   -------------------------------------------------------------------------- */
+
+.app-shell.auth-shell,
+.app-shell.preset-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: clamp(20px, 4vw, 48px) clamp(16px, 3vw, 32px);
+  background: transparent;
+}
+
+.auth-panel,
+.preset-panel {
+  position: relative;
+  width: min(100%, 480px);
+  padding: clamp(28px, 4vw, 40px);
+  background: var(--ae-raised);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-floating);
+  overflow: hidden;
+}
+
+.preset-panel {
+  width: min(100%, 760px);
+}
+
+.auth-panel::after,
+.preset-panel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.45) 0%,
+    rgba(255, 255, 255, 0) 32%,
+    rgba(255, 255, 255, 0) 74%,
+    rgba(255, 255, 255, 0.24) 100%
+  );
+  mix-blend-mode: screen;
+}
+
+.auth-panel > *,
+.preset-panel > * {
+  position: relative;
+  z-index: 1;
+}
+
+.auth-heading {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.auth-heading .brand-logo--hero {
+  width: 78px;
+}
+
+.auth-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  margin-bottom: 6px;
+  padding: 2px 10px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-accent-soft);
+  border: 1px solid rgba(10, 132, 255, 0.24);
+  color: var(--ae-accent-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.auth-panel h1,
+.preset-panel h1 {
+  margin: 0;
+  font-family: var(--ae-font-sans);
+  font-size: clamp(1.75rem, 3vw, 2rem);
+  font-weight: 600;
+  line-height: 1.18;
+  letter-spacing: var(--ae-tracking-display);
+  color: var(--ae-ink);
+}
+
+.auth-panel p,
+.preset-panel p {
+  margin: 6px 0 0;
+  color: var(--ae-ink-secondary);
+  font-size: var(--ae-text-body);
+  line-height: 1.5;
+}
+
+.auth-panel p.invite-summary,
+.auth-panel p.account-action-summary {
+  margin-top: 20px;
+  color: var(--ae-ink);
+  font-size: 15px;
+}
+
+.auth-panel p.invite-mode-hint,
+.auth-panel p.account-action-instruction,
+.auth-panel p.account-action-expiry {
+  margin-top: 6px;
+  color: var(--ae-ink-secondary);
+  font-size: 14px;
+}
+
+.auth-form {
+  display: grid;
+  gap: 16px;
+  margin-top: 24px;
+}
+
+.auth-form label.ae-field-label {
+  font-weight: 500;
+  color: var(--ae-ink-secondary);
+}
+
+.auth-panel .auth-submit {
+  width: 100%;
+  justify-content: space-between;
+  padding-left: 22px;
+  padding-right: 6px;
+  min-height: 52px;
+}
+
+.auth-panel .auth-submit:not(:has(.ae-btn-chip)) {
+  justify-content: center;
+  padding: 0 22px;
+}
+
+.auth-panel .auth-submit > span:first-child {
+  flex: 1 1 auto;
+  text-align: center;
+}
+
+.auth-panel .auth-mode {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  margin-top: 14px;
+  padding: 0 16px;
+  min-height: 40px;
+  color: var(--ae-ink-secondary);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.auth-panel .auth-mode:hover {
+  color: var(--ae-ink);
+}
+
+.auth-panel .form-banner {
+  margin-top: 14px;
+}
+
+.auth-form .form-banner {
+  margin-top: 0;
+}
+
+/* Onboarding preset picker */
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 28px;
+}
+
+.preset-card.ae-clickable-card {
+  min-height: 152px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 22px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.preset-card.ae-clickable-card:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: var(--ae-hairline-strong);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-raised);
+}
+
+.preset-card.recommended.ae-clickable-card {
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(201, 214, 255, 0.34) 100%
+  );
+  border-color: rgba(10, 132, 255, 0.28);
+}
+
+.preset-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 12px;
+}
+
+.preset-card strong {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ae-ink);
+}
+
+.preset-card span.preset-card-blurb {
+  font-size: 14px;
+  line-height: 1.48;
+  color: var(--ae-ink-secondary);
+}
+
+.preset-card small {
+  padding: 3px 10px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-accent-soft);
+  border: 1px solid rgba(10, 132, 255, 0.28);
+  color: var(--ae-accent-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+@media (max-width: 640px) {
+  .auth-heading {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 14px;
+  }
+
+  .preset-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

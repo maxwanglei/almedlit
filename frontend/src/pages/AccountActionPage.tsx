@@ -3,17 +3,10 @@ import {
   useEffect,
   useRef,
   useState,
-  type ComponentType,
   type FormEvent,
-  type InputHTMLAttributes,
   type ReactElement,
 } from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
-import {
-  TextInput,
-  type TextInputProps,
-} from "@astryxdesign/core/TextInput";
+import { ArrowRight, Lock } from "lucide-react";
 
 import {
   completeAccountAction,
@@ -22,6 +15,7 @@ import {
 import BrandLogo from "@/components/BrandLogo";
 import { NativeInput } from "@/components/NativeField";
 import type { AccountActionPreview } from "@/types/api";
+import { Banner, Button, TextInput } from "@/ui";
 
 interface AccountActionPageProps {
   token: string;
@@ -30,11 +24,6 @@ interface AccountActionPageProps {
   onCompleted: () => void;
 }
 
-type AuthTextInputProps = TextInputProps & {
-  autoComplete?: InputHTMLAttributes<HTMLInputElement>["autoComplete"];
-};
-
-const AuthTextInput = TextInput as ComponentType<AuthTextInputProps>;
 const PASSWORD_MIN_BYTES = 12;
 const PASSWORD_MAX_BYTES = 72;
 
@@ -227,10 +216,11 @@ export default function AccountActionPage({
                 />
               ) : null}
               <form className="auth-form" onSubmit={(event) => void submit(event)}>
-                <AuthTextInput
+                <TextInput
                   ref={passwordRef}
                   className="auth-field-control"
                   label="New password"
+                  leadingIcon={<Lock size={16} strokeWidth={1.75} />}
                   type="password"
                   value={password}
                   onChange={(value) => {
@@ -247,10 +237,11 @@ export default function AccountActionPage({
                   }
                   width="100%"
                 />
-                <AuthTextInput
+                <TextInput
                   ref={confirmationRef}
                   className="auth-field-control"
                   label="Confirm new password"
+                  leadingIcon={<Lock size={16} strokeWidth={1.75} />}
                   type="password"
                   value={confirmation}
                   onChange={(value) => {
@@ -294,6 +285,7 @@ export default function AccountActionPage({
                   label={copy.submit}
                   type="submit"
                   variant="primary"
+                  chipIcon={<ArrowRight size={16} strokeWidth={1.75} />}
                   className="auth-submit"
                   isDisabled={busy || (switchingAccount && !confirmSwitch)}
                   isLoading={busy}

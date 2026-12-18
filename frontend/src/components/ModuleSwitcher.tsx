@@ -5,8 +5,7 @@ import {
   type ReactNode,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { Button } from "@astryxdesign/core/Button";
-import { IconButton } from "@astryxdesign/core/IconButton";
+import { Button, IconButton } from "@/ui";
 import {
   BrainCircuit,
   ClipboardList,
@@ -158,15 +157,14 @@ export default function ModuleSwitcher({
             onNavigate(module.path);
           }}
         >
-          <ModuleIcon size={18} strokeWidth={1.8} aria-hidden="true" />
+          <ModuleIcon size={16} strokeWidth={1.75} aria-hidden="true" />
           <span>{module.label}</span>
         </a>
       );
     });
 
   const desktopNavigation = (
-    <nav className="module-navigation module-navigation--rail" aria-label="Primary">
-      <span className="module-navigation-label">Workspace</span>
+    <nav className="module-navigation module-navigation--topbar" aria-label="Primary">
       <div className="module-navigation-desktop">{renderLinks()}</div>
     </nav>
   );

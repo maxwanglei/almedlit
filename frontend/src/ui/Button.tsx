@@ -1,4 +1,11 @@
-import type { ButtonHTMLAttributes, ReactElement, ReactNode, Ref } from "react";
+import type {
+  AnchorHTMLAttributes,
+  ButtonHTMLAttributes,
+  MouseEventHandler,
+  ReactElement,
+  ReactNode,
+  Ref,
+} from "react";
 
 export type ButtonVariant =
   | "primary"
@@ -10,7 +17,7 @@ export type ButtonVariant =
 export type ButtonSize = "sm" | "md" | "lg";
 
 export interface ButtonProps
-  extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "disabled"> {
+  extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "disabled" | "onClick"> {
   label?: string;
   variant?: ButtonVariant;
   size?: ButtonSize;
@@ -21,6 +28,8 @@ export interface ButtonProps
   disabled?: boolean;
   isLoading?: boolean;
   tooltip?: string;
+  href?: string;
+  onClick?: MouseEventHandler<HTMLButtonElement | HTMLAnchorElement>;
   ref?: Ref<HTMLButtonElement>;
 }
 
@@ -37,8 +46,10 @@ export function Button({
   isLoading = false,
   tooltip,
   type = "button",
+  href,
   className,
   title,
+  onClick,
   "aria-label": ariaLabel,
   ref,
   ...rest
@@ -57,6 +68,51 @@ export function Button({
     .filter(Boolean)
     .join(" ");
 
+  const inner = isIconOnly ? (
+    isLoading ? (
+      <span className="ae-btn-spinner" aria-hidden="true" />
+    ) : (
+      <span className="ae-btn-label" aria-hidden="true">
+        {icon ?? content}
+      </span>
+    )
+  ) : (
+    <>
+      {isLoading && !chipIcon ? (
+        <span className="ae-btn-spinner" aria-hidden="true" />
+      ) : icon ? (
+        <span className="ae-btn-label" aria-hidden="true">
+          {icon}
+        </span>
+      ) : null}
+      {content !== undefined ? <span>{content}</span> : null}
+      {chipIcon ? (
+        <span className="ae-btn-chip" aria-hidden="true">
+          {isLoading ? (
+            <span className="ae-btn-spinner" aria-hidden="true" />
+          ) : (
+            chipIcon
+          )}
+        </span>
+      ) : null}
+    </>
+  );
+
+  if (href && !resolvedDisabled) {
+    return (
+      <a
+        {...(rest as AnchorHTMLAttributes<HTMLAnchorElement>)}
+        href={href}
+        className={classes}
+        aria-label={ariaLabel ?? (isIconOnly ? label : undefined)}
+        title={title ?? tooltip ?? (isIconOnly ? label : undefined)}
+        onClick={onClick}
+      >
+        {inner}
+      </a>
+    );
+  }
+
   return (
     <button
       {...rest}
@@ -67,36 +123,9 @@ export function Button({
       aria-busy={isLoading || undefined}
       aria-label={ariaLabel ?? (isIconOnly ? label : undefined)}
       title={title ?? tooltip ?? (isIconOnly ? label : undefined)}
+      onClick={onClick}
     >
-      {isIconOnly ? (
-        isLoading ? (
-          <span className="ae-btn-spinner" aria-hidden="true" />
-        ) : (
-          <span className="ae-btn-label" aria-hidden="true">
-            {icon ?? content}
-          </span>
-        )
-      ) : (
-        <>
-          {isLoading && !chipIcon ? (
-            <span className="ae-btn-spinner" aria-hidden="true" />
-          ) : icon ? (
-            <span className="ae-btn-label" aria-hidden="true">
-              {icon}
-            </span>
-          ) : null}
-          {content !== undefined ? <span>{content}</span> : null}
-          {chipIcon ? (
-            <span className="ae-btn-chip" aria-hidden="true">
-              {isLoading ? (
-                <span className="ae-btn-spinner" aria-hidden="true" />
-              ) : (
-                chipIcon
-              )}
-            </span>
-          ) : null}
-        </>
-      )}
+      {inner}
     </button>
   );
 }

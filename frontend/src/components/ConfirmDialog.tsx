@@ -5,7 +5,7 @@ import {
   useState,
   type ReactElement,
 } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import DialogFrame from "./DialogFrame";
 

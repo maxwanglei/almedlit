@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import BrandLogo from "@/components/BrandLogo";
 import ModuleSwitcher, {
@@ -75,6 +75,12 @@ export default function AppShell({
             />
           </div>
         </div>
+        <ModuleSwitcher
+          presentation="desktop"
+          modules={modules}
+          currentModuleId={currentModuleId}
+          onNavigate={onNavigate}
+        />
         <div className="unified-topbar-actions unified-topbar-actions--desktop">
           {workspaceSwitcher}
           {workspaceSettings ? (
@@ -105,14 +111,6 @@ export default function AppShell({
         {announcement}
       </p>
       <div className="unified-shell-frame">
-        <aside className="global-navigation-rail">
-          <ModuleSwitcher
-            presentation="desktop"
-            modules={modules}
-            currentModuleId={currentModuleId}
-            onNavigate={onNavigate}
-          />
-        </aside>
         <div className="unified-shell-content">{children}</div>
       </div>
     </div>

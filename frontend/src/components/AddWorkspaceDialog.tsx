@@ -2,8 +2,7 @@ import { NativeInput, NativeTextarea } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
+import { Banner, Button } from "@/ui";
 
 import { applyToWorkspace, createWorkspace } from "@/api/client";
 

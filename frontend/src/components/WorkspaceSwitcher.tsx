@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 
 import type { MeMembership } from "@/api/client";
 import { workspaceRoleLabel } from "@/lib/workspacePresentation";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import { Plus } from "lucide-react";
 
 interface WorkspaceSwitcherProps {

@@ -1,10 +1,18 @@
 import { useState } from "react";
 import type { ReactElement } from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { ClickableCard } from "@astryxdesign/core/ClickableCard";
+import { Cpu, FileText, Layers, Radar, Sparkles, type LucideIcon } from "lucide-react";
 
 import { setWorkspaceCapability } from "@/api/client";
 import { WORKSPACE_PRESET_LABELS, type WorkspacePreset } from "@/lib/workspacePresentation";
+import { Banner, ClickableCard } from "@/ui";
+
+const PRESET_ICONS: Record<WorkspacePreset, LucideIcon> = {
+  annotate: FileText,
+  train: Cpu,
+  annotate_train: Layers,
+  annotate_train_al: Radar,
+  full: Sparkles,
+};
 
 const TEAM_PRESETS: { key: WorkspacePreset; blurb: string }[] = [
   { key: "annotate", blurb: "Just annotation. The lightest setup." },
@@ -87,19 +95,31 @@ export default function OnboardingPresetPicker({
           />
         ) : null}
         <div className="preset-grid">
-          {presets.map((preset, index) => (
-            <ClickableCard
-              key={preset.key}
-              label={WORKSPACE_PRESET_LABELS[preset.key]}
-              isDisabled={busy}
-              onClick={() => void choose(preset.key)}
-              className={index === 0 && isPersonalWorkspace ? "preset-card recommended" : "preset-card"}
-            >
-              {index === 0 && isPersonalWorkspace ? <small>Recommended</small> : null}
-              <strong>{WORKSPACE_PRESET_LABELS[preset.key]}</strong>
-              <span>{preset.blurb}</span>
-            </ClickableCard>
-          ))}
+          {presets.map((preset, index) => {
+            const Icon = PRESET_ICONS[preset.key];
+            const isRecommended = index === 0 && isPersonalWorkspace;
+            return (
+              <ClickableCard
+                key={preset.key}
+                label={WORKSPACE_PRESET_LABELS[preset.key]}
+                isDisabled={busy}
+                onClick={() => void choose(preset.key)}
+                className={isRecommended ? "preset-card recommended" : "preset-card"}
+              >
+                <div className="preset-card-top">
+                  <span
+                    className={isRecommended ? "ae-card-icon" : "ae-card-icon ae-card-icon--soft"}
+                    aria-hidden="true"
+                  >
+                    <Icon size={20} strokeWidth={1.75} />
+                  </span>
+                  {isRecommended ? <small>Recommended</small> : null}
+                </div>
+                <strong>{WORKSPACE_PRESET_LABELS[preset.key]}</strong>
+                <span className="preset-card-blurb">{preset.blurb}</span>
+              </ClickableCard>
+            );
+          })}
         </div>
       </section>
     </main>
