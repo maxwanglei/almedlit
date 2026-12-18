@@ -1,8 +1,7 @@
 import { NativeSelect } from "@/components/NativeField";
 import LoadingState from "@/components/LoadingState";
 import { useEffect, type ReactNode } from "react";
-import { Button } from "@astryxdesign/core/Button";
-import { Banner } from "@astryxdesign/core/Banner";
+import { Banner, Button } from "@/ui";
 
 import { shouldHandleSpaClick } from "@/components/ModuleSwitcher";
 import {

@@ -10,7 +10,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { Trash2 } from "lucide-react";
+import { ArrowRight, Trash2 } from "lucide-react";
 
 import {
   createAnnotation,
@@ -44,7 +44,7 @@ import { filterRelationLabels, relationConstraintsOf, relationLabelAllows } from
 import { createTextOffsetMap, type TextOffsetMap } from "@/lib/textOffsets";
 import ActiveRoundQueue from "@/platform/ActiveRoundQueue";
 import { formatCount, formatStatus } from "@/platform/components";
-import { IconButton } from "@astryxdesign/core/IconButton";
+import { IconButton } from "@/ui";
 import type { RoundWorkContext } from "@/platform/types";
 import type {
   Annotation,
@@ -3031,6 +3031,9 @@ export default function AnnotatorWorkspace({
                     {annotationApi && personalHomeState === "ready"
                       ? completedDocumentCount > 0 || progressCounts.partial > 0 ? "Continue annotating" : "Start annotating"
                       : allowAssignmentlessSubmit ? personalNextButton : "Resume annotating"}
+                    <span className="ae-btn-chip" aria-hidden="true">
+                      <ArrowRight size={16} strokeWidth={1.75} />
+                    </span>
                   </button>
                 </div>
               </div>

@@ -2,10 +2,10 @@ import type {
   MouseEvent as ReactMouseEvent,
   ReactNode,
 } from "react";
-import { Button } from "@astryxdesign/core/Button";
-import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { ArrowRight } from "lucide-react";
 
 import { shouldHandleSpaClick } from "@/components/ModuleSwitcher";
+import { Button, EmptyState } from "@/ui";
 
 type StatusTone = "neutral" | "info" | "success" | "warning" | "error";
 
@@ -153,6 +153,7 @@ export function PlatformPageHeader({
           <Button
             label={actionLabel}
             variant="primary"
+            chipIcon={<ArrowRight size={16} strokeWidth={1.75} />}
             isDisabled={actionDisabled}
             onClick={onAction}
           />
@@ -182,7 +183,12 @@ export function PlatformEmpty({
         description={detail}
         actions={
           actionLabel && onAction ? (
-            <Button label={actionLabel} variant="primary" onClick={onAction} />
+            <Button
+              label={actionLabel}
+              variant="primary"
+              chipIcon={<ArrowRight size={16} strokeWidth={1.75} />}
+              onClick={onAction}
+            />
           ) : undefined
         }
       />

@@ -2,7 +2,7 @@ import { NativeInput, NativeTextarea } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import { X } from "lucide-react";
 
 import { createProject } from "@/api/client";

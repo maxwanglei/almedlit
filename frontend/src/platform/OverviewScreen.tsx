@@ -4,6 +4,7 @@ import {
   BrainCircuit,
   Cpu,
   GitBranch,
+  Highlighter,
   Radar,
   ScanSearch,
   type LucideIcon,
@@ -44,12 +45,18 @@ interface OverviewScreenProps {
   onOpenDocumentTask?: (task: ProjectTask) => void;
 }
 
-function WorkflowCard({ title, readiness, description, action }: {
+function WorkflowCard({ title, readiness, description, icon: Icon, action }: {
   title: string; readiness: string; description: string;
+  icon: LucideIcon;
   action?: { href: string; label: string; onNavigate: () => void };
 }): React.ReactElement {
-  return <article className="platform-roadmap-card" aria-label={`${title} readiness`}>
-    <header><div><h3>{title}</h3></div></header>
+  return <article className="platform-roadmap-card platform-workflow-card" aria-label={`${title} readiness`}>
+    <header>
+      <span className="ae-card-icon" aria-hidden="true">
+        <Icon size={20} strokeWidth={1.75} />
+      </span>
+      <div><h3>{title}</h3></div>
+    </header>
     <p><strong>{readiness}</strong></p><p>{description}</p>
     {action ? <footer><PlatformRouteLink href={action.href} onNavigate={action.onNavigate}>{action.label} →</PlatformRouteLink></footer> : null}
   </article>;
@@ -374,14 +381,17 @@ export default function OverviewScreen({
       <PlatformSection title="Choose your next step" description="Source datasets can be used for annotation and predictions. Training datasets combine source records with labels and evaluation splits.">
         <div className="platform-roadmap-grid">
           {effectiveModules.has("annotate") ? <WorkflowCard title="Annotate"
+            icon={Highlighter}
             readiness={annotationChoiceCount > 1 ? `${annotationChoiceCount} annotation choices available` : openRound ? `${openRound.name} is open for you` : onlyDocumentTask ? `${onlyDocumentTask.display_name} is ready` : sourceCount ? `${sourceCount} source ${sourceCount === 1 ? "dataset" : "datasets"} ready` : "No source dataset yet"}
             description={annotationChoiceCount > 1 ? "Choose a task below. Each annotation round keeps its own source, task, and decisions." : openRound ? "Continue your assigned round using its saved source and task." : onlyDocumentTask ? "Open this task in the document editor." : annotationAction ? "Choose a source and task to start labeling papers." : onContinueAnnotation ? "No annotation work is assigned to you. A project manager can set up a round." : "Annotation work is not available for your role in this workspace."}
             action={annotationAction} /> : null}
           {effectiveModules.has("train") ? <WorkflowCard title="Train"
+            icon={BrainCircuit}
             readiness={preparedVersion ? `${preparedVersion.name} · v${preparedVersion.version_number ?? 1} ready` : "No training dataset yet"}
             description={trainingAction ? "Use submitted annotations, external labeled data, or both to train a model." : "Your role does not have access to training."}
             action={trainingAction} /> : null}
           {effectiveModules.has("data") && effectiveModules.has("models") && workspaceCapabilities.has("inference") ? <WorkflowCard title="Run predictions"
+            icon={ScanSearch}
             readiness={`${sourceCount} source ${sourceCount === 1 ? "dataset" : "datasets"} · ${compatibleModelCount} compatible TF-IDF ${compatibleModelCount === 1 ? "model" : "models"}`}
             description={!onOpenInference ? "Your role does not have access to predictions." : !sourceCount ? "Import a source dataset, then choose a saved model for predictions." : !compatibleModelCount ? "A saved TF-IDF classification model with a checkpoint is needed." : "Apply a saved model, export predictions, or review selected results."}
             action={onOpenInference ? { href: `/projects/${projectId}/inference`, label: sourceCount && compatibleModelCount ? "Run predictions" : "Set up predictions", onNavigate: onOpenInference } : undefined} /> : null}
