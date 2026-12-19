@@ -104,6 +104,26 @@
   color: var(--ae-ink);
 }
 
+.aw .aw-tabs-row {
+  margin-bottom: 12px;
+}
+
+.aw .aw-submit-assignment,
+.aw .aw-project-select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding: 0 36px 0 14px;
+  border-radius: var(--ae-radius-full);
+  border: 1px solid var(--ae-hairline-strong);
+  background-color: #ffffff;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2354545a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px 16px;
+  color: var(--ae-ink);
+  text-overflow: ellipsis;
+}
+
 .aw-save-pill {
   padding: 4px 12px;
   border-radius: var(--ae-radius-full);
@@ -273,7 +293,19 @@
 }
 
 .eb-toolbar select {
-  padding-right: 32px;
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2354545a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px 16px;
+  text-overflow: ellipsis;
+}
+
+.eb-sentence.reviewed,
+.eb-sentence.unreviewed {
+  padding-right: 92px;
 }
 
 .eb-selection-intent {
@@ -430,9 +462,23 @@
   border-radius: 20px;
 }
 
+.platform-workbench-field select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2354545a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px 16px;
+}
+
 /* ----- Mobile Annotator Pane Tabs --------------------------------------- */
 
 @media (max-width: 1120px) {
+  .aw-annotate.evidence-mode {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .aw-pane-tabs {
     padding: 4px;
     gap: 4px;
@@ -454,6 +500,25 @@
 }
 
 @media (max-width: 760px) {
+  .aw .aw-tabs-row {
+    margin: 8px auto 12px;
+  }
+
+  .eb-sentence.reviewed,
+  .eb-sentence.unreviewed {
+    padding-right: 8px;
+  }
+
+  .eb-sentence.reviewed::after,
+  .eb-sentence.unreviewed::after {
+    position: static;
+    grid-column: 2;
+    justify-self: start;
+    margin-top: 2px;
+    font-size: 13px;
+    line-height: 1.3;
+  }
+
   .aw-pane-tabs {
     padding: 4px;
     gap: 4px;

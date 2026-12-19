@@ -99,6 +99,57 @@
     0 6px 14px -6px rgba(15, 23, 42, 0.42);
 }
 
+/* Training section nav styled as a unified floating pill bar */
+nav.platform-page-actions[aria-label="Training sections"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin: 0 0 16px auto;
+  padding: 4px;
+  overflow-x: auto;
+  background: var(--ae-glass);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+nav.platform-page-actions[aria-label="Training sections"] .platform-text-action {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  background: transparent;
+  box-shadow: none;
+  color: var(--ae-ink-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+nav.platform-page-actions[aria-label="Training sections"] .platform-text-action:hover {
+  transform: none;
+  color: var(--ae-ink);
+  background: rgba(255, 255, 255, 0.56);
+  box-shadow: none;
+}
+
+nav.platform-page-actions[aria-label="Training sections"] .platform-text-action[aria-current="page"] {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 6px 14px -6px rgba(15, 23, 42, 0.42);
+}
+
+/* Inline filter submit action sits cleanly beside trailing filter inputs */
+.platform-form-grid .platform-wizard-actions {
+  align-self: end;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
 /* ----- Wizard Steps & Source Setup Steps -------------------------------- */
 
 .platform-wizard-steps {
@@ -324,12 +375,44 @@
   box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
 }
 
+.platform-table th,
+.platform-table td {
+  padding: 10px 10px;
+}
+
+.platform-table:not(:has(td:first-child input[type="checkbox"])) th:first-child,
+.platform-table:not(:has(td:first-child input[type="checkbox"])) td:first-child,
+.platform-table:has(td:first-child input[type="checkbox"]) th:nth-child(2),
+.platform-table:has(td:first-child input[type="checkbox"]) td:nth-child(2) {
+  min-width: 120px;
+}
+
 .platform-table th {
   color: var(--ae-ink-secondary);
   background: rgba(247, 249, 252, 0.92);
   border-bottom: 1px solid var(--ae-hairline);
   font-size: 13px;
   font-weight: 600;
+}
+
+.platform-table td .platform-text-action {
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ae-accent-ink);
+  font-weight: 600;
+  text-align: left;
+  white-space: normal;
+}
+
+.platform-table td .platform-text-action:hover {
+  transform: none;
+  background: transparent;
+  box-shadow: none;
+  text-decoration: underline;
 }
 
 .platform-table td {
@@ -396,7 +479,13 @@
 .platform-dialog-form select,
 #evidence-setup select,
 .import-panel select {
+  -webkit-appearance: none;
+  appearance: none;
   padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2354545a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 14px center;
+  background-size: 16px 16px;
   text-overflow: ellipsis;
 }
 
@@ -484,8 +573,8 @@
 
 .platform-module-options label:has(input:checked) {
   background: #ffffff;
-  border-color: rgba(10, 132, 255, 0.42);
-  box-shadow: var(--ae-bevel-inset), 0 0 0 2px var(--ae-accent-soft);
+  border-color: var(--ae-hairline-strong);
+  box-shadow: var(--ae-bevel-inset), 0 0 0 1px rgba(10, 132, 255, 0.22);
 }
 
 .platform-module-options label:focus-within {
