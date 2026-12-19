@@ -423,52 +423,132 @@
   color: var(--ae-success-ink);
 }
 
-.ae-select-shell {
+.ae-select-trigger {
   position: relative;
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   width: 100%;
   min-width: 0;
   height: 46px;
+  padding: 0 14px 0 18px;
   overflow: hidden;
   background: var(--ae-glass-strong);
   border: 1px solid var(--ae-hairline-strong);
   border-radius: var(--ae-radius-full);
   box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+  font-family: var(--ae-font-sans);
+  font-size: var(--ae-text-body);
+  font-weight: 500;
+  color: var(--ae-ink);
+  text-align: left;
+  cursor: pointer;
   transition: box-shadow var(--ae-dur-med) var(--ae-ease-out),
     border-color var(--ae-dur-med) var(--ae-ease-out),
     background-color var(--ae-dur-med) var(--ae-ease-out);
 }
 
-.ae-select-shell:focus-within {
+.ae-select-trigger:focus-visible,
+.ae-select-trigger[aria-expanded="true"] {
+  outline: none;
   background: #ffffff;
   border-color: rgba(10, 132, 255, 0.55);
   box-shadow: var(--ae-bevel-inset), var(--ae-shadow-raised), var(--ae-focus-ring);
 }
 
-.ae-select-shell select {
-  width: 100%;
-  height: 100%;
-  padding: 0 40px 0 18px;
+.ae-select-trigger:disabled {
+  color: var(--ae-ink-tertiary);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.ae-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ae-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  pointer-events: none;
+  color: var(--ae-ink-secondary);
+}
+
+.ae-select-popover-layer {
+  padding: 0;
+  margin: 0;
   border: 0;
-  outline: none;
-  appearance: none;
-  -webkit-appearance: none;
   background: transparent;
+  overflow: visible;
+  opacity: 1;
+}
+
+.ae-select-popover-layer:popover-open {
+  display: block;
+}
+
+.ae-select-popover-layer::backdrop {
+  background: transparent;
+}
+
+.ae-select-popover {
+  padding: 6px;
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-lg);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-floating);
+}
+
+.ae-select-list {
+  display: grid;
+  gap: 2px;
+  max-height: 248px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  outline: none;
+  background: #ffffff;
+}
+
+.ae-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: 10px;
   font-family: var(--ae-font-sans);
-  font-size: var(--ae-text-body);
+  font-size: 14px;
   font-weight: 500;
   color: var(--ae-ink);
   cursor: pointer;
 }
 
-.ae-select-chevron {
-  position: absolute;
-  right: 14px;
-  display: inline-flex;
-  align-items: center;
-  pointer-events: none;
-  color: var(--ae-ink-secondary);
+.ae-select-option[data-highlighted="true"],
+.ae-select-option:hover:not([aria-disabled="true"]) {
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.ae-select-option[aria-selected="true"] {
+  background: var(--ae-ink);
+  color: var(--ae-ink-inverse);
+}
+
+.ae-select-option[aria-selected="true"][data-highlighted="true"] {
+  background: #2c2c30;
+}
+
+.ae-select-option[aria-disabled="true"] {
+  color: var(--ae-ink-tertiary);
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* ----- Cards & Icon Chips ----------------------------------------------- */
@@ -844,7 +924,7 @@
   .ae-btn,
   .ae-btn-chip,
   .ae-input,
-  .ae-select-shell,
+  .ae-select-trigger,
   .ae-clickable-card,
   .ae-tab,
   .ae-btn-spinner,
@@ -860,7 +940,8 @@
   .ae-glass-raised,
   .ae-btn,
   .ae-input,
-  .ae-select-shell,
+  .ae-select-trigger,
+  .ae-select-popover,
   .ae-card,
   .ae-clickable-card,
   .ae-tabs,

@@ -128,13 +128,14 @@ describe("Aether UI primitives", () => {
     expect(onChange).toHaveBeenCalledWith("bob");
   });
 
-  it("binds Selector combobox label and triggers onChange with selected value", () => {
+  it("opens Selector popover listbox, selects an option, and restores focus on Escape", () => {
     const onChange = vi.fn();
     render(
       <Selector
         label="Workspace"
         value="individual"
         onChange={onChange}
+        placement="below"
         options={[
           { value: "individual", label: "Individual" },
           { value: "team", label: "Team" },
@@ -142,10 +143,27 @@ describe("Aether UI primitives", () => {
       />,
     );
 
-    const select = screen.getByRole("combobox", { name: "Workspace" }) as HTMLSelectElement;
-    expect(select.value).toBe("individual");
-    fireEvent.change(select, { target: { value: "team" } });
+    const trigger = screen.getByRole("combobox", { name: "Workspace" });
+    expect(trigger.textContent).toContain("Individual");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const listbox = screen.getByRole("listbox");
+    expect(listbox.closest("[popover]")).not.toBeNull();
+    expect(listbox.closest('[role="dialog"]')).not.toBeNull();
+
+    const teamOption = screen.getByRole("option", { name: "Team" });
+    fireEvent.click(teamOption);
     expect(onChange).toHaveBeenCalledWith("team");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("renders Banner with role=alert on error and endContent", () => {
