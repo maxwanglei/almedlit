@@ -2,8 +2,7 @@ import { NativeSelect } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
+import { Banner, Button } from "@/ui";
 import { Check, Copy, RefreshCw, RotateCw, Trash2, UserRoundPlus, UserRoundX } from "lucide-react";
 
 import {

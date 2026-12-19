@@ -1,7 +1,7 @@
 import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import { activateEvidenceTarget, createEvidenceTarget, createEvidenceTargetVersion, deactivateEvidenceTarget } from "@/api/client";
 import type { EvidenceTarget, EvidenceTargetVersion, EvidenceTargetVersionCreate, ProjectTask } from "@/types/api";

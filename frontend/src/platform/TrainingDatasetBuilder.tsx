@@ -1,7 +1,7 @@
 import { NativeInput, NativeSelect } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import { PlatformEmpty, PlatformSection, formatCount } from "./components";
 import { prepareTrainingDataset, previewTrainingDataset, type TrainingPreparationDraft, type TrainingPreview, type TrainingSource } from "./trainingPreparationApi";
 import type { PlatformProjectData, TrainingDatasetVersion } from "./types";

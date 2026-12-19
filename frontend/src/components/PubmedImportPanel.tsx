@@ -1,7 +1,7 @@
 import { NativeInput, NativeTextarea } from "@/components/NativeField";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ForwardedRef } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import { importPubmed, previewPubmedImport } from "@/api/client";
 import { ApiError } from "@/api/client";

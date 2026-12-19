@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import { RefreshCw } from "lucide-react";
 
 import { getFeedbackRun } from "./api";

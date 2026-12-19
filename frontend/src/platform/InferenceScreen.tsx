@@ -2,7 +2,7 @@ import { NativeInput, NativeSelect } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import { getSessionGeneration, getSessionUserId, matchesSessionUser } from "@/auth/session";
 
 import { PlatformEmpty, PlatformPageHeader, PlatformSection, PlatformStatus, formatCount, formatPercent } from "./components";

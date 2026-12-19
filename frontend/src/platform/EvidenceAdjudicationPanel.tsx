@@ -1,6 +1,6 @@
 import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeField";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import {
   adjudicateEvidence,

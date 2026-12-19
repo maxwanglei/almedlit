@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 
 import ConfirmDialog from "@/components/ConfirmDialog";
-import { IconButton } from "@astryxdesign/core/IconButton";
+import { IconButton } from "@/ui";
 
 import {
   addRoundDecision,

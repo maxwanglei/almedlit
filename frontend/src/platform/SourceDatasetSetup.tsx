@@ -1,6 +1,6 @@
 import { NativeInput, NativeSelect } from "@/components/NativeField";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import PubmedImportPanel from "@/components/PubmedImportPanel";
 import { request } from "@/api/client";
 import { getSessionGeneration, getSessionUserId, matchesSessionUser } from "@/auth/session";

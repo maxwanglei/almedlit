@@ -1,6 +1,6 @@
 import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeField";
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import ConfirmDialog from "@/components/ConfirmDialog";
 

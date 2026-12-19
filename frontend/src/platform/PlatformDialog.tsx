@@ -2,7 +2,7 @@ import { formatTaskKind } from "@/lib/taskPresentation";
 import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import { useId, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 import {
   BrainCircuit,
   Database,

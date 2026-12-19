@@ -2,7 +2,7 @@ import { NativeInput, NativeSelect, NativeTextarea } from "@/components/NativeFi
 import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import ConfirmDialog from "@/components/ConfirmDialog";
 

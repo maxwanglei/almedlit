@@ -2,7 +2,7 @@ import { NativeInput, NativeSelect } from "@/components/NativeField";
 import ValidatedForm from "@/components/ValidatedForm";
 import LoadingState from "@/components/LoadingState";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button } from "@astryxdesign/core/Button";
+import { Button } from "@/ui";
 
 import type { Project } from "@/types/api";
 import { canPerform, useOptionalAccess } from "@/navigation/AccessContext";

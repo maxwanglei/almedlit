@@ -11,8 +11,7 @@ import {
   type FormEvent,
   type ReactElement,
 } from "react";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
+import { Banner, Button } from "@/ui";
 import {
   Copy,
   KeyRound,
