@@ -198,7 +198,7 @@ describe("Aether UI primitives", () => {
   it("renders Spinner with exact accessible status name", () => {
     render(<Spinner label="Loading project…" size="md" />);
     expect(
-      screen.getByRole("status", { name: "Loading project…", exact: true }),
+      screen.getByRole("status", { name: "Loading project…" }),
     ).toBeTruthy();
   });
 });

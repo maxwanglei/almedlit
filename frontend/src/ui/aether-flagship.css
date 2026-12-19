@@ -297,7 +297,7 @@
 .aw .aw-project-select {
   height: 38px;
   min-height: 38px;
-  padding: 0 14px;
+  padding: 0 32px 0 14px;
   color: var(--ae-ink);
   background: rgba(255, 255, 255, 0.85);
   border: 1px solid var(--ae-hairline-strong);
@@ -306,6 +306,7 @@
   font-family: var(--ae-font-sans);
   font-size: 13px;
   font-weight: 500;
+  text-overflow: ellipsis;
 }
 
 .aw .aw-save-pill {
@@ -566,6 +567,10 @@
 }
 
 .aw .aw-progress-doc {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 14px;
   padding: 14px 16px;
   background: rgba(255, 255, 255, 0.62);
   border: 1px solid var(--ae-hairline);
@@ -575,6 +580,15 @@
     background-color var(--ae-dur-med) var(--ae-ease-out),
     box-shadow var(--ae-dur-med) var(--ae-ease-out),
     border-color var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.aw .aw-progress-doc .aw-doc-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.aw .aw-progress-doc .aw-status-dot {
+  flex: 0 0 auto;
 }
 
 .aw .aw-progress-doc:hover,
@@ -705,7 +719,7 @@
 .platform-mobile-tab select {
   min-height: 40px;
   height: 40px;
-  padding: 0 14px;
+  padding: 0 32px 0 14px;
   color: var(--ae-ink);
   background: rgba(255, 255, 255, 0.88);
   border: 1px solid var(--ae-hairline-strong);
@@ -714,6 +728,7 @@
   font-family: var(--ae-font-sans);
   font-size: 14px;
   font-weight: 500;
+  text-overflow: ellipsis;
 }
 
 .platform-context-bar select:focus-visible,
@@ -880,10 +895,10 @@
   color: var(--ae-ink);
 }
 
-/* KPI stat cards */
+/* KPI stat cards — balanced 3-column grid on desktop */
 .platform-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
   margin: 20px 0 8px;
   padding: 0;
@@ -1158,14 +1173,19 @@
   background: var(--ae-success-dot);
 }
 
-/* Model development link cards */
+/* Model development link cards — clear legacy outer container border */
 .platform-module-links {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
-.platform-module-links a {
+.platform-module-links > :is(button, a),
+.platform-module-links > :is(button, a) + :is(button, a) {
   padding: 20px 22px;
   border: 1px solid var(--ae-hairline);
   border-radius: var(--ae-radius-xl);
@@ -1180,7 +1200,7 @@
     box-shadow var(--ae-dur-med) var(--ae-ease-out);
 }
 
-.platform-module-links a:hover {
+.platform-module-links > :is(button, a):hover {
   transform: translateY(-2px);
   background: var(--ae-raised);
   box-shadow: var(--ae-bevel-inset), var(--ae-shadow-raised);
@@ -1203,15 +1223,21 @@
 }
 
 @media (max-width: 900px) {
-  .platform-context-bar {
-    grid-template-columns: minmax(0, 1fr) auto;
-    width: calc(100% - 24px);
-    padding: 14px 16px;
-    gap: 12px;
+  .platform-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .platform-context-bar > label {
-    grid-column: 1 / -1;
+  .platform-context-bar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: calc(100% - 24px);
+    padding: 14px 16px;
+    gap: 10px;
+  }
+
+  .platform-context-bar .platform-role {
+    align-self: flex-start;
   }
 
   .platform-sidebar {
@@ -1229,6 +1255,10 @@
 }
 
 @media (max-width: 680px) {
+  .platform-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .platform-roadmap-grid {
     grid-template-columns: minmax(0, 1fr);
   }

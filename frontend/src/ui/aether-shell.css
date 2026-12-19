@@ -30,6 +30,30 @@
   background: transparent;
 }
 
+/* Re-apply Aether's pearl + 3-point aurora backdrop after styles.css shorthand `background:` reset */
+body {
+  background-color: var(--ae-bg);
+  background-image:
+    radial-gradient(
+      980px 580px at 10% -8%,
+      var(--ae-aurora-a) 0%,
+      transparent 60%
+    ),
+    radial-gradient(
+      820px 520px at 94% 6%,
+      var(--ae-aurora-b) 0%,
+      transparent 60%
+    ),
+    radial-gradient(
+      720px 460px at 55% 108%,
+      var(--ae-aurora-c) 0%,
+      transparent 60%
+    );
+  background-attachment: fixed;
+  color: var(--ae-ink);
+  font-family: var(--ae-font-sans);
+}
+
 /* ----- Floating Frosted-Glass Pill Navbar ------------------------------- */
 
 .topbar.unified-topbar {
@@ -517,8 +541,8 @@
     border-radius: var(--ae-radius-full);
   }
 
-  .module-navigation--topbar,
-  .unified-topbar-actions--desktop {
+  .module-navigation.module-navigation--topbar,
+  .unified-topbar-actions.unified-topbar-actions--desktop {
     display: none;
   }
 

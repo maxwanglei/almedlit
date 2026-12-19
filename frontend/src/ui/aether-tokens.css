@@ -142,19 +142,19 @@ body {
   background-color: var(--ae-bg);
   background-image:
     radial-gradient(
-      900px 540px at 12% -10%,
+      1080px 660px at 10% -8%,
       var(--ae-aurora-a) 0%,
-      transparent 60%
+      transparent 62%
     ),
     radial-gradient(
-      720px 480px at 95% 10%,
+      940px 600px at 94% 6%,
       var(--ae-aurora-b) 0%,
-      transparent 60%
+      transparent 62%
     ),
     radial-gradient(
-      640px 420px at 55% 110%,
+      820px 520px at 55% 108%,
       var(--ae-aurora-c) 0%,
-      transparent 60%
+      transparent 62%
     );
   background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
