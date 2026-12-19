@@ -1,0 +1,724 @@
+/* ==========================================================================
+   Aether Design System — Phase B Consoles, Wizards, Settings & Dialogs
+   Covers: Training, Models, Data/Inference/Settings sub-screens,
+   WorkspaceSettings, SystemAdministration, PubmedImportPanel, PlatformDialog.
+   ========================================================================== */
+
+/* ----- Subnav & Tab Bars (Floating Glass Pills) ------------------------- */
+
+.platform-subnav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-bottom: 16px;
+  padding: 4px;
+  overflow-x: auto;
+  background: var(--ae-glass);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.platform-subnav a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  color: var(--ae-ink-secondary);
+  font-family: var(--ae-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color var(--ae-dur-med) var(--ae-ease-out),
+    background-color var(--ae-dur-med) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.platform-subnav a:hover {
+  color: var(--ae-ink);
+  background: rgba(255, 255, 255, 0.56);
+}
+
+.platform-subnav a[aria-current="page"] {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 6px 14px -6px rgba(15, 23, 42, 0.42);
+}
+
+.platform-subnav a:focus-visible {
+  outline: none;
+  box-shadow: var(--ae-focus-ring);
+}
+
+.platform-page [role="tablist"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px;
+  overflow-x: auto;
+  background: var(--ae-glass);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.platform-page [role="tablist"] > button:not(.ae-btn) {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  background: transparent;
+  color: var(--ae-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color var(--ae-dur-med) var(--ae-ease-out),
+    background-color var(--ae-dur-med) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.platform-page [role="tablist"] > button:not(.ae-btn):hover {
+  color: var(--ae-ink);
+  background: rgba(255, 255, 255, 0.56);
+}
+
+.platform-page [role="tablist"] > button:not(.ae-btn)[aria-selected="true"] {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 6px 14px -6px rgba(15, 23, 42, 0.42);
+}
+
+/* ----- Wizard Steps & Source Setup Steps -------------------------------- */
+
+.platform-wizard-steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  margin: 16px 0 0;
+  padding: 4px;
+  background: var(--ae-glass);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+  overflow: visible;
+}
+
+.platform-wizard-steps button {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+  color: var(--ae-ink-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  font-family: var(--ae-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: center;
+  transition: color var(--ae-dur-med) var(--ae-ease-out),
+    background-color var(--ae-dur-med) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.platform-wizard-steps button:hover {
+  color: var(--ae-ink);
+  background: rgba(255, 255, 255, 0.56);
+}
+
+.platform-wizard-steps button[aria-current="step"] {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 6px 14px -6px rgba(15, 23, 42, 0.42);
+  font-weight: 600;
+}
+
+.platform-wizard-steps button span {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid currentColor;
+  border-radius: var(--ae-radius-full);
+  font-family: var(--ae-font-mono);
+  font-size: 13px;
+  opacity: 0.85;
+}
+
+.platform-wizard-panel {
+  min-height: 360px;
+  margin-top: 16px;
+  padding: 24px;
+  background: var(--ae-raised);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.platform-wizard-panel [tabindex="-1"]:focus-visible,
+.platform-wizard-steps button:focus-visible {
+  outline: none;
+  box-shadow: var(--ae-focus-ring);
+}
+
+.platform-wizard-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--ae-hairline);
+}
+
+.platform-page-actions[aria-label="Source setup steps"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  list-style: none;
+  background: var(--ae-glass);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.platform-page-actions[aria-label="Source setup steps"] li {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  color: var(--ae-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.platform-page-actions[aria-label="Source setup steps"] [aria-current="step"] {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  font-weight: 600;
+}
+
+/* ----- Review, Policy & Provision Frosted Cards ------------------------- */
+
+.platform-policy-grid,
+.platform-review-grid,
+.platform-provision-grid,
+.system-admin-detail-list {
+  background: var(--ae-glass-strong);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+  overflow: hidden;
+}
+
+.platform-policy-grid > div {
+  padding: 16px;
+}
+
+.platform-policy-grid > div + div {
+  border-left: 1px solid var(--ae-hairline);
+}
+
+.platform-policy-grid > div[data-default="true"] {
+  background: var(--ae-accent-soft);
+  box-shadow: inset 0 3px 0 var(--ae-accent);
+}
+
+.platform-policy-grid strong,
+.platform-review-grid dd,
+.system-admin-detail-list dd {
+  color: var(--ae-ink);
+}
+
+.platform-policy-grid p,
+.platform-review-grid dt,
+.platform-review-detail,
+.system-admin-detail-list dt {
+  color: var(--ae-ink-secondary);
+}
+
+.platform-review-grid > div {
+  padding: 16px;
+  border-bottom: 1px solid var(--ae-hairline);
+}
+
+.platform-review-grid > div:nth-child(odd) {
+  border-right: 1px solid var(--ae-hairline);
+}
+
+.platform-review-grid > div:nth-last-child(-n + 2) {
+  border-bottom: 0;
+}
+
+.platform-provision-grid {
+  padding: 20px;
+  gap: 16px;
+}
+
+.platform-provision-grid > form {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  padding: 0 16px;
+}
+
+.platform-provision-grid > form:first-child {
+  padding-left: 0;
+}
+
+.platform-provision-grid > form:last-child {
+  padding-right: 0;
+}
+
+.platform-provision-grid > form + form {
+  border-left: 1px solid var(--ae-hairline);
+}
+
+.platform-provision-grid details {
+  border-top: 1px solid var(--ae-hairline);
+}
+
+/* ----- Console Sections, Tables & Pagination ---------------------------- */
+
+.platform-section .platform-panel,
+.system-admin-action-link,
+.system-admin-runtime {
+  background: var(--ae-glass-strong);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+  padding: 20px;
+}
+
+.system-admin-user-summary,
+.system-admin-memberships {
+  border-radius: var(--ae-radius-lg);
+}
+
+.platform-table-wrap {
+  background: var(--ae-raised);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.platform-table th {
+  color: var(--ae-ink-secondary);
+  background: rgba(247, 249, 252, 0.92);
+  border-bottom: 1px solid var(--ae-hairline);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.platform-table td {
+  color: var(--ae-ink);
+  border-bottom: 1px solid var(--ae-hairline);
+}
+
+.platform-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.platform-table tbody tr:hover td {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.platform-prediction-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-top: 12px;
+  white-space: normal;
+}
+
+.platform-prediction-pagination > * {
+  max-width: 100%;
+}
+
+/* ----- Console Forms, Filters, Settings, Admin & PubMed Inputs ---------- */
+
+.platform-form-grid input:not([type="checkbox"]):not([type="radio"]),
+.platform-form-grid select,
+.platform-settings-form input:not([type="checkbox"]):not([type="radio"]),
+.platform-settings-form select,
+.system-admin-user-filters input:not([type="checkbox"]):not([type="radio"]),
+.system-admin-user-filters select,
+.system-admin-copy-row input,
+.workspace-settings-page .platform-table select,
+.platform-dialog-form input:not([type="checkbox"]):not([type="radio"]),
+.platform-dialog-form select,
+#evidence-setup input:not([type="checkbox"]):not([type="radio"]),
+#evidence-setup select,
+.import-panel input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.import-panel select {
+  min-height: 44px;
+  padding: 0 16px;
+  color: var(--ae-ink);
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset);
+  font-family: var(--ae-font-sans);
+  font-size: 14px;
+  transition: border-color var(--ae-dur-med) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.platform-form-grid select,
+.platform-settings-form select,
+.system-admin-user-filters select,
+.workspace-settings-page .platform-table select,
+.platform-dialog-form select,
+#evidence-setup select,
+.import-panel select {
+  padding-right: 36px;
+  text-overflow: ellipsis;
+}
+
+.platform-json-field textarea,
+.platform-settings-form textarea,
+.platform-dialog-form textarea,
+#evidence-setup textarea,
+.import-panel textarea {
+  padding: 12px 16px;
+  color: var(--ae-ink);
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: 20px;
+  box-shadow: var(--ae-bevel-inset);
+  font-family: var(--ae-font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  transition: border-color var(--ae-dur-med) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.platform-form-grid :is(input, select):focus-visible,
+.platform-json-field textarea:focus-visible,
+.platform-settings-form :is(input, select, textarea):focus-visible,
+.system-admin-user-filters :is(input, select):focus-visible,
+.system-admin-copy-row input:focus-visible,
+.workspace-settings-page .platform-table select:focus-visible,
+.platform-dialog-form :is(input, select, textarea):focus-visible,
+#evidence-setup :is(input, select, textarea):focus-visible,
+.import-panel :is(input, select, textarea):focus-visible {
+  outline: none;
+  border-color: rgba(10, 132, 255, 0.55);
+  box-shadow: var(--ae-bevel-inset), var(--ae-focus-ring);
+}
+
+.platform-form-grid label,
+.platform-json-field,
+.platform-settings-form label,
+.system-admin-user-filters label,
+.platform-dialog-form > label,
+.platform-dialog-form .platform-form-grid label,
+#evidence-setup fieldset label {
+  color: var(--ae-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.platform-form-fieldset,
+#evidence-setup fieldset {
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.55);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-lg);
+}
+
+.platform-form-fieldset legend,
+#evidence-setup fieldset legend {
+  padding: 0 8px;
+  color: var(--ae-ink-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* ----- Selectable Tile Checkboxes & Radios ------------------------------ */
+
+.platform-module-options {
+  gap: 12px;
+}
+
+.platform-module-options label {
+  padding: 16px;
+  background: var(--ae-raised);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-lg);
+  box-shadow: var(--ae-bevel-inset);
+  transition: border-color var(--ae-dur-fast) var(--ae-ease-out),
+    box-shadow var(--ae-dur-fast) var(--ae-ease-out),
+    background-color var(--ae-dur-fast) var(--ae-ease-out);
+}
+
+.platform-module-options label:hover {
+  border-color: var(--ae-hairline-strong);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.platform-module-options label:has(input:checked) {
+  background: #ffffff;
+  border-color: rgba(10, 132, 255, 0.42);
+  box-shadow: var(--ae-bevel-inset), 0 0 0 2px var(--ae-accent-soft);
+}
+
+.platform-module-options label:focus-within {
+  outline: none;
+  box-shadow: var(--ae-bevel-inset), var(--ae-focus-ring);
+}
+
+.platform-module-options input,
+.platform-dialog-form .platform-checkbox-row input,
+.platform-settings-form .system-admin-checkbox-row input,
+.import-panel input[type="checkbox"] {
+  accent-color: var(--ae-ink);
+}
+
+.platform-dialog-form .platform-checkbox-row,
+.platform-settings-form .system-admin-checkbox-row {
+  padding: 8px 12px;
+  border-radius: var(--ae-radius-md);
+  color: var(--ae-ink);
+  font-weight: 500;
+}
+
+.platform-dialog-form .platform-checkbox-row:hover,
+.platform-settings-form .system-admin-checkbox-row:hover {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+/* ----- Mono Code & Share Blocks ----------------------------------------- */
+
+.platform-code-block,
+.system-admin-copy-row input,
+#evidence-setup pre {
+  font-family: var(--ae-font-mono);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.platform-code-block {
+  padding: 16px;
+  color: var(--ae-ink);
+  background: rgba(247, 249, 252, 0.96);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-lg);
+}
+
+/* ----- Semantic Warnings & Error Banners -------------------------------- */
+
+.platform-form-warning {
+  padding: 12px 16px;
+  color: var(--ae-warning-ink);
+  background: var(--ae-warning-surface);
+  border: 1px solid var(--ae-warning-border);
+  border-radius: var(--ae-radius-lg);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.platform-dialog-error,
+.platform-error,
+.platform-form-warning[role="alert"],
+.import-error {
+  padding: 12px 16px;
+  color: var(--ae-error-ink);
+  background: var(--ae-error-surface);
+  border: 1px solid var(--ae-error-border);
+  border-radius: var(--ae-radius-lg);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* ----- Non-.ae-btn Controls in Evidence Setup & PubMed Import ----------- */
+
+#evidence-setup button:not(.ae-btn):not(.platform-text-action),
+.import-panel :is(button:not(.ae-btn), .import-file-button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+  color: var(--ae-ink);
+  background: var(--ae-glass-strong);
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+  font-family: var(--ae-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  transition: transform var(--ae-dur-fast) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out),
+    background-color var(--ae-dur-med) var(--ae-ease-out);
+}
+
+#evidence-setup button:not(.ae-btn):not(.platform-text-action):hover:not(:disabled),
+.import-panel :is(button:not(.ae-btn), .import-file-button):hover:not(:disabled) {
+  background: #ffffff;
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-raised);
+  transform: translateY(-1px);
+}
+
+.import-panel .import-submit-button:not(.ae-btn),
+.import-panel .import-preview-button:not(.ae-btn) {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  border-color: rgba(15, 23, 42, 0.65);
+}
+
+.import-panel .import-submit-button:not(.ae-btn):hover:not(:disabled),
+.import-panel .import-preview-button:not(.ae-btn):hover:not(:disabled) {
+  background: #2c2c30;
+  color: var(--ae-ink-inverse);
+}
+
+#evidence-setup button:not(.ae-btn):focus-visible,
+.import-panel :is(button:not(.ae-btn), .import-file-button):focus-visible {
+  outline: none;
+  box-shadow: var(--ae-bevel-inset), var(--ae-focus-ring);
+}
+
+/* ----- Frosted Platform Dialogs ----------------------------------------- */
+
+.platform-dialog-backdrop {
+  background: rgba(15, 23, 42, 0.28);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+.platform-dialog {
+  background: rgba(255, 255, 255, 0.94);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-floating);
+}
+
+.platform-dialog > header {
+  padding: 16px 20px;
+  background: rgba(255, 255, 255, 0.96);
+  border-bottom: 1px solid var(--ae-hairline);
+}
+
+.platform-dialog h2 {
+  font-family: var(--ae-font-sans);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: var(--ae-tracking-heading);
+  color: var(--ae-ink);
+}
+
+.platform-dialog-form {
+  padding: 20px;
+  gap: 16px;
+}
+
+.platform-dialog .platform-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 1000px) {
+  .platform-provision-grid > form {
+    padding: 0;
+  }
+
+  .platform-provision-grid > form + form {
+    padding-top: 16px;
+    border-top: 1px solid var(--ae-hairline);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .platform-wizard-steps {
+    border-radius: var(--ae-radius-xl);
+  }
+
+  .platform-review-grid > div,
+  .platform-review-grid > div:nth-child(odd),
+  .platform-review-grid > div:nth-last-child(2) {
+    border-right: 0;
+    border-bottom: 1px solid var(--ae-hairline);
+  }
+
+  .platform-review-grid > div:last-child {
+    border-bottom: 0;
+  }
+
+  .platform-policy-grid > div + div {
+    border-top: 1px solid var(--ae-hairline);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .platform-dialog .platform-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .platform-dialog-backdrop {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .platform-subnav a,
+  .platform-page [role="tablist"] > button,
+  .platform-wizard-steps button,
+  .platform-module-options label,
+  #evidence-setup button,
+  .import-panel :is(button, .import-file-button) {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .platform-subnav,
+  .platform-wizard-steps,
+  .platform-wizard-panel,
+  .platform-policy-grid,
+  .platform-review-grid,
+  .platform-provision-grid,
+  .platform-table-wrap,
+  .platform-dialog {
+    background: Canvas;
+    border-color: CanvasText;
+  }
+
+  .platform-subnav a[aria-current="page"],
+  .platform-page [role="tablist"] > button[aria-selected="true"],
+  .platform-wizard-steps button[aria-current="step"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+}

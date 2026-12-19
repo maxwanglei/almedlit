@@ -366,7 +366,7 @@
   overflow-x: auto;
 }
 
-#evidence-setup button:not(.astryx-button):not(.platform-text-action) {
+#evidence-setup button:not(.ae-btn):not(.platform-text-action) {
   min-height: 44px;
   padding: 8px 12px;
   color: var(--text-primary);
@@ -2841,20 +2841,10 @@ body {
   min-height: 100vh;
 }
 
-:where(button:not(.astryx-button), input:not([class*="astryx"]), select:not([class*="astryx"]), textarea:not([class*="astryx"])) {
+:where(button:not(.ae-btn), input:not([class*="ae-"]), select:not([class*="ae-"]), textarea:not([class*="ae-"])) {
   font-family: var(--font-ui);
   font-size: 13px;
   font-weight: 400;
-}
-
-.astryx-button {
-  min-height: var(--control-height);
-  border-radius: var(--radius-sm);
-  min-width: var(--control-height);
-}
-
-.astryx-banner {
-  border-radius: var(--radius-md);
 }
 
 button {
@@ -3638,7 +3628,7 @@ select:disabled {
   font-family: var(--font-ui);
 }
 
-.aw :where(button:not(.astryx-button), input:not([class*="astryx"]), select:not([class*="astryx"])) {
+.aw :where(button:not(.ae-btn), input:not([class*="ae-"]), select:not([class*="ae-"])) {
   font-family: var(--font-ui);
   font-size: 13px;
   font-weight: 400;
@@ -4830,7 +4820,7 @@ select:disabled {
 
 .aw-span-choices {
   display: flex;
-  gap: 3px;
+  gap: 4px;
   pointer-events: auto;
 }
 

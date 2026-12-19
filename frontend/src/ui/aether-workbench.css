@@ -1,0 +1,512 @@
+/* ==========================================================================
+   Aether Design System — Phase B Dense Annotation Workbenches
+   Covers: AnnotatorWorkspace annotate mode, EvidenceBlockCanvas,
+   EvidencePredictionPanel, RoundWorkbench.
+   Invariants:
+   - Reading surfaces stay opaque rgba(255, 255, 255, 0.96) with zero blur.
+   - Do not modify .aw-sentence-body, .aw-entity, [data-sentence-id],
+     [data-sentence-index], or .aw-relation-svg / .aw-arc geometry.
+   - .aw-tabs and .aw-primary-actions remain strictly above .aw-context.
+   ========================================================================== */
+
+/* ----- Annotator Workspace Shell & Chrome ------------------------------- */
+
+.aw {
+  background: transparent;
+  color: var(--ae-ink);
+  font-family: var(--ae-font-sans);
+}
+
+.aw-tabs-row {
+  padding: 8px 16px;
+  gap: 12px;
+  background: var(--ae-glass);
+  -webkit-backdrop-filter: var(--ae-blur);
+  backdrop-filter: var(--ae-blur);
+  border-bottom: 1px solid var(--ae-hairline);
+}
+
+.aw-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.64);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.aw-tabs button {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  background: transparent;
+  color: var(--ae-ink-secondary);
+  font-family: var(--ae-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  transition: color var(--ae-dur-med) var(--ae-ease-out),
+    background-color var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.aw-tabs button:hover {
+  color: var(--ae-ink);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.aw-tabs button[aria-selected="true"],
+.aw-tabs button.active {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 4px 12px -4px rgba(15, 23, 42, 0.36);
+}
+
+.aw-primary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aw-primary-actions button:not(.ae-btn) {
+  min-height: 36px;
+  padding: 0 16px;
+  color: var(--ae-ink);
+  background: var(--ae-glass-strong);
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset);
+  font-family: var(--ae-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.aw-primary-actions button:not(.ae-btn):hover:not(:disabled) {
+  background: #ffffff;
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.aw-primary-actions button.primary:not(.ae-btn) {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  border-color: rgba(15, 23, 42, 0.65);
+}
+
+.aw-context {
+  background: rgba(255, 255, 255, 0.78);
+  border-bottom: 1px solid var(--ae-hairline);
+  color: var(--ae-ink-secondary);
+}
+
+.aw-context strong {
+  color: var(--ae-ink);
+}
+
+.aw-save-pill {
+  padding: 4px 12px;
+  border-radius: var(--ae-radius-full);
+  border: 1px solid var(--ae-hairline);
+  background: var(--ae-raised);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* ----- Split-Pane Annotate Workspace ------------------------------------ */
+
+.aw-annotate {
+  gap: 0;
+  background: transparent;
+}
+
+.aw-queue,
+.aw-labels,
+.aw-inspector {
+  background: rgba(255, 255, 255, 0.76);
+  border-color: var(--ae-hairline);
+}
+
+.aw-queue {
+  border-right: 1px solid var(--ae-hairline);
+}
+
+.aw-inspector {
+  border-left: 1px solid var(--ae-hairline);
+}
+
+.aw-queue-row {
+  border-radius: var(--ae-radius-md);
+  border: 1px solid transparent;
+  transition: background-color var(--ae-dur-fast) var(--ae-ease-out),
+    border-color var(--ae-dur-fast) var(--ae-ease-out);
+}
+
+.aw-queue-row:hover {
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.aw-queue-row.active {
+  background: #ffffff;
+  border-color: rgba(10, 132, 255, 0.36);
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.aw-label-row {
+  border-radius: var(--ae-radius-full);
+}
+
+.aw-label-row:not(.static):hover,
+.aw-label-row.active {
+  background: #ffffff;
+  border-color: var(--ae-hairline-strong);
+}
+
+.aw-custom-label {
+  border-radius: var(--ae-radius-lg);
+  border-color: var(--ae-hairline-strong);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.aw-custom-label input {
+  padding: 0 12px;
+  border-radius: var(--ae-radius-full);
+  border: 1px solid var(--ae-hairline-strong);
+  background: #ffffff;
+}
+
+/* Reading surface MUST stay opaque without backdrop-filter */
+.aw-center {
+  background: rgba(255, 255, 255, 0.96);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.aw-read-state {
+  background: rgba(247, 249, 252, 0.96);
+  border-bottom: 1px solid var(--ae-hairline);
+  color: var(--ae-ink-secondary);
+}
+
+.aw-read-state strong {
+  color: var(--ae-accent-ink);
+}
+
+.aw-reading {
+  background: rgba(255, 255, 255, 0.96);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: var(--ae-ink);
+}
+
+.aw-read-status {
+  background: rgba(247, 249, 252, 0.96);
+  border-top: 1px solid var(--ae-hairline);
+  color: var(--ae-ink-secondary);
+}
+
+.aw-inspector-tabs {
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--ae-hairline);
+}
+
+.aw-inspector-tabs button {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--ae-radius-full);
+  color: var(--ae-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.aw-inspector-tabs button.active {
+  color: var(--ae-ink);
+  background: #ffffff;
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.aw-inspector-tabs button.active::after {
+  display: none;
+}
+
+/* ----- Popovers & Context Menus (Crisp Opaque Floating Cards) ----------- */
+
+.aw-context-menu,
+.aw-popover {
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-lg);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-floating);
+}
+
+.aw-context-menu button {
+  border-radius: var(--ae-radius-sm);
+}
+
+.aw-context-menu button:hover {
+  background: rgba(15, 23, 42, 0.06);
+}
+
+/* ----- Evidence Block Canvas & Prediction Panel ------------------------- */
+
+.eb-workbench {
+  background: transparent;
+  color: var(--ae-ink);
+}
+
+.eb-toolbar {
+  padding: 12px 16px;
+  background: var(--ae-glass-strong);
+  border-bottom: 1px solid var(--ae-hairline);
+}
+
+.eb-toolbar select,
+.eb-note input {
+  min-height: 40px;
+  padding: 0 16px;
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-full);
+  color: var(--ae-ink);
+  font-size: 13px;
+}
+
+.eb-toolbar select {
+  padding-right: 32px;
+}
+
+.eb-selection-intent {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+}
+
+.eb-selection-intent button {
+  border: 0;
+  border-radius: var(--ae-radius-full);
+  background: transparent;
+  color: var(--ae-ink-secondary);
+}
+
+.eb-selection-intent button[aria-pressed="true"] {
+  background: var(--ae-ink);
+  color: var(--ae-ink-inverse);
+}
+
+.eb-actions button,
+.eb-history button {
+  min-height: 40px;
+  padding: 0 16px;
+  background: var(--ae-glass-strong);
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset);
+  color: var(--ae-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.eb-actions button.primary {
+  background: var(--ae-ink);
+  color: var(--ae-ink-inverse);
+  border-color: rgba(15, 23, 42, 0.65);
+}
+
+.eb-actions button.danger {
+  background: var(--ae-danger-solid);
+  color: #ffffff;
+  border-color: rgba(127, 29, 29, 0.55);
+}
+
+.eb-labels button {
+  border-radius: var(--ae-radius-full);
+  border: 1px solid var(--ae-hairline-strong);
+  background: #ffffff;
+}
+
+.eb-labels button[aria-pressed="true"] {
+  background: var(--ae-ink);
+  color: var(--ae-ink-inverse);
+  border-color: var(--ae-ink);
+}
+
+/* Evidence document reading pane stays opaque without backdrop-filter */
+.eb-document {
+  background: rgba(255, 255, 255, 0.96);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.eb-block-list {
+  background: rgba(247, 249, 252, 0.88);
+  border-left: 1px solid var(--ae-hairline);
+}
+
+.eb-block-card {
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-lg);
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.eb-block-card.active {
+  border-color: rgba(10, 132, 255, 0.5);
+  box-shadow: var(--ae-bevel-inset), 0 0 0 2px var(--ae-accent-soft);
+}
+
+.eb-predictions {
+  border-top: 1px solid var(--ae-hairline);
+}
+
+.eb-predictions > header button,
+.eb-prediction-actions button {
+  padding: 0 12px;
+  border-radius: var(--ae-radius-full);
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  color: var(--ae-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.eb-prediction-card {
+  padding: 12px;
+  background: #ffffff;
+  border-radius: var(--ae-radius-lg);
+  box-shadow: var(--ae-bevel-inset);
+}
+
+.eb-prediction-actions button.danger {
+  color: var(--ae-error-ink);
+}
+
+/* ----- Round Workbench -------------------------------------------------- */
+
+.platform-workbench {
+  padding: 20px;
+  background: var(--ae-raised);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-xl);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+}
+
+.platform-workbench button:not(.ae-btn) {
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-glass-strong);
+  border: 1px solid var(--ae-hairline-strong);
+  box-shadow: var(--ae-bevel-inset);
+  color: var(--ae-ink);
+  font-weight: 500;
+}
+
+.platform-workbench-progress {
+  border-radius: var(--ae-radius-lg);
+  background: rgba(247, 249, 252, 0.92);
+  border: 1px solid var(--ae-hairline);
+}
+
+.platform-workbench-layout > section {
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-lg);
+}
+
+.platform-workbench-field input,
+.platform-workbench-field select,
+.platform-workbench-field textarea {
+  padding: 8px 16px;
+  background: #ffffff;
+  border: 1px solid var(--ae-hairline-strong);
+  border-radius: var(--ae-radius-full);
+  color: var(--ae-ink);
+}
+
+.platform-workbench-field textarea {
+  border-radius: 20px;
+}
+
+/* ----- Mobile Annotator Pane Tabs --------------------------------------- */
+
+@media (max-width: 1120px) {
+  .aw-pane-tabs {
+    padding: 4px;
+    gap: 4px;
+    background: var(--ae-glass-strong);
+    border-bottom: 1px solid var(--ae-hairline);
+  }
+
+  .aw-pane-tabs button {
+    border-radius: var(--ae-radius-full);
+    color: var(--ae-ink-secondary);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .aw-pane-tabs button[aria-selected="true"] {
+    color: var(--ae-ink-inverse);
+    background: var(--ae-ink);
+  }
+}
+
+@media (max-width: 760px) {
+  .aw-pane-tabs {
+    padding: 4px;
+    gap: 4px;
+    background: var(--ae-glass-strong);
+    border-bottom: 1px solid var(--ae-hairline);
+  }
+
+  .aw-pane-tabs button {
+    min-height: 40px;
+    border-radius: var(--ae-radius-full);
+    color: var(--ae-ink-secondary);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .aw-pane-tabs button[aria-selected="true"] {
+    color: var(--ae-ink-inverse);
+    background: var(--ae-ink);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aw-tabs button,
+  .aw-queue-row,
+  .eb-actions button,
+  .eb-history button {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .aw-tabs,
+  .aw-queue,
+  .aw-labels,
+  .aw-center,
+  .aw-reading,
+  .aw-inspector,
+  .aw-context-menu,
+  .aw-popover,
+  .eb-document,
+  .eb-block-card,
+  .eb-prediction-card,
+  .platform-workbench {
+    background: Canvas;
+    border-color: CanvasText;
+  }
+
+  .aw-tabs button[aria-selected="true"],
+  .aw-tabs button.active,
+  .aw-pane-tabs button[aria-selected="true"],
+  .eb-selection-intent button[aria-pressed="true"],
+  .eb-labels button[aria-pressed="true"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
