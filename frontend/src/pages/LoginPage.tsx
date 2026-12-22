@@ -1,16 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
-import { ArrowRight, Building2, Lock, User } from "lucide-react";
+import { ArrowLeft, ArrowRight, Building2, Lock, User } from "lucide-react";
 
 import { getAuthPolicy, login, register } from "@/api/client";
 import BrandLogo from "@/components/BrandLogo";
+import { shouldHandleSpaClick } from "@/components/ModuleSwitcher";
 import { Banner, Button, Selector, TextInput } from "@/ui";
 
 interface LoginPageProps {
   onAuthed: (justRegistered: boolean) => void;
+  initialMode?: "login" | "register";
+  onBackToIndex?: () => void;
 }
 
-export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
+export default function LoginPage({
+  onAuthed,
+  initialMode = "login",
+  onBackToIndex,
+}: LoginPageProps): ReactElement {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [allowSelfRegistration, setAllowSelfRegistration] = useState(false);
   const [username, setUsername] = useState("");
@@ -24,6 +31,7 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const userInteractedRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -34,6 +42,8 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
         setAllowSelfRegistration(allowed);
         if (!allowed) {
           setMode("login");
+        } else if (initialMode === "register" && !userInteractedRef.current) {
+          setMode("register");
         }
       })
       .catch(() => {
@@ -43,7 +53,7 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
     return () => {
       active = false;
     };
-  }, []);
+  }, [initialMode]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -88,6 +98,7 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
   }
 
   function switchMode(): void {
+    userInteractedRef.current = true;
     setError(null);
     setUsernameError(null);
     setPasswordError(null);
@@ -128,6 +139,7 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
             leadingIcon={<User size={16} strokeWidth={1.75} />}
             value={username}
             onChange={(value) => {
+              userInteractedRef.current = true;
               setUsername(value);
               setUsernameError(null);
             }}
@@ -190,6 +202,7 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
             type="password"
             value={password}
             onChange={(value) => {
+              userInteractedRef.current = true;
               setPassword(value);
               setPasswordError(null);
             }}
@@ -232,6 +245,22 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
             variant="ghost"
             onClick={switchMode}
           />
+        ) : null}
+        {onBackToIndex ? (
+          <div className="auth-footer">
+            <a
+              className="auth-back-link"
+              href="/"
+              onClick={(event) => {
+                if (!shouldHandleSpaClick(event)) return;
+                event.preventDefault();
+                onBackToIndex();
+              }}
+            >
+              <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+              <span>Back to AL-MedLit overview</span>
+            </a>
+          </div>
         ) : null}
       </section>
       </main>

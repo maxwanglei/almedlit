@@ -121,16 +121,39 @@ vi.mock("@/pages/AnnotatorWorkspace", () => ({
     </section>;
   },
 }));
+vi.mock("@/pages/IndexPage", () => ({
+  default: ({
+    onOpenAuth,
+  }: {
+    onOpenAuth: (mode: "login" | "register") => void;
+  }) => (
+    <main aria-label="Mock index page">
+      <button type="button" onClick={() => onOpenAuth("login")}>
+        Open mock login
+      </button>
+      <button type="button" onClick={() => onOpenAuth("register")}>
+        Open mock register
+      </button>
+    </main>
+  ),
+}));
 vi.mock("@/pages/LoginPage", () => ({
   default: ({
+    initialMode = "login",
+    onBackToIndex,
     onAuthed,
   }: {
+    initialMode?: "login" | "register";
+    onBackToIndex?: () => void;
     onAuthed: (justRegistered: boolean) => void;
   }) => (
-    <>
+    <main aria-label="Mock login page" data-initial-mode={initialMode}>
       <button type="button" onClick={() => onAuthed(true)}>Register mock user</button>
       <button type="button" onClick={() => onAuthed(false)}>Sign in mock user</button>
-    </>
+      {onBackToIndex ? (
+        <button type="button" onClick={onBackToIndex}>Back to overview</button>
+      ) : null}
+    </main>
   ),
 }));
 vi.mock("@/pages/AcceptInvitePage", () => ({
@@ -799,7 +822,7 @@ describe("App session probe recovery", () => {
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
       await waitFor(() => expect(mocks.getMe).toHaveBeenCalledTimes(2));
       act(() => publishSessionChange(false));
-      await screen.findByRole("button", { name: "Register mock user" });
+      await screen.findByLabelText("Mock index page");
 
       await act(async () => {
         if (outcome === "resolves") resolveRetry(me);
@@ -807,7 +830,7 @@ describe("App session probe recovery", () => {
         await retry.catch(() => undefined);
       });
 
-      expect(screen.getByRole("button", { name: "Register mock user" })).toBeTruthy();
+      expect(screen.getByLabelText("Mock index page")).toBeTruthy();
       expect(screen.queryByRole("heading", { name: "Cannot reach server" })).toBeNull();
       expect(screen.queryByLabelText("Mock annotator workspace")).toBeNull();
       expect(mocks.getWorkspaceCapabilities).not.toHaveBeenCalled();
@@ -981,7 +1004,8 @@ describe("App workspace selection", () => {
         mocks.logout.mockImplementationOnce(async () => publishSessionChange(false));
         fireEvent.click(screen.getByRole("button", { name: "Retry sign out" }));
 
-        await screen.findByRole("button", { name: "Register mock user" });
+        await screen.findByLabelText("Mock index page");
+        expect(window.location.pathname).toBe("/");
         expect(observed).toHaveBeenCalledWith(false);
         expect(window.localStorage.getItem("al-medlit.currentAnnotatorId")).toBeNull();
         expect(screen.queryByRole("alert")).toBeNull();
@@ -1040,6 +1064,9 @@ describe("App workspace selection", () => {
       });
 
     render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open mock register" }),
+    );
     fireEvent.click(
       await screen.findByRole("button", { name: "Register mock user" }),
     );
@@ -1975,5 +2002,56 @@ describe("App workspace selection", () => {
     expect(
       mocks.projectState.setError.mock.calls.filter(([message]) => message !== null),
     ).toEqual([]);
+  });
+
+  it("shows the public index page at / when signed out and supports / <-> /login navigation", async () => {
+    mocks.getMe.mockRejectedValueOnce(new ApiError(401, "Sign in required"));
+    render(<App />);
+
+    await screen.findByLabelText("Mock index page");
+    expect(document.title).toBe("AL-MedLit — Active Learning for Biomedical NLP");
+    expect(screen.queryByLabelText("Mock login page")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open mock login" }));
+    const loginPage = await screen.findByLabelText("Mock login page");
+    expect(window.location.pathname).toBe("/login");
+    expect(loginPage.getAttribute("data-initial-mode")).toBe("login");
+    expect(document.title).toBe("Sign in | AL-MedLit");
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to overview" }));
+    await screen.findByLabelText("Mock index page");
+    expect(window.location.pathname).toBe("/");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open mock login" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in mock user" }));
+
+    await screen.findByLabelText("Mock annotator workspace");
+    expect(window.location.pathname).toBe("/my-work");
+    expect(window.location.search).toBe("");
+  });
+
+  it("opens /login?mode=register from the index page and strips mode after sign-in", async () => {
+    mocks.getMe.mockRejectedValueOnce(new ApiError(401, "Sign in required"));
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open mock register" }));
+    const loginPage = await screen.findByLabelText("Mock login page");
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/login?mode=register");
+    expect(loginPage.getAttribute("data-initial-mode")).toBe("register");
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in mock user" }));
+    await screen.findByLabelText("Mock annotator workspace");
+    expect(window.location.pathname).toBe("/my-work");
+    expect(window.location.search).toBe("");
+  });
+
+  it("redirects an authenticated visit to /login?mode=register without leaking query params", async () => {
+    window.history.replaceState(null, "", "/login?mode=register");
+    render(<App />);
+
+    await screen.findByLabelText("Mock annotator workspace");
+    expect(window.location.pathname).toBe("/my-work");
+    expect(window.location.search).toBe("");
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
   });
 });

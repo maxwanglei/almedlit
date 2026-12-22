@@ -147,8 +147,10 @@ test("signing out clears account drafts in this tab and another tab", async ({ p
     });
   }
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole("link", { name: "Sign in", exact: true }).first()).toBeVisible();
+  await expect(other.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
   for (const tab of [page, other]) {
-    await expect(tab.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
     expect(await tab.evaluate(() => ({
       source: sessionStorage.getItem("al-medlit:source-setup:1:new"),
       prediction: sessionStorage.getItem("prediction-draft:1:22"),

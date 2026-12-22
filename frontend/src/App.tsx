@@ -72,6 +72,7 @@ import {
   type ModuleNavigationContext,
 } from "@/navigation/moduleNavigation";
 import AcceptInvitePage from "@/pages/AcceptInvitePage";
+import IndexPage from "@/pages/IndexPage";
 import LoginPage from "@/pages/LoginPage";
 import OnboardingPresetPicker from "@/pages/OnboardingPresetPicker";
 import AddWorkspaceDialog from "@/components/AddWorkspaceDialog";
@@ -354,7 +355,11 @@ function NotFoundRoute(): React.ReactElement {
 
 function isEntryPath(pathname: string): boolean {
   const normalizedPathname = normalizePathname(pathname);
-  return normalizedPathname === "/" || normalizedPathname === "/my-work";
+  return (
+    normalizedPathname === "/" ||
+    normalizedPathname === "/login" ||
+    normalizedPathname === "/my-work"
+  );
 }
 
 /** Extract the token from `/invites/:token`, or null when not that route. */
@@ -900,11 +905,13 @@ function Application(): React.ReactElement {
     if (routeRedirect !== null && routeRedirect !== pathname) {
       pendingRouteNoticeRef.current =
         compatibilityRedirectNotice(pathname, navigationContext) ??
-        (pathname === "/"
+        (pathname === "/" || pathname === "/login"
           ? null
           : "That destination is unavailable in this workspace. Your default workspace loaded.");
       navigatePath(
-        preserveLocation(routeRedirect, location.search, location.hash),
+        pathname === "/login"
+          ? routeRedirect
+          : preserveLocation(routeRedirect, location.search, location.hash),
         "replace",
       );
     }
@@ -989,7 +996,10 @@ function Application(): React.ReactElement {
       return;
     }
     if (!authed) {
-      document.title = "Sign in | AL-MedLit";
+      document.title =
+        pathname === "/"
+          ? "AL-MedLit — Active Learning for Biomedical NLP"
+          : "Sign in | AL-MedLit";
       return;
     }
     if (justRegistered && !onboarded) {
@@ -1531,8 +1541,23 @@ function Application(): React.ReactElement {
   }
 
   if (!authed) {
+    if (pathname === "/") {
+      return (
+        <IndexPage
+          onOpenAuth={(mode) =>
+            navigatePath(mode === "register" ? "/login?mode=register" : "/login")
+          }
+        />
+      );
+    }
     return (
       <LoginPage
+        initialMode={
+          pathname === "/login" && routeSearch.get("mode") === "register"
+            ? "register"
+            : "login"
+        }
+        onBackToIndex={() => navigatePath("/")}
         onAuthed={(registered) => {
           setSessionReady(false);
           setJustRegistered(registered);

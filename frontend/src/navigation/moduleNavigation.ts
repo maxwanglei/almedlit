@@ -370,6 +370,10 @@ export function authorizedRedirectPath(
   context: ModuleNavigationContext,
 ): string | null {
   const normalizedPathname = normalizePathname(pathname);
+  if (normalizedPathname === "/" || normalizedPathname === "/login") {
+    return defaultModulePath(context);
+  }
+
   const route = resolveWorkspaceRoute(normalizedPathname);
   if (route === "/not-found") {
     return null;
@@ -379,10 +383,6 @@ export function authorizedRedirectPath(
     return availableModules(context).length
       ? defaultModulePath(context)
       : null;
-  }
-
-  if (normalizedPathname === "/") {
-    return defaultModulePath(context);
   }
 
   const legacyTarget =

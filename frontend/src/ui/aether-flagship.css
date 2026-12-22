@@ -170,6 +170,40 @@
   margin-top: 0;
 }
 
+.auth-footer {
+  display: flex;
+  justify-content: center;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--ae-hairline);
+}
+
+.auth-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--ae-radius-full);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ae-ink-secondary);
+  text-decoration: none;
+  transition: color var(--ae-dur-fast) var(--ae-ease-out),
+    background-color var(--ae-dur-fast) var(--ae-ease-out);
+}
+
+.auth-back-link:hover {
+  color: var(--ae-ink);
+  background: var(--ae-glass);
+}
+
+.auth-back-link:focus-visible {
+  outline: none;
+  color: var(--ae-ink);
+  box-shadow: var(--ae-focus-ring);
+}
+
 /* Onboarding preset picker */
 .preset-grid {
   display: grid;

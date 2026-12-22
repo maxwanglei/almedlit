@@ -322,4 +322,20 @@ describe("module navigation model", () => {
     ).toBe("/training?status=running&projectId=12#runs");
   });
 
+  it("redirects authenticated visits to /login to the default module", () => {
+    expect(authorizedRedirectPath("/login", context())).toBe("/my-work");
+    expect(
+      authorizedRedirectPath(
+        "/login/",
+        context({ role: "manager", capabilities: [] }),
+      ),
+    ).toBe("/projects");
+    expect(
+      authorizedRedirectPath(
+        "/login",
+        context({ workspaceKind: null, role: null, capabilities: [] }),
+      ),
+    ).toBe("/no-access");
+  });
+
 });

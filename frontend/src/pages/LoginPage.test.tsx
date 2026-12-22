@@ -121,9 +121,67 @@ describe("LoginPage credential fields", () => {
 
     await waitFor(() => expect(mocks.getAuthPolicy).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Create an account" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Create an account" })).toBeNull();
     expect(screen.queryByText("Authentication failed")).toBeNull();
+  });
+
+  it("opens registration when initialMode is register and self-registration is enabled", async () => {
+    render(<LoginPage initialMode="register" onAuthed={vi.fn()} />);
+
+    expect(await screen.findByRole("button", { name: "Register" })).toBeTruthy();
+    expect(screen.getByText("Create your workspace")).toBeTruthy();
+  });
+
+  it("stays in sign-in mode when initialMode is register but policy disables registration", async () => {
+    mocks.getAuthPolicy.mockResolvedValue({ allow_self_registration: false });
+    render(<LoginPage initialMode="register" onAuthed={vi.fn()} />);
+
+    await waitFor(() => expect(mocks.getAuthPolicy).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Register" })).toBeNull();
+  });
+
+  it("stays in sign-in mode when initialMode is register and policy request fails", async () => {
+    mocks.getAuthPolicy.mockRejectedValue(new Error("Policy unavailable"));
+    render(<LoginPage initialMode="register" onAuthed={vi.fn()} />);
+
+    await waitFor(() => expect(mocks.getAuthPolicy).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Register" })).toBeNull();
+    expect(screen.queryByText("Authentication failed")).toBeNull();
+  });
+
+  it("does not switch modes if the user starts typing before auth policy resolves", async () => {
+    let resolvePolicy!: (value: { allow_self_registration: boolean }) => void;
+    mocks.getAuthPolicy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePolicy = resolve;
+        }),
+    );
+
+    render(<LoginPage initialMode="register" onAuthed={vi.fn()} />);
+    fireEvent.change(input("Username"), { target: { value: "alice" } });
+
+    resolvePolicy({ allow_self_registration: true });
+    await screen.findByRole("button", { name: "Create an account" });
+
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Register" })).toBeNull();
+    expect(input("Username").value).toBe("alice");
+  });
+
+  it("renders a back-to-overview link and invokes onBackToIndex only on normal clicks", () => {
+    const onBackToIndex = vi.fn();
+    render(<LoginPage onAuthed={vi.fn()} onBackToIndex={onBackToIndex} />);
+
+    const link = screen.getByRole("link", { name: "Back to AL-MedLit overview" });
+    expect(link.getAttribute("href")).toBe("/");
+
+    fireEvent.click(link, { ctrlKey: true });
+    expect(onBackToIndex).not.toHaveBeenCalled();
+
+    fireEvent.click(link);
+    expect(onBackToIndex).toHaveBeenCalledTimes(1);
   });
 });
