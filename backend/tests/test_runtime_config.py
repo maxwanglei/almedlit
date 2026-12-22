@@ -281,6 +281,34 @@ def test_frontend_proxy_sets_security_headers_for_all_responses():
     assert "add_header Permissions-Policy" in nginx
 
 
+def test_frontend_nginx_caches_assets_and_prevents_stale_spa_fallback():
+    nginx = (ROOT_DIR / "frontend" / "nginx" / "default.conf.template").read_text()
+
+    locations = re.findall(r"location\s+[^{]+\{(.*?)\n    \}", nginx, re.DOTALL)
+    assert locations
+    for block in locations:
+        assert "add_header" not in block
+
+    assets_match = re.search(
+        r"location\s+\^~\s+/assets/\s*\{(.*?)\n    \}", nginx, re.DOTALL
+    )
+    assert assets_match is not None
+    assert "expires 1y;" in assets_match.group(1)
+    assert "try_files $uri =404;" in assets_match.group(1)
+
+    root_match = re.search(r"location\s+/\s*\{(.*?)\n    \}", nginx, re.DOTALL)
+    assert root_match is not None
+    assert "expires -1;" in root_match.group(1)
+
+    token_match = re.search(
+        r"location\s+~\s+\^/\(\?:invites\|account-actions\)/\[\^/\]\+/(\?)?\$\s*\{(.*?)\n    \}",
+        nginx,
+        re.DOTALL,
+    )
+    assert token_match is not None
+    assert "expires -1;" in token_match.group(2)
+
+
 STRONG_DB_URL = "postgresql+psycopg2://al_medlit:8f3c1d9e2b7a4506@db:5432/al_medlit"
 
 

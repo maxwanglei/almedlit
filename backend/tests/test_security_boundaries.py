@@ -139,3 +139,47 @@ def test_registration_can_be_explicitly_enabled(client, monkeypatch):
         json={"username": "approved-public-signup", "password": "a-secure-password"},
     )
     assert response.status_code == 200
+
+
+def test_auth_policy_is_public_minimal_and_reflects_env_default(client, monkeypatch):
+    monkeypatch.delenv("AL_MEDLIT_ALLOW_SELF_REGISTRATION", raising=False)
+    monkeypatch.setattr(settings, "allow_self_registration", Settings().allow_self_registration)
+
+    default_response = client.get("/api/auth/policy", headers={"Authorization": ""})
+    assert default_response.status_code == 200
+    assert default_response.json() == {"allow_self_registration": False}
+
+    monkeypatch.setattr(settings, "allow_self_registration", True)
+    enabled_response = client.get("/api/auth/policy", headers={"Authorization": ""})
+    assert enabled_response.status_code == 200
+    assert enabled_response.json() == {"allow_self_registration": True}
+
+
+@pytest.mark.parametrize(
+    ("env_value", "db_override"),
+    [
+        (False, True),
+        (True, False),
+    ],
+)
+def test_auth_policy_reflects_instance_policy_override(
+    client,
+    db,
+    monkeypatch,
+    env_value,
+    db_override,
+):
+    from al_medlit.administration.models import InstancePolicy
+
+    monkeypatch.setattr(settings, "allow_self_registration", env_value)
+    policy = db.get(InstancePolicy, 1)
+    if policy is None:
+        policy = InstancePolicy(id=1, allow_self_registration=db_override)
+        db.add(policy)
+    else:
+        policy.allow_self_registration = db_override
+    db.commit()
+
+    response = client.get("/api/auth/policy", headers={"Authorization": ""})
+    assert response.status_code == 200
+    assert response.json() == {"allow_self_registration": db_override}

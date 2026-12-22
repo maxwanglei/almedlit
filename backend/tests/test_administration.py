@@ -195,6 +195,10 @@ def test_instance_policy_is_safe_and_immediately_controls_registration(
         "jwt_lifetime_minutes",
     }
 
+    public_before = client.get("/api/auth/policy", headers={"Authorization": ""})
+    assert public_before.status_code == 200
+    assert public_before.json() == {"allow_self_registration": True}
+
     updated = client.patch(
         "/api/admin/settings",
         headers=_headers(admin),
@@ -206,6 +210,10 @@ def test_instance_policy_is_safe_and_immediately_controls_registration(
     )
     assert updated.status_code == 200
     assert updated.json()["allow_self_registration"] is False
+
+    public_after = client.get("/api/auth/policy", headers={"Authorization": ""})
+    assert public_after.status_code == 200
+    assert public_after.json() == {"allow_self_registration": False}
 
     registration = client.post(
         "/api/auth/register",

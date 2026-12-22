@@ -1138,6 +1138,10 @@ export interface AdminUserCreateResult {
   action: AccountActionLink;
 }
 
+export interface AuthPolicy {
+  allow_self_registration: boolean;
+}
+
 export interface AdminSettings {
   allow_self_registration: boolean;
   default_invite_expiry_minutes: number;

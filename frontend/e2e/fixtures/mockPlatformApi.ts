@@ -1011,6 +1011,10 @@ export async function installPlatformApiMock(
     const request = route.request();
     const url = new URL(request.url());
     if (await enforceMockAccess(route, access)) return;
+    if (request.method() === "GET" && url.pathname === "/api/auth/policy") {
+      await json(route, { allow_self_registration: false });
+      return;
+    }
     if (request.method() === "GET" && url.pathname === "/api/auth/me") {
       const personal = role === "personal";
       const manager = role === "manager";

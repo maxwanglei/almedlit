@@ -10,6 +10,7 @@ from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import UnauthorizedError
 
 PUBLIC_PATHS = {
+    ("GET", "/api/auth/policy"),
     ("POST", "/api/auth/login"),
     ("POST", "/api/auth/logout"),
     ("POST", "/api/auth/register"),

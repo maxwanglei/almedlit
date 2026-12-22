@@ -49,6 +49,7 @@ import type {
   AdminUserDetail,
   AdminUserListParams,
   AdminUserPage,
+  AuthPolicy,
   InviteAcceptPayload,
   InvitePreview,
   WorkspaceGovernance,
@@ -938,6 +939,10 @@ export function rejectJoinRequest(requestId: number): Promise<WorkspaceJoinReque
   return request<WorkspaceJoinRequest>(`/join-requests/${requestId}/reject`, {
     method: "POST",
   });
+}
+
+export function getAuthPolicy(): Promise<AuthPolicy> {
+  return request<AuthPolicy>("/auth/policy", undefined, "reject-credentials");
 }
 
 export async function login(username: string, password: string): Promise<void> {

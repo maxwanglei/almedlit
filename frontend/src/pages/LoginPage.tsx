@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 import { ArrowRight, Building2, Lock, User } from "lucide-react";
 
-import { login, register } from "@/api/client";
+import { getAuthPolicy, login, register } from "@/api/client";
 import BrandLogo from "@/components/BrandLogo";
 import { Banner, Button, Selector, TextInput } from "@/ui";
 
@@ -12,6 +12,7 @@ interface LoginPageProps {
 
 export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
   const [mode, setMode] = useState<"login" | "register">("login");
+  const [allowSelfRegistration, setAllowSelfRegistration] = useState(false);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -23,6 +24,26 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    getAuthPolicy()
+      .then((policy) => {
+        if (!active) return;
+        const allowed = Boolean(policy.allow_self_registration);
+        setAllowSelfRegistration(allowed);
+        if (!allowed) {
+          setMode("login");
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setAllowSelfRegistration(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -75,7 +96,9 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
     setDisplayName("");
     setWorkspaceKind("individual");
     setWorkspaceName("");
-    setMode((current) => (current === "register" ? "login" : "register"));
+    setMode((current) =>
+      current === "register" || !allowSelfRegistration ? "login" : "register",
+    );
   }
 
   return (
@@ -202,12 +225,14 @@ export default function LoginPage({ onAuthed }: LoginPageProps): ReactElement {
             className="auth-submit"
           />
         </form>
-        <Button
-          className="auth-mode"
-          label={mode === "register" ? "Use an existing account" : "Create an account"}
-          variant="ghost"
-          onClick={switchMode}
-        />
+        {allowSelfRegistration || mode === "register" ? (
+          <Button
+            className="auth-mode"
+            label={mode === "register" ? "Use an existing account" : "Create an account"}
+            variant="ghost"
+            onClick={switchMode}
+          />
+        ) : null}
       </section>
       </main>
     </>

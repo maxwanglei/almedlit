@@ -102,6 +102,7 @@ class LegacyAuthClient:
         clean_path = path.split("?", 1)[0]
         method = method.upper()
         if (method, clean_path) in {
+            ("GET", "/api/auth/policy"),
             ("POST", "/api/auth/login"),
             ("POST", "/api/auth/register"),
             ("GET", "/health"),

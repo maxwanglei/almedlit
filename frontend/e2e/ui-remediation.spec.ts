@@ -57,6 +57,11 @@ for (const viewport of viewports) {
       browser,
       page,
     }) => {
+      await page.route("**/api/auth/policy", (route) => route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ allow_self_registration: false }),
+      }));
       await page.route("**/api/auth/me", (route) => route.fulfill({
         status: 401,
         contentType: "application/json",

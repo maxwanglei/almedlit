@@ -368,6 +368,9 @@ export async function installEvidenceApiMock(
 
     if (await enforceMockAccess(route, access)) return;
 
+    if (method === "GET" && url.pathname === "/api/auth/policy") {
+      return json(route, { allow_self_registration: false });
+    }
     if (method === "GET" && url.pathname === "/api/auth/me") {
       const isManager = role === "manager";
       const isPersonal = role === "personal";

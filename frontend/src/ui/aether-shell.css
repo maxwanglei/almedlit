@@ -30,28 +30,33 @@
   background: transparent;
 }
 
-/* Re-apply Aether's pearl + 3-point aurora backdrop after styles.css shorthand `background:` reset */
+/* Keep body transparent after styles.css's `body { background: var(--surface-canvas); }`
+   so the fixed aurora backdrop on body::before stays visible without using
+   `background-attachment: fixed` (which breaks WebKit/Safari compositing). */
 body {
+  background: transparent;
+  color: var(--ae-ink);
+  font-family: var(--ae-font-sans);
+}
+
+body::before {
   background-color: var(--ae-bg);
   background-image:
     radial-gradient(
       980px 580px at 10% -8%,
       var(--ae-aurora-a) 0%,
-      transparent 60%
+      var(--ae-aurora-a-fade) 60%
     ),
     radial-gradient(
       820px 520px at 94% 6%,
       var(--ae-aurora-b) 0%,
-      transparent 60%
+      var(--ae-aurora-b-fade) 60%
     ),
     radial-gradient(
       720px 460px at 55% 108%,
       var(--ae-aurora-c) 0%,
-      transparent 60%
+      var(--ae-aurora-c-fade) 60%
     );
-  background-attachment: fixed;
-  color: var(--ae-ink);
-  font-family: var(--ae-font-sans);
 }
 
 /* ----- Floating Frosted-Glass Pill Navbar ------------------------------- */

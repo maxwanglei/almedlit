@@ -6,11 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import LoginPage from "@/pages/LoginPage";
 
 const mocks = vi.hoisted(() => ({
+  getAuthPolicy: vi.fn(),
   login: vi.fn(),
   register: vi.fn(),
 }));
 
 vi.mock("@/api/client", () => ({
+  getAuthPolicy: mocks.getAuthPolicy,
   login: mocks.login,
   register: mocks.register,
 }));
@@ -34,6 +36,7 @@ beforeEach(() => {
       dispatchEvent: vi.fn(),
     })),
   });
+  mocks.getAuthPolicy.mockResolvedValue({ allow_self_registration: true });
   mocks.login.mockResolvedValue(undefined);
   mocks.register.mockResolvedValue(undefined);
 });
@@ -41,7 +44,7 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("LoginPage credential fields", () => {
-  it("does not carry saved login credentials into registration", () => {
+  it("does not carry saved login credentials into registration", async () => {
     render(<LoginPage onAuthed={vi.fn()} />);
 
     expect(input("Username").value).toBe("");
@@ -54,7 +57,9 @@ describe("LoginPage credential fields", () => {
 
     fireEvent.change(input("Username"), { target: { value: "test3" } });
     fireEvent.change(input("Password"), { target: { value: "old-password" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Create an account" }),
+    );
 
     expect(input("Username").value).toBe("");
     expect(input("Password").value).toBe("");
@@ -75,7 +80,9 @@ describe("LoginPage credential fields", () => {
 
     fireEvent.change(input("Username"), { target: { value: "test3" } });
     fireEvent.change(input("Password"), { target: { value: "old-password" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Create an account" }),
+    );
 
     fireEvent.change(input("Username"), { target: { value: "fresh-user" } });
     fireEvent.change(input("Password"), {
@@ -95,5 +102,28 @@ describe("LoginPage credential fields", () => {
       ),
     );
     expect(onAuthed).toHaveBeenCalledWith(true);
+  });
+
+  it("hides account creation when self-registration is disabled", async () => {
+    mocks.getAuthPolicy.mockResolvedValue({ allow_self_registration: false });
+    render(<LoginPage onAuthed={vi.fn()} />);
+
+    await waitFor(() => expect(mocks.getAuthPolicy).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Create an account" }),
+    ).toBeNull();
+  });
+
+  it("keeps account creation hidden when the auth policy request fails", async () => {
+    mocks.getAuthPolicy.mockRejectedValue(new Error("Policy unavailable"));
+    render(<LoginPage onAuthed={vi.fn()} />);
+
+    await waitFor(() => expect(mocks.getAuthPolicy).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Create an account" }),
+    ).toBeNull();
+    expect(screen.queryByText("Authentication failed")).toBeNull();
   });
 });

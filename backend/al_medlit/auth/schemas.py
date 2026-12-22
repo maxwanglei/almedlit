@@ -53,6 +53,10 @@ class SessionResponse(BaseModel):
     authenticated: bool = True
 
 
+class AuthPolicyResponse(BaseModel):
+    allow_self_registration: bool
+
+
 class ActionTokenRequest(BaseModel):
     token: str = Field(min_length=1, max_length=512)
 

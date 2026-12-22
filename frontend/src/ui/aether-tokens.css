@@ -27,8 +27,11 @@
   --ae-accent-soft: rgba(10, 132, 255, 0.14);
   --ae-accent-ring: rgba(10, 132, 255, 0.34);
   --ae-aurora-a: #c9d6ff;
+  --ae-aurora-a-fade: rgba(201, 214, 255, 0);
   --ae-aurora-b: #e3d3ff;
+  --ae-aurora-b-fade: rgba(227, 211, 255, 0);
   --ae-aurora-c: #d8e4ff;
+  --ae-aurora-c-fade: rgba(216, 228, 255, 0);
 
   /* Color — semantic status tints (AA-safe text on glass) */
   --ae-success-ink: #1a6b31;
@@ -126,40 +129,48 @@
   --ae-dur-slow: 360ms;
 }
 
-html,
-body {
+html {
   min-height: 100%;
   background-color: var(--ae-bg);
 }
 
 body {
+  min-height: 100%;
   margin: 0;
   font-family: var(--ae-font-sans);
   font-size: var(--ae-text-body);
   line-height: 1.55;
   letter-spacing: var(--ae-tracking-body);
   color: var(--ae-ink);
+  background-color: transparent;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background-color: var(--ae-bg);
   background-image:
     radial-gradient(
       1080px 660px at 10% -8%,
       var(--ae-aurora-a) 0%,
-      transparent 62%
+      var(--ae-aurora-a-fade) 62%
     ),
     radial-gradient(
       940px 600px at 94% 6%,
       var(--ae-aurora-b) 0%,
-      transparent 62%
+      var(--ae-aurora-b-fade) 62%
     ),
     radial-gradient(
       820px 520px at 55% 108%,
       var(--ae-aurora-c) 0%,
-      transparent 62%
+      var(--ae-aurora-c-fade) 62%
     );
-  background-attachment: fixed;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 
 ::selection {

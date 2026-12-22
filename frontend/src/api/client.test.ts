@@ -10,6 +10,7 @@ import {
 
 import {
   acceptInvite,
+  getAuthPolicy,
   getMe,
   getWorkspaceCapabilities,
   listAdminUsers,
@@ -171,6 +172,7 @@ describe("API authentication failures", () => {
   });
 
   it.each([
+    { name: "auth policy", attempt: () => getAuthPolicy() },
     { name: "login", attempt: () => login("alice", "wrong password") },
     {
       name: "invite credentials",

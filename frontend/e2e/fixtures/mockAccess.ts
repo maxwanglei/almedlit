@@ -91,7 +91,7 @@ export function modulesFor(state: MockAccessState, projectId: number) {
 }
 interface AccessRule { methods: readonly string[]; path: RegExp; role?: WorkspaceRole; capability?: Capability; capabilities?: readonly Capability[]; modules?: readonly ProjectModule[]; allModules?: readonly ProjectModule[]; }
 const rules: AccessRule[] = [
-  { methods: ["GET"], path: /^\/api\/(?:auth\/me|training\/recipes)$/ },
+  { methods: ["GET"], path: /^\/api\/(?:auth\/(?:me|policy)|training\/recipes)$/ },
   { methods: ["POST"], path: /^\/api\/training\/recipes\/[^/]+\/validate-configuration$/ },
   { methods: ["GET"], path: /^\/api\/(?:projects\/my-work|workspaces\/\d+\/(?:capabilities|members)|documents|guidelines|export-formats|annotation-workbench\/documents\/\d+|documents\/\d+\/structure|annotations(?:\/\d+|\/evidence-blocks\/commands)|projects\/\d+\/(?:assignments|progress|evidence-targets)|projects\/\d+\/documents\/\d+\/evidence-review-coverage)$/ },
   { methods: ["POST"], path: /^\/api\/(?:annotations|projects\/\d+\/documents\/\d+\/(?:submissions|evidence-review-coverage\/mark-reviewed))$/ },
@@ -158,7 +158,7 @@ export async function enforceMockAccess(route: Route, state: MockAccessState): P
   const workspace = state.workspaces.get(workspaceId);
   const minimumRole = url.pathname === "/api/feedback-runs" && route.request().method() === "POST" && "producer_type" in payload && payload.producer_type === "external_llm"
     ? "manager" : rule.role;
-  const globalRoute = /^\/api\/(?:auth\/me|training\/recipes(?:\/[^/]+\/validate-configuration)?)$/.test(url.pathname);
+  const globalRoute = /^\/api\/(?:auth\/(?:me|policy)|training\/recipes(?:\/[^/]+\/validate-configuration)?)$/.test(url.pathname);
   let detail: string | undefined;
   let status = 403;
   if ((projectMatch || payloadProjectId !== undefined || url.searchParams.has("project_id")) && !state.projects.has(projectId)) { detail = "Project not found"; status = 404; }

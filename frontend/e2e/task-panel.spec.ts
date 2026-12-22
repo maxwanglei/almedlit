@@ -133,6 +133,9 @@ test("task creation opens above the task list in the current project dialog", as
 });
 
 test("registration workspace selector opens below its field", async ({ page }) => {
+  await page.route("**/api/auth/policy", (route) => route.fulfill({
+    status: 200, contentType: "application/json", body: JSON.stringify({ allow_self_registration: true }),
+  }));
   await page.route("**/api/auth/me", (route) => route.fulfill({
     status: 401, contentType: "application/json", body: JSON.stringify({ detail: "Sign in required" }),
   }));

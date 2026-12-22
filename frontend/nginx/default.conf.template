@@ -70,12 +70,22 @@ server {
         proxy_set_header X-Forwarded-Proto $al_medlit_forwarded_proto;
     }
 
+    # Hashed Vite build assets must 404 when missing (never return index.html
+    # with text/html MIME type to an ES module import) and can be cached long-term.
+    # Use `expires` instead of `add_header` so server-level security headers remain inherited.
+    location ^~ /assets/ {
+        expires 1y;
+        try_files $uri =404;
+    }
+
     location / {
+        expires -1;
         try_files $uri $uri/ /index.html;
     }
 
     location ~ ^/(?:invites|account-actions)/[^/]+/?$ {
         access_log off;
+        expires -1;
         try_files $uri /index.html;
     }
 }
