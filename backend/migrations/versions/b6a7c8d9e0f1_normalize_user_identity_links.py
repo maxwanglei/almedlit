@@ -9,13 +9,13 @@ Create Date: 2026-06-16 00:00:00.000000
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
 from alembic import context, op
-from passlib.context import CryptContext
 
 batch_alter_table: Any = op.batch_alter_table
 
@@ -23,8 +23,6 @@ revision: str = "b6a7c8d9e0f1"
 down_revision: str | None = "e5f8a1b2c3d4"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-_pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 def _table_has_column(bind, table_name: str, column_name: str) -> bool:
@@ -45,7 +43,6 @@ def _distinct_names(bind, table_name: str, column_name: str) -> set[str]:
 
 def _ensure_user_ids(bind, names: set[str]) -> dict[str, int]:
     now = datetime.now(UTC)
-    unusable_hash = _pwd.hash("!" + "x" * 16)
     users = sa.table(
         "users",
         sa.column("id", sa.Integer),
@@ -71,7 +68,7 @@ def _ensure_user_ids(bind, names: set[str]) -> dict[str, int]:
             users.insert().values(
                 username=username,
                 email=None,
-                password_hash=unusable_hash,
+                password_hash="!" + secrets.token_urlsafe(32),
                 display_name=username,
                 is_active=False,
                 is_superuser=False,

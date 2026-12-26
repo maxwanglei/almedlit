@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from al_medlit.administration.service import UNUSABLE_PASSWORD_PREFIX
 from al_medlit.core.config import DEFAULT_BOOTSTRAP_ADMIN_PASSWORD
 from al_medlit.core.database import ensure_schema_ready
 from al_medlit.project.models import Project
@@ -327,7 +328,7 @@ def test_security_migration_disables_existing_default_bootstrap_admin(tmp_path):
                 text("SELECT password_hash, is_active FROM users WHERE username = 'admin'")
             ).one()
         assert not admin[1]
-        assert not _pwd.verify(DEFAULT_BOOTSTRAP_ADMIN_PASSWORD, admin[0])
+        assert admin[0].startswith(UNUSABLE_PASSWORD_PREFIX)
     finally:
         engine.dispose()
 

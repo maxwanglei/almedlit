@@ -9,6 +9,7 @@ Create Date: 2026-07-03 00:00:00.000000
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -64,7 +65,7 @@ def upgrade() -> None:
         {
             "id": admin_id,
             "is_active": False,
-            "password_hash": _pwd.hash("!" + "x" * 32),
+            "password_hash": "!" + secrets.token_urlsafe(32),
             "updated_at": datetime.now(UTC),
         },
     )

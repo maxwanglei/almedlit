@@ -9,7 +9,15 @@ from sqlalchemy.engine.url import URL, make_url
 
 DEFAULT_JWT_SECRET = "change-me-in-production-change-me"
 DEFAULT_BOOTSTRAP_ADMIN_PASSWORD = "change-me-now"
-FORBIDDEN_BOOTSTRAP_ADMIN_PASSWORDS = frozenset({DEFAULT_BOOTSTRAP_ADMIN_PASSWORD})
+FORBIDDEN_BOOTSTRAP_ADMIN_PASSWORDS = frozenset(
+    {
+        DEFAULT_BOOTSTRAP_ADMIN_PASSWORD,
+        # Early migrations bcrypt-hashed these placeholders into users.password_hash,
+        # and they are committed to git.
+        "!" + "x" * 32,
+        "!" + "x" * 16,
+    }
+)
 
 # Placeholder and vendor-default credentials that must never reach a deployed
 # datastore. These are the values shipped in .env.example and the local

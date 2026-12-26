@@ -106,6 +106,16 @@ def test_bootstrap_admin_password_must_be_strong_when_configured(monkeypatch):
         settings.validate_bootstrap_admin_password()
 
 
+@pytest.mark.parametrize("password", ["!" + "x" * 32, "!" + "x" * 16])
+def test_bootstrap_admin_password_rejects_published_migration_placeholders(
+    password, monkeypatch
+):
+    monkeypatch.setattr(settings, "bootstrap_admin_password", password)
+
+    with pytest.raises(RuntimeError, match="known default value"):
+        settings.validate_bootstrap_admin_password()
+
+
 @pytest.mark.parametrize("password", ["a" * 73, chr(0x1F40D) * 19])
 def test_bootstrap_admin_password_respects_bcrypt_byte_limit(password, monkeypatch):
     monkeypatch.setattr(settings, "bootstrap_admin_password", password)

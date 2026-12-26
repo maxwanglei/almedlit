@@ -9,19 +9,17 @@ Create Date: 2026-06-15 00:00:00.000000
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from alembic import context, op
-from passlib.context import CryptContext
 
 revision: str = "e5f8a1b2c3d4"
 down_revision: str | None = "d4e7f0a1b2c3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-_pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 def _table_has_column(bind, table_name: str, column_name: str) -> bool:
@@ -113,13 +111,12 @@ def upgrade() -> None:
             {"username": username},
         ).scalar_one()
 
-    unusable_hash = _pwd.hash("!" + "x" * 16)
     user_ids = {
         name: ensure_user(
             name,
             active=False,
             superuser=False,
-            password_hash=unusable_hash,
+            password_hash="!" + secrets.token_urlsafe(32),
         )
         for name in sorted(names)
     }
