@@ -98,7 +98,7 @@ class InvitePreview(BaseModel):
 
 class InviteAccept(BaseModel):
     username: str | None = Field(default=None, min_length=1, max_length=120)
-    password: str | None = Field(default=None, min_length=1)
+    password: str | None = Field(default=None, min_length=1, max_length=256)
     display_name: str = Field(default="", max_length=120)
     create_account: bool = True
 

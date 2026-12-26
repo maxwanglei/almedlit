@@ -166,6 +166,16 @@ def test_compose_requires_jwt_secret_for_backend_python_services():
         )
 
 
+def test_control_plane_celery_services_are_bounded_and_preflighted():
+    services = yaml.safe_load((ROOT_DIR / "infra/docker-compose.yml").read_text())["services"]
+
+    worker = services["worker-control"]["command"].split()
+    assert worker[:4] == ["python", "-m", "scripts.start_celery", "worker"]
+    assert "--concurrency=${AL_MEDLIT_CONTROL_WORKER_CONCURRENCY:-2}" in worker
+    scheduler = services["scheduler"]["command"].split()
+    assert scheduler[:4] == ["python", "-m", "scripts.start_celery", "beat"]
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Compose CLI is unavailable")
 @pytest.mark.parametrize("threshold", ["0", "3"])
 def test_compose_passes_configured_login_backoff_to_backend(threshold):

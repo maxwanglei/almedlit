@@ -16,6 +16,7 @@ from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, get_objec
 from al_medlit.project.models import TaskAssignment
 from al_medlit.submission import service
 from al_medlit.submission.schemas import SubmissionCreate, SubmissionKind, SubmissionRead
+from al_medlit.workspace.capability_dependencies import enforce_capability, require_capability
 
 router = APIRouter(tags=["submissions"])
 
@@ -23,6 +24,7 @@ router = APIRouter(tags=["submissions"])
 @router.post(
     "/projects/{project_id}/documents/{document_id}/submissions",
     response_model=SubmissionRead,
+    dependencies=[Depends(require_capability("annotation"))],
 )
 def create_submission(
     project_id: int,
@@ -89,7 +91,11 @@ def create_submission(
     )
 
 
-@router.get("/projects/{project_id}/submissions", response_model=list[SubmissionRead])
+@router.get(
+    "/projects/{project_id}/submissions",
+    response_model=list[SubmissionRead],
+    dependencies=[Depends(require_capability("annotation"))],
+)
 def list_submissions(
     project_id: int,
     document_id: int | None = Query(None),
@@ -149,6 +155,7 @@ def get_submission(
         owner_user_id=submission.annotator_user_id,
         enforce_owner=True,
     )
+    enforce_capability(db, project_id=submission.project_id, key="annotation")
     return submission
 
 
@@ -168,6 +175,7 @@ def download_submission(
         owner_user_id=submission.annotator_user_id,
         enforce_owner=True,
     )
+    enforce_capability(db, project_id=submission.project_id, key="annotation")
     try:
         data = storage.get_bytes(submission.storage_key)
     except ObjectNotFoundError as exc:
@@ -222,4 +230,5 @@ def delete_submission(
         min_role="manager",
         lock_assignment=False,
     )
+    enforce_capability(db, project_id=submission.project_id, key="annotation")
     service.delete_submission(db, storage, submission_id)

@@ -12,6 +12,7 @@ from al_medlit.core.database import get_db
 from al_medlit.guideline import service
 from al_medlit.guideline.schemas import GuidelineVersionCreate, GuidelineVersionRead
 from al_medlit.project import service as project_service
+from al_medlit.workspace.capability_dependencies import enforce_capability, require_capability
 
 router = APIRouter(prefix="/guidelines", tags=["guidelines"])
 
@@ -31,6 +32,7 @@ def create_guideline_version(
     lock_project_member_for_mutation(
         db, current_user, payload.project_id, min_role="manager", lock_workspace=True
     )
+    enforce_capability(db, project_id=payload.project_id, key="annotation")
     payload.author_id = current_user.username
     guideline = service.create_guideline_version(db, payload, commit=False)
     if guideline.status == "active":
@@ -46,7 +48,11 @@ def create_guideline_version(
     return guideline
 
 
-@router.get("", response_model=list[GuidelineVersionRead])
+@router.get(
+    "",
+    response_model=list[GuidelineVersionRead],
+    dependencies=[Depends(require_capability("annotation"))],
+)
 def list_guideline_versions(
     project_id: int = Query(...),
     _member=Depends(require_guideline_access()),

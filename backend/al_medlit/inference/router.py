@@ -37,6 +37,10 @@ from al_medlit.workspace.capability_dependencies import enforce_capability
 
 router = APIRouter(tags=["inference"])
 
+# The annotation workbench shows runs and their candidates, so a project that
+# annotates can still read them after it turns the models module off.
+_CANDIDATE_MODULES = ("models", "annotate")
+
 
 @router.post(
     "/projects/{project_id}/inference/compute-profiles",
@@ -223,7 +227,9 @@ def list_inference_runs(
     # Project members need run IDs to discover prediction candidates in their
     # assigned document/target scope. Candidate reads remain assignment-filtered.
     member = assert_project_member(db, current_user, project_id)
-    enforce_capability(db, project_id=project_id, key="inference")
+    enforce_capability(
+        db, project_id=project_id, key="inference", modules=_CANDIDATE_MODULES
+    )
     return [
         service.inference_run_read_for_access(
             run,
@@ -339,7 +345,9 @@ def list_predictions(
 ):
     run = service.get_inference_run(db, run_id)
     member = assert_project_member(db, current_user, run.project_id)
-    enforce_capability(db, project_id=run.project_id, key="inference")
+    enforce_capability(
+        db, project_id=run.project_id, key="inference", modules=_CANDIDATE_MODULES
+    )
     candidates = service.list_candidates(
         db,
         run_id=run.id,
@@ -389,7 +397,9 @@ def get_prediction(
         target_version_id=prediction.target_version_id,
         structure_version_id=prediction.structure_version_id,
     )
-    enforce_capability(db, project_id=prediction.project_id, key="inference")
+    enforce_capability(
+        db, project_id=prediction.project_id, key="inference", modules=_CANDIDATE_MODULES
+    )
     return service.candidate_read_for_user(
         prediction,
         current_user.id,
@@ -430,7 +440,10 @@ def review_prediction(
         structure_version_id=prediction.structure_version_id,
         require_mutable_assignment=True,
     )
-    enforce_capability(db, project_id=prediction.project_id, key="inference")
+    # Accepting a candidate writes an annotation.
+    enforce_capability(
+        db, project_id=prediction.project_id, key="inference", modules=("annotate",)
+    )
     return service.review_prediction(
         db,
         prediction_id=prediction.id,

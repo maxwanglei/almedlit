@@ -9,8 +9,8 @@ from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_project_member, lock_project_member_for_mutation
 from al_medlit.core.database import get_db
-from al_medlit.core.exceptions import UnauthorizedError
-from al_medlit.core.storage import ObjectStorage, get_object_storage
+from al_medlit.core.exceptions import NotFoundError, UnauthorizedError
+from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, get_object_storage
 from al_medlit.export import service
 from al_medlit.export.registry import export_formats
 from al_medlit.export.schemas import ExportCreate, ExportFormatRead
@@ -124,8 +124,12 @@ def download_export(
     ).first() is not None:
         assert_project_member(db, current_user, export.project_id, min_role="manager")
     service.verify_export(storage, export)
+    try:
+        stream = storage.iter_bytes(export.artifact.storage_key)
+    except ObjectNotFoundError as exc:
+        raise NotFoundError("Export object not found") from exc
     return StreamingResponse(
-        storage.iter_bytes(export.artifact.storage_key),
+        stream,
         media_type=export.artifact.content_type,
         headers={
             "Content-Disposition": _download_content_disposition(export.file_name),

@@ -256,8 +256,9 @@ def reclaim_orphaned_storage_objects_task(limit: int = 200) -> dict[str, int]:
 
     db = SessionLocal()
     try:
-        result = reclaim_orphaned_objects(db, get_object_storage(), limit=limit)
-        db.commit()
+        result = reclaim_orphaned_objects(
+            db, get_object_storage(), limit=limit, commit_batches=True
+        )
         return {
             "scanned_count": result.scanned_count,
             "reclaimed_count": result.reclaimed_count,

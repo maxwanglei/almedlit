@@ -13,19 +13,23 @@ def main() -> NoReturn:
         raise SystemExit("Usage: python -m scripts.run_host MODULE [ARG ...]")
 
     root = Path(__file__).resolve().parents[2]
+    # Compose reads a blank ``KEY=`` line as unset, and .env.example ships
+    # several, so blank entries must not block the defaults below.
     environment = {
         key: value
         for key, value in dotenv_values(root / ".env", interpolate=False).items()
-        if value is not None
+        if value
     } | dict(os.environ)
+    postgres_port = environment.get("AL_MEDLIT_POSTGRES_HOST_PORT") or "5432"
+    minio_port = environment.get("AL_MEDLIT_MINIO_HOST_PORT") or "9000"
     defaults = {
         "POSTGRES_USER": "al_medlit",
         "POSTGRES_PASSWORD": "al_medlit",
         "POSTGRES_HOST": "localhost",
-        "POSTGRES_PORT": "5432",
+        "POSTGRES_PORT": postgres_port,
         "POSTGRES_DB": "al_medlit",
         "AL_MEDLIT_STORAGE_SECURE": "true",
-        "AL_MEDLIT_STORAGE_ENDPOINT": "localhost:9000",
+        "AL_MEDLIT_STORAGE_ENDPOINT": f"localhost:{minio_port}",
         "AL_MEDLIT_STORAGE_BUCKET": "al-medlit",
         "AL_MEDLIT_STORAGE_ACCESS_KEY": "al-medlit-app",
         "AL_MEDLIT_STORAGE_SECRET_KEY": "",

@@ -9,7 +9,7 @@ import io
 import os
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -67,7 +67,17 @@ class ObjectStorage(Protocol):
         chunk_size: int = 1024 * 1024,
     ) -> StoredObject: ...
 
-    def iter_bytes(self, key: str, *, chunk_size: int = 1024 * 1024) -> Iterator[bytes]: ...
+    def iter_bytes(
+        self,
+        key: str,
+        *,
+        chunk_size: int = 1024 * 1024,
+    ) -> Generator[bytes, None, None]:
+        """Open ``key`` before returning, so failures precede the first byte.
+
+        Closing the stream releases whatever the backend holds open for it.
+        """
+        ...
 
     def put_file(
         self,
@@ -84,6 +94,46 @@ class ObjectStorage(Protocol):
     def list_objects(self, prefix: str) -> Iterator[StorageInventoryObject]: ...
 
 
+def object_last_modified(storage: ObjectStorage, key: str) -> datetime | None:
+    """Return when ``key`` was last written, or None if no such object exists."""
+
+    for item in storage.list_objects(key):
+        if item.key == key:
+            modified = item.last_modified
+            return modified if modified.tzinfo is not None else modified.replace(tzinfo=UTC)
+    return None
+
+
+def _validate_relative_name(
+    value: str,
+    *,
+    allow_empty: bool,
+    allow_trailing_slash: bool,
+    kind: str,
+) -> None:
+    """Reject traversal, empty segments, backslashes, or root-targeting names."""
+    if not isinstance(value, str) or "\x00" in value or "\\" in value or value.startswith("/"):
+        raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+    if not value:
+        if allow_empty:
+            return
+        raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+    if value.endswith("/"):
+        if not allow_trailing_slash:
+            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+        trimmed = value[:-1]
+        if not trimmed:
+            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+    else:
+        trimmed = value
+    if any(segment in {"", ".", ".."} for segment in trimmed.split("/")):
+        raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
+
+
+def _validate_object_key(key: str) -> None:
+    _validate_relative_name(key, allow_empty=False, allow_trailing_slash=False, kind="key")
+
+
 class LocalObjectStorage:
     backend_name = "local"
     encryption_mode = "none"
@@ -92,39 +142,8 @@ class LocalObjectStorage:
     def __init__(self, root_dir: str | Path) -> None:
         self.root = Path(root_dir)
 
-    @staticmethod
-    def _validate_relative_name(
-        value: str,
-        *,
-        allow_empty: bool,
-        allow_trailing_slash: bool,
-        kind: str,
-    ) -> None:
-        """Reject traversal, empty segments, backslashes, or root-targeting names."""
-        if not isinstance(value, str) or "\x00" in value or "\\" in value or value.startswith("/"):
-            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
-        if not value:
-            if allow_empty:
-                return
-            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
-        if value.endswith("/"):
-            if not allow_trailing_slash:
-                raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
-            trimmed = value[:-1]
-            if not trimmed:
-                raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
-        else:
-            trimmed = value
-        if any(segment in {"", ".", ".."} for segment in trimmed.split("/")):
-            raise ObjectStorageError(f"Invalid object {kind}: {value!r}")
-
     def _path(self, key: str) -> Path:
-        self._validate_relative_name(
-            key,
-            allow_empty=False,
-            allow_trailing_slash=False,
-            kind="key",
-        )
+        _validate_object_key(key)
         self.root.mkdir(parents=True, exist_ok=True)
         root_resolved = self.root.resolve()
         path = (root_resolved / key).resolve()
@@ -133,7 +152,7 @@ class LocalObjectStorage:
         return path
 
     def list_objects(self, prefix: str) -> Iterator[StorageInventoryObject]:
-        self._validate_relative_name(
+        _validate_relative_name(
             prefix,
             allow_empty=True,
             allow_trailing_slash=True,
@@ -237,7 +256,7 @@ class LocalObjectStorage:
         key: str,
         *,
         chunk_size: int = 1024 * 1024,
-    ) -> Iterator[bytes]:
+    ) -> Generator[bytes, None, None]:
         if chunk_size <= 0:
             raise ObjectStorageError("chunk_size must be positive")
         path = self._path(key)
@@ -246,7 +265,7 @@ class LocalObjectStorage:
         return self._iter_file_bytes(path, chunk_size)
 
     @staticmethod
-    def _iter_file_bytes(path: Path, chunk_size: int) -> Iterator[bytes]:
+    def _iter_file_bytes(path: Path, chunk_size: int) -> Generator[bytes, None, None]:
         with path.open("rb") as source:
             while chunk := source.read(chunk_size):
                 yield chunk
@@ -413,6 +432,7 @@ class MinioObjectStorage:
         content_type: str = "application/octet-stream",
         chunk_size: int = 1024 * 1024,
     ) -> StoredObject:
+        _validate_object_key(key)
         if chunk_size <= 0:
             raise ObjectStorageError("chunk_size must be positive")
         if length is not None and length < 0:
@@ -461,18 +481,29 @@ class MinioObjectStorage:
         key: str,
         *,
         chunk_size: int = 1024 * 1024,
-    ) -> Iterator[bytes]:
-        from minio.error import S3Error
+    ) -> Generator[bytes, None, None]:
+        from minio.error import MinioException, S3Error
+        from urllib3.exceptions import HTTPError
 
+        _validate_object_key(key)
         if chunk_size <= 0:
             raise ObjectStorageError("chunk_size must be positive")
         try:
             response = self.client.get_object(self.bucket, key)
-        except (S3Error, _minio_http_error()) as exc:
+        except (MinioException, HTTPError, ValueError) as exc:
             if isinstance(exc, S3Error) and exc.code == "NoSuchKey":
                 raise ObjectNotFoundError(f"Object not found: {key!r}") from exc
             raise ObjectStorageError(str(exc)) from exc
+        stream = self._iter_response_bytes(response, chunk_size)
+        # Closing a generator that never started skips its ``finally``. Advance
+        # past the first yield so close() always releases the connection.
+        next(stream)
+        return stream
+
+    @staticmethod
+    def _iter_response_bytes(response, chunk_size: int) -> Generator[bytes, None, None]:
         try:
+            yield b""
             with _minio_errors():
                 while chunk := response.read(chunk_size):
                     yield chunk
@@ -525,6 +556,7 @@ class MinioObjectStorage:
         )
 
     def delete(self, key: str) -> None:
+        _validate_object_key(key)
         with _minio_errors():
             self.client.remove_object(self.bucket, key)
 
@@ -533,12 +565,6 @@ class MinioObjectStorage:
             for item in self.client.list_objects(self.bucket, prefix=prefix, recursive=True):
                 if item.last_modified is not None:
                     yield StorageInventoryObject(item.object_name, item.last_modified)
-
-
-def _minio_http_error():
-    from urllib3.exceptions import HTTPError
-
-    return HTTPError
 
 
 @contextmanager

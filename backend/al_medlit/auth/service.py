@@ -2,6 +2,7 @@ import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from typing import NamedTuple
 
 from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
@@ -64,17 +65,49 @@ def _timing_equalizer_hash() -> str:
     return hash_password(secrets.token_urlsafe(32))
 
 
+class _LoginAccount(NamedTuple):
+    """The account columns password verification reads, detached from a session."""
+
+    id: int
+    username: str
+    password_hash: str
+    is_active: bool
+    is_superuser: bool
+
+
+def _load_login_account(db: Session, username: str) -> _LoginAccount | None:
+    row = (
+        db.query(
+            User.id,
+            User.username,
+            User.password_hash,
+            User.is_active,
+            User.is_superuser,
+        )
+        .filter(User.username == username)
+        .first()
+    )
+    return _LoginAccount(*row) if row is not None else None
+
+
 def authenticate_user(db: Session, username: str, password: str) -> User | None:
-    user = get_user_by_username(db, username)
-    if user is None or not user.is_active:
+    """Return the locked account when the password is right, or None.
+
+    This ends the caller's transaction, so call it before staging any change.
+    bcrypt is slow on purpose. A login that kept its connection while hashing
+    would let a few concurrent attempts drain the pool for every other request.
+    """
+
+    account = _load_login_account(db, username)
+    db.rollback()
+    if account is None or not account.is_active:
         # Burn an equivalent bcrypt round before giving up. Returning here
         # directly would make the unknown-account path measurably faster than a
         # wrong password, turning login into a username oracle.
         verify_password(password, _timing_equalizer_hash())
         return None
-    verified_hash = user.password_hash
-    valid, updated_hash = verify_password_and_update(password, verified_hash)
-    if not valid or user_has_forbidden_bootstrap_password(user):
+    valid, updated_hash = verify_password_and_update(password, account.password_hash)
+    if not valid or user_has_forbidden_bootstrap_password(account):
         return None
 
     # Password reset and bootstrap password rotation use the same User-row lock.
@@ -84,14 +117,14 @@ def authenticate_user(db: Session, username: str, password: str) -> User | None:
     # never succeed or overwrite a newer password with a legacy-hash upgrade.
     locked_user = (
         db.query(User)
-        .filter(User.id == user.id)
+        .filter(User.id == account.id)
         .populate_existing()
         .with_for_update()
         .first()
     )
     if locked_user is None or not locked_user.is_active:
         return None
-    if locked_user.password_hash != verified_hash:
+    if locked_user.password_hash != account.password_hash:
         valid, updated_hash = verify_password_and_update(
             password, locked_user.password_hash
         )
@@ -130,16 +163,14 @@ def _lock_login_identity(db: Session, username: str) -> None:
         )
 
 
-def _recent_login_failure_count(db: Session, username: str) -> int:
+def _failure_streak_start(db: Session, fingerprint: str) -> datetime:
     # Imported lazily: the administration package imports this module, so a
     # module-level import would close a cycle.
     from al_medlit.administration.models import AdminAuditEvent
 
-    fingerprint = _username_fingerprint(username.strip())
     cutoff = datetime.now(UTC) - timedelta(
         minutes=settings.login_failure_window_minutes
     )
-    window_start = cutoff
     # A successful login is the owner demonstrating control of the account, so
     # it retires the failures that preceded it. The audit table is append-only,
     # which makes "count since the last success" the only way to clear a streak.
@@ -152,18 +183,31 @@ def _recent_login_failure_count(db: Session, username: str) -> int:
         )
         .scalar()
     )
-    if last_success is not None:
-        window_start = max(window_start, _aware(last_success))
+    return cutoff if last_success is None else max(cutoff, _aware(last_success))
+
+
+def _count_login_events_in_streak(db: Session, username: str, event_type: str) -> int:
+    from al_medlit.administration.models import AdminAuditEvent
+
+    fingerprint = _username_fingerprint(username.strip())
     return (
         db.query(func.count(AdminAuditEvent.id))
         .filter(
-            AdminAuditEvent.event_type == LOGIN_FAILED_EVENT,
+            AdminAuditEvent.event_type == event_type,
             AdminAuditEvent.subject_fingerprint == fingerprint,
-            AdminAuditEvent.created_at > window_start,
+            AdminAuditEvent.created_at > _failure_streak_start(db, fingerprint),
         )
         .scalar()
         or 0
     )
+
+
+def _recent_login_failure_count(db: Session, username: str) -> int:
+    return _count_login_events_in_streak(db, username, LOGIN_FAILED_EVENT)
+
+
+def _throttling_already_audited(db: Session, username: str) -> bool:
+    return _count_login_events_in_streak(db, username, LOGIN_THROTTLED_EVENT) > 0
 
 
 def _assert_failed_login_not_throttled(db: Session, username: str) -> None:
@@ -264,13 +308,18 @@ def authenticate_login(db: Session, username: str, password: str) -> User:
     """
 
     username = username.strip()
-    _lock_login_identity(db, username)
     user = authenticate_user(db, username, password)
+    # Taken only after bcrypt, so attempts on one name queue for the few audit
+    # queries below and not for each other's password hashing.
+    _lock_login_identity(db, username)
     if user is None:
         try:
             _assert_failed_login_not_throttled(db, username)
         except RateLimitedError:
-            record_login_throttled(db, username)
+            # One row marks the throttled streak. A row per attempt would let
+            # an unauthenticated caller grow the append-only log without bound.
+            if not _throttling_already_audited(db, username):
+                record_login_throttled(db, username)
             db.commit()
             raise
         record_login_failure(db, username)
@@ -300,7 +349,7 @@ def _hash_matches_forbidden_bootstrap_password(password_hash: str) -> bool:
     )
 
 
-def user_has_forbidden_bootstrap_password(user: User) -> bool:
+def user_has_forbidden_bootstrap_password(user: User | _LoginAccount) -> bool:
     # Every authenticated request reaches this check, so the cheap identity
     # guards run before the deliberately expensive password comparison.
     if user.username != settings.bootstrap_admin_username.strip():

@@ -28,8 +28,13 @@ from al_medlit.evidence.schemas import (
 from al_medlit.guideline import service as guideline_service
 from al_medlit.project import service as project_service
 from al_medlit.project.models import ProjectTask, TaskAssignment
+from al_medlit.workspace.capability_dependencies import require_capability
 
-router = APIRouter(prefix="/projects", tags=["evidence-blocks"])
+router = APIRouter(
+    prefix="/projects",
+    tags=["evidence-blocks"],
+    dependencies=[Depends(require_capability("annotation"))],
+)
 
 
 @router.get(

@@ -71,10 +71,18 @@ class _DetachedComputeProfile:
 
 
 @dataclass(frozen=True, slots=True)
-class _PendingRemoteInferenceCancel:
+class PendingRemoteInferenceCancel:
     run_id: int
     external_job_id: str
     profile: _DetachedComputeProfile
+
+
+@dataclass(frozen=True, slots=True)
+class CancelledComputeWork:
+    training_run_count: int
+    training_experiment_count: int
+    inference_run_count: int
+    remote_inference: list[PendingRemoteInferenceCancel]
 
 
 def _aware(value: datetime) -> datetime:
@@ -170,12 +178,11 @@ def list_users(
     query = db.query(User)
     cleaned_search = search.strip() if search else ""
     if cleaned_search:
-        pattern = f"%{cleaned_search}%"
         query = query.filter(
             or_(
-                User.username.ilike(pattern),
-                User.display_name.ilike(pattern),
-                User.email.ilike(pattern),
+                User.username.icontains(cleaned_search, autoescape=True),
+                User.display_name.icontains(cleaned_search, autoescape=True),
+                User.email.icontains(cleaned_search, autoescape=True),
             )
         )
     if is_active is not None:
@@ -348,7 +355,7 @@ def update_instance_settings(
     return get_instance_settings(db)
 
 
-def _revoke_unused_actions(
+def revoke_unused_account_actions(
     db: Session,
     user_id: int,
     *,
@@ -381,7 +388,7 @@ def _issue_account_action_locked(
     if purpose not in ACCOUNT_ACTION_PURPOSES:
         raise ValueError(f"Unknown account action purpose: {purpose}")
     now = datetime.now(UTC)
-    _revoke_unused_actions(db, user.id, now=now, purpose=purpose)
+    revoke_unused_account_actions(db, user.id, now=now, purpose=purpose)
     raw_token = secrets.token_urlsafe(32)
     expiry_minutes = get_effective_policy(db).account_action_expiry_minutes
     expires_at = now + timedelta(minutes=expiry_minutes)
@@ -731,6 +738,204 @@ def _unassign_user_review_cases(
     return len(review_cases)
 
 
+def cancel_user_compute_work(
+    db: Session,
+    *,
+    user_id: int,
+    now: datetime,
+    failure_code: str,
+    reason: str,
+    workspace_id: int | None = None,
+) -> CancelledComputeWork:
+    """Cancel the open training and inference work a departing user owns.
+
+    ``workspace_id`` limits this to one workspace. The caller must commit before
+    passing ``remote_inference`` to ``dispatch_remote_inference_cancels``.
+    """
+
+    from al_medlit.inference.models import InferenceRun
+    from al_medlit.model_artifacts import quota as artifact_quota
+    from al_medlit.model_artifacts.models import ArtifactStorageReservation
+    from al_medlit.training.models import TrainingExperiment, TrainingJob
+    from al_medlit.workflow.models import TrainingRun
+    from al_medlit.workflow.services.training_runs import lock_training_run_for_mutation
+    from al_medlit.workflow.services.workspace_training import (
+        _archive_abandoned_training_candidate,
+    )
+
+    def owned(model):
+        conditions = [model.created_by_user_id == user_id]
+        if workspace_id is not None:
+            conditions.append(
+                model.project_id.in_(
+                    select(Project.id).where(Project.workspace_id == workspace_id)
+                )
+            )
+        return and_(*conditions)
+
+    # Lock affected WorkspaceArtifactQuota rows in canonical ascending order
+    # before locking TrainingRun, TrainingExperiment, or TrainingJob rows.
+    run_quota_ws_ids = {
+        ws_id
+        for (ws_id,) in db.query(Project.workspace_id)
+        .join(TrainingRun, TrainingRun.project_id == Project.id)
+        .filter(
+            owned(TrainingRun),
+            TrainingRun.status.in_(("queued", "running")),
+        )
+        .all()
+    }
+    exp_quota_ws_ids = {
+        ws_id
+        for (ws_id,) in db.query(Project.workspace_id)
+        .join(TrainingExperiment, TrainingExperiment.project_id == Project.id)
+        .outerjoin(TrainingJob, TrainingJob.experiment_id == TrainingExperiment.id)
+        .filter(
+            owned(TrainingExperiment),
+            or_(
+                TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+            ),
+        )
+        .all()
+    }
+    job_reservation_ws_ids = {
+        ws_id
+        for (ws_id,) in db.query(ArtifactStorageReservation.workspace_id)
+        .join(TrainingJob, TrainingJob.artifact_reservation_id == ArtifactStorageReservation.id)
+        .join(TrainingExperiment, TrainingExperiment.id == TrainingJob.experiment_id)
+        .filter(
+            owned(TrainingExperiment),
+            TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+        )
+        .all()
+    }
+    for ws_id in sorted(run_quota_ws_ids | exp_quota_ws_ids | job_reservation_ws_ids):
+        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=ws_id)
+
+    training_run_ids = [run_id for (run_id,) in db.query(TrainingRun.id).filter(
+        owned(TrainingRun),
+        TrainingRun.status.in_(("queued", "running")),
+    ).order_by(TrainingRun.id)]
+    training_run_count = 0
+    for run_id in training_run_ids:
+        run = lock_training_run_for_mutation(db, run_id)
+        if run.status not in {"queued", "running"}:
+            continue
+        artifact_quota.release_owner_artifact_reservation(
+            db, owner_type="training_run", owner_id=run.id,
+            reason=f"Training {reason}",
+        )
+        run.status = "cancelled"
+        run.completed_at = now
+        run.failure_code = failure_code
+        run.failure_reason = f"Training {reason}"
+        _archive_abandoned_training_candidate(db, run, now=now)
+        training_run_count += 1
+
+    open_job_experiment_ids = select(TrainingJob.experiment_id).where(
+        TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES)
+    )
+    open_experiments = (
+        db.query(TrainingExperiment)
+        .filter(
+            owned(TrainingExperiment),
+            or_(
+                TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+                TrainingExperiment.id.in_(open_job_experiment_ids),
+            ),
+        )
+        .order_by(TrainingExperiment.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    training_experiment_count = 0
+    for experiment in open_experiments:
+        open_jobs = (
+            db.query(TrainingJob)
+            .filter(
+                TrainingJob.experiment_id == experiment.id,
+                TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
+            )
+            .order_by(TrainingJob.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        for job in open_jobs:
+            if job.artifact_reservation_id is not None:
+                artifact_quota.release_artifact_reservation(
+                    db,
+                    reservation_id=job.artifact_reservation_id,
+                    reason=f"Training {reason}",
+                )
+            job.status = "cancelled"
+            job.completed_at = now
+            job.failure_code = failure_code
+            job.failure_reason = f"Training {reason}"
+        if experiment.status in OPEN_TRAINING_EXPERIMENT_STATUSES:
+            experiment.status = "cancelled"
+            experiment.cancelled_at = now
+            training_experiment_count += 1
+
+    open_inference_runs = (
+        db.query(InferenceRun)
+        .filter(
+            owned(InferenceRun),
+            InferenceRun.status.in_(OPEN_INFERENCE_RUN_STATUSES),
+        )
+        .order_by(InferenceRun.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    remote_inference: list[PendingRemoteInferenceCancel] = []
+    for inf_run in open_inference_runs:
+        profile = inf_run.compute_profile
+        if (
+            inf_run.external_job_id is not None
+            and profile is not None
+            and profile.backend != "local"
+        ):
+            remote_inference.append(
+                PendingRemoteInferenceCancel(
+                    run_id=inf_run.id,
+                    external_job_id=inf_run.external_job_id,
+                    profile=_DetachedComputeProfile(
+                        id=profile.id,
+                        backend=profile.backend,
+                        config=deepcopy(dict(profile.config or {})),
+                    ),
+                )
+            )
+        inf_run.status = "cancelled"
+        inf_run.completed_at = now
+        inf_run.failure_reason = f"Inference {reason}"
+    return CancelledComputeWork(
+        training_run_count=training_run_count,
+        training_experiment_count=training_experiment_count,
+        inference_run_count=len(open_inference_runs),
+        remote_inference=remote_inference,
+    )
+
+
+def dispatch_remote_inference_cancels(pending: Iterable[PendingRemoteInferenceCancel]) -> None:
+    """Stop remote jobs after their cancellation committed, holding no locks."""
+
+    from al_medlit.training.compute_profiles import build_compute_backend
+
+    for item in pending:
+        try:
+            build_compute_backend(item.profile).cancel(item.external_job_id)
+        except Exception as exc:
+            logger.warning(
+                "Best-effort remote cancel failed for inference run %s: %s",
+                item.run_id,
+                exc,
+            )
+
+
 def set_user_status(
     db: Session,
     *,
@@ -791,160 +996,14 @@ def set_user_status(
             join_request.decided_at = now
         rejected_join_request_count = len(pending_join_requests)
 
-        from al_medlit.inference.models import InferenceRun
-        from al_medlit.model_artifacts import quota as artifact_quota
-        from al_medlit.model_artifacts.models import ArtifactStorageReservation
-        from al_medlit.training.compute_profiles import build_compute_backend
-        from al_medlit.training.models import TrainingExperiment, TrainingJob
-        from al_medlit.workflow.models import TrainingRun
-        from al_medlit.workflow.services.training_runs import lock_training_run_for_mutation
-        from al_medlit.workflow.services.workspace_training import (
-            _archive_abandoned_training_candidate,
+        cancelled = cancel_user_compute_work(
+            db,
+            user_id=user.id,
+            now=now,
+            failure_code="owner_deactivated",
+            reason="owner deactivated",
         )
-
-        # Lock affected WorkspaceArtifactQuota rows in canonical ascending order
-        # before locking TrainingRun, TrainingExperiment, or TrainingJob rows.
-        run_quota_ws_ids = {
-            ws_id
-            for (ws_id,) in db.query(Project.workspace_id)
-            .join(TrainingRun, TrainingRun.project_id == Project.id)
-            .filter(
-                TrainingRun.created_by_user_id == user.id,
-                TrainingRun.status.in_(("queued", "running")),
-            )
-            .all()
-        }
-        exp_quota_ws_ids = {
-            ws_id
-            for (ws_id,) in db.query(Project.workspace_id)
-            .join(TrainingExperiment, TrainingExperiment.project_id == Project.id)
-            .outerjoin(TrainingJob, TrainingJob.experiment_id == TrainingExperiment.id)
-            .filter(
-                TrainingExperiment.created_by_user_id == user.id,
-                or_(
-                    TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
-                    TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
-                ),
-            )
-            .all()
-        }
-        job_reservation_ws_ids = {
-            ws_id
-            for (ws_id,) in db.query(ArtifactStorageReservation.workspace_id)
-            .join(TrainingJob, TrainingJob.artifact_reservation_id == ArtifactStorageReservation.id)
-            .join(TrainingExperiment, TrainingExperiment.id == TrainingJob.experiment_id)
-            .filter(
-                TrainingExperiment.created_by_user_id == user.id,
-                TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
-            )
-            .all()
-        }
-        for ws_id in sorted(run_quota_ws_ids | exp_quota_ws_ids | job_reservation_ws_ids):
-            artifact_quota.lock_workspace_artifact_quota(db, workspace_id=ws_id)
-
-        training_run_ids = [run_id for (run_id,) in db.query(TrainingRun.id).filter(
-            TrainingRun.created_by_user_id == user.id,
-            TrainingRun.status.in_(("queued", "running")),
-        ).order_by(TrainingRun.id)]
-        cancelled_training_run_count = 0
-        for run_id in training_run_ids:
-            run = lock_training_run_for_mutation(db, run_id)
-            if run.status not in {"queued", "running"}:
-                continue
-            artifact_quota.release_owner_artifact_reservation(
-                db, owner_type="training_run", owner_id=run.id,
-                reason="Training owner deactivated",
-            )
-            run.status = "cancelled"
-            run.completed_at = now
-            run.failure_code = "owner_deactivated"
-            run.failure_reason = "Training owner deactivated"
-            _archive_abandoned_training_candidate(db, run, now=now)
-            cancelled_training_run_count += 1
-
-        open_job_experiment_ids = select(TrainingJob.experiment_id).where(
-            TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES)
-        )
-        open_experiments = (
-            db.query(TrainingExperiment)
-            .filter(
-                TrainingExperiment.created_by_user_id == user.id,
-                or_(
-                    TrainingExperiment.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
-                    TrainingExperiment.id.in_(open_job_experiment_ids),
-                ),
-            )
-            .order_by(TrainingExperiment.id)
-            .populate_existing()
-            .with_for_update()
-            .all()
-        )
-        cancelled_training_experiment_count = 0
-        for experiment in open_experiments:
-            open_jobs = (
-                db.query(TrainingJob)
-                .filter(
-                    TrainingJob.experiment_id == experiment.id,
-                    TrainingJob.status.in_(OPEN_TRAINING_EXPERIMENT_STATUSES),
-                )
-                .order_by(TrainingJob.id)
-                .populate_existing()
-                .with_for_update()
-                .all()
-            )
-            for job in open_jobs:
-                if job.artifact_reservation_id is not None:
-                    artifact_quota.release_artifact_reservation(
-                        db,
-                        reservation_id=job.artifact_reservation_id,
-                        reason="Training owner deactivated",
-                    )
-                job.status = "cancelled"
-                job.completed_at = now
-                job.failure_code = "owner_deactivated"
-                job.failure_reason = "Training owner deactivated"
-            if experiment.status in OPEN_TRAINING_EXPERIMENT_STATUSES:
-                experiment.status = "cancelled"
-                experiment.cancelled_at = now
-                cancelled_training_experiment_count += 1
-
-        open_inference_runs = (
-            db.query(InferenceRun)
-            .filter(
-                InferenceRun.created_by_user_id == user.id,
-                InferenceRun.status.in_(OPEN_INFERENCE_RUN_STATUSES),
-            )
-            .order_by(InferenceRun.id)
-            .populate_existing()
-            .with_for_update()
-            .all()
-        )
-        pending_remote_cancels: list[_PendingRemoteInferenceCancel] = []
-        cancelled_inference_run_count = 0
-        for inf_run in open_inference_runs:
-            profile = inf_run.compute_profile
-            if (
-                inf_run.external_job_id is not None
-                and profile is not None
-                and profile.backend != "local"
-            ):
-                pending_remote_cancels.append(
-                    _PendingRemoteInferenceCancel(
-                        run_id=inf_run.id,
-                        external_job_id=inf_run.external_job_id,
-                        profile=_DetachedComputeProfile(
-                            id=profile.id,
-                            backend=profile.backend,
-                            config=deepcopy(dict(profile.config or {})),
-                        ),
-                    )
-                )
-            inf_run.status = "cancelled"
-            inf_run.completed_at = now
-            inf_run.failure_reason = "Inference owner deactivated"
-            cancelled_inference_run_count += 1
-
-        revoked_action_count = _revoke_unused_actions(db, user.id, now=now)
+        revoked_action_count = revoke_unused_account_actions(db, user.id, now=now)
         user.is_active = False
         user.session_version += 1
         record_admin_event(
@@ -960,9 +1019,9 @@ def set_user_status(
                 "withdrawn_annotation_round_ids": withdrawn_annotation_round_ids,
                 "unassigned_review_case_count": unassigned_review_case_count,
                 "rejected_join_request_count": rejected_join_request_count,
-                "cancelled_training_run_count": cancelled_training_run_count,
-                "cancelled_training_experiment_count": cancelled_training_experiment_count,
-                "cancelled_inference_run_count": cancelled_inference_run_count,
+                "cancelled_training_run_count": cancelled.training_run_count,
+                "cancelled_training_experiment_count": cancelled.training_experiment_count,
+                "cancelled_inference_run_count": cancelled.inference_run_count,
                 "revoked_account_action_count": revoked_action_count,
             },
         )
@@ -970,15 +1029,7 @@ def set_user_status(
         detail = _user_detail(db, user.id)
         # Commit DB state and release all locks before running SSH/Slurm cancel().
         db.commit()
-        for pending in pending_remote_cancels:
-            try:
-                build_compute_backend(pending.profile).cancel(pending.external_job_id)
-            except Exception as exc:
-                logger.warning(
-                    "Best-effort remote cancel failed for inference run %s: %s",
-                    pending.run_id,
-                    exc,
-                )
+        dispatch_remote_inference_cancels(cancelled.remote_inference)
         return detail
     else:
         if not _has_usable_password(user):
@@ -1073,7 +1124,7 @@ def complete_account_action(
     user.password_hash = hash_password(password)
     user.session_version += 1
     action.consumed_at = now
-    _revoke_unused_actions(db, user.id, now=now, except_id=action.id)
+    revoke_unused_account_actions(db, user.id, now=now, except_id=action.id)
     record_admin_event(
         db,
         event_type=f"account.{action.purpose}_completed",
@@ -1081,6 +1132,7 @@ def complete_account_action(
     )
     db.flush()
     return AccountActionCompleteResponse(
+        authenticated=user.is_active,
         purpose=action.purpose,
         user_id=user.id,
     )

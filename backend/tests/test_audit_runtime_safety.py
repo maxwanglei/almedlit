@@ -17,7 +17,7 @@ from al_medlit.storage_reclaim.models import OrphanedStorageObject
 from al_medlit.storage_reclaim.service import record_orphaned_object
 from al_medlit.workspace.models import Workspace
 from al_medlit.workspace.service import ensure_default_workspace
-from scripts import runtime_preflight, seed_demo, start_worker
+from scripts import runtime_preflight, seed_demo, start_celery, start_worker
 from scripts.bootstrap_admin import bootstrap_admin
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,10 +37,15 @@ def test_minio_provisioning_still_fails_for_other_errors(tmp_path):
     assert "AccessDenied" in result.stderr
 
 
-def _provision(tmp_path, error_code, root_password="root-secret-with-many-characters"):
+def _provision(
+    tmp_path,
+    error_code,
+    root_password="root-secret-with-many-characters",
+    app_secret="app-secret-with-many-characters",
+):
     mc = tmp_path / "mc"
     mc.write_text(
-        '#!/bin/sh\ncase "$*" in\n'
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tmp_path / "mc.log"}"\ncase "$*" in\n'
         '  *"admin policy attach"*) printf \'%s\\n\' \'{"error":{"Code":"'
         + error_code + '"}}\'; exit 1 ;;\n'
         "esac\n"
@@ -56,7 +61,7 @@ def _provision(tmp_path, error_code, root_password="root-secret-with-many-charac
             "MINIO_CA_CERT_PATH": str(ca),
             "MINIO_ROOT_USER": "root", "MINIO_ROOT_PASSWORD": root_password,
             "AL_MEDLIT_STORAGE_ACCESS_KEY": "app",
-            "AL_MEDLIT_STORAGE_SECRET_KEY": "app-secret-with-many-characters",
+            "AL_MEDLIT_STORAGE_SECRET_KEY": app_secret,
         },
         capture_output=True, text=True, check=False,
     )
@@ -66,6 +71,26 @@ def test_minio_provisioning_rejects_weak_root_credentials(tmp_path):
     result = _provision(tmp_path, "XMinioPolicyAlreadyAttached", root_password="minioadmin")
     assert result.returncode == 1
     assert "MINIO_ROOT_PASSWORD must contain" in result.stderr
+
+
+def test_minio_provisioning_passes_dash_prefixed_credentials_as_arguments(tmp_path):
+    result = _provision(
+        tmp_path,
+        "XMinioPolicyAlreadyAttached",
+        root_password="-root-secret-with-many-characters",
+        app_secret="--app-secret-with-many-characters",
+    )
+
+    assert result.returncode == 0, result.stderr
+    calls = [line.split() for line in (tmp_path / "mc.log").read_text().splitlines()]
+    for subcommand, secret in (
+        (["alias", "set"], "-root-secret-with-many-characters"),
+        (["admin", "user", "add"], "--app-secret-with-many-characters"),
+    ):
+        call = next(call for call in calls if call[: len(subcommand)] == subcommand)
+        # mc stops reading options only at a "--" ahead of every positional.
+        assert call[len(subcommand)] == "--"
+        assert call[-1] == secret
 
 
 def test_certificate_reuse_rejects_a_mismatched_operator_key(tmp_path):
@@ -163,6 +188,36 @@ def test_worker_runs_security_checks_before_runtime_probes(monkeypatch):
     monkeypatch.setattr(start_worker, "collect_runtime_readiness", unexpected_probe)
     with pytest.raises(RuntimeError, match="invalid deployment secrets"):
         start_worker.main()
+
+
+def test_control_processes_run_security_checks_before_celery_starts(monkeypatch):
+    steps = []
+    monkeypatch.setattr(sys, "argv", ["start_celery", "worker", "--queues=control"])
+    monkeypatch.setattr(start_celery, "_run_security_checks", lambda: steps.append("checks"))
+    monkeypatch.setattr(start_celery.os, "execvp", lambda file, args: steps.append((file, args)))
+
+    start_celery.main()
+
+    assert steps == [
+        "checks",
+        (
+            "celery",
+            ["celery", "-A", "al_medlit.celery_app:app", "worker", "--queues=control"],
+        ),
+    ]
+
+
+def test_control_processes_do_not_start_after_failed_security_checks(monkeypatch):
+    def reject():
+        raise RuntimeError("invalid deployment secrets")
+
+    monkeypatch.setattr(sys, "argv", ["start_celery", "beat"])
+    monkeypatch.setattr(start_celery, "_run_security_checks", reject)
+    monkeypatch.setattr(
+        start_celery.os, "execvp", lambda *_args: pytest.fail("Celery started unchecked")
+    )
+    with pytest.raises(RuntimeError, match="invalid deployment secrets"):
+        start_celery.main()
 
 
 def test_sqlite_application_connections_enforce_foreign_keys(tmp_path):

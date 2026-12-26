@@ -796,7 +796,7 @@ def assert_annotation_references_access(
         raise ValidationError("One or more referenced annotations are unavailable")
 
 
-def _route_int(request: Request, name: str) -> int:
+def route_int(request: Request, name: str) -> int:
     value = request.path_params.get(name)
     if value is None:
         value = request.query_params.get(name)
@@ -819,7 +819,7 @@ def require_project_access(
         return assert_project_member(
             db,
             current_user,
-            _route_int(request, "project_id"),
+            route_int(request, "project_id"),
             min_role=min_role,
         )
 
@@ -837,7 +837,7 @@ def require_document_access(
         return assert_document_member(
             db,
             current_user,
-            _route_int(request, "document_id"),
+            route_int(request, "document_id"),
             min_role=min_role,
         )
 
@@ -855,7 +855,7 @@ def require_assigned_document_access(
         return assert_assigned_document_member(
             db,
             current_user,
-            _route_int(request, "document_id"),
+            route_int(request, "document_id"),
             min_role=min_role,
         )
 
@@ -879,7 +879,7 @@ def require_annotation_access(
         return assert_annotation_member(
             db,
             current_user,
-            _route_int(request, "annotation_id"),
+            route_int(request, "annotation_id"),
             min_role=min_role,
         )
 

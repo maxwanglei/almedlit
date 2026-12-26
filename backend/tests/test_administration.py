@@ -1250,6 +1250,47 @@ def test_deactivation_commits_db_state_before_remote_inference_cancel(
     ]
 
 
+def _assert_session_cookies_cleared(response):
+    headers = response.headers.get_list("set-cookie")
+    assert {header.split("=", 1)[0] for header in headers} == {
+        "al_medlit_session",
+        "al_medlit_csrf",
+    }
+    assert all("Max-Age=0" in header for header in headers)
+
+
+@pytest.mark.parametrize(
+    ("search", "expected"),
+    [
+        ("50%", ["50%_off"]),
+        ("%", ["50%_off"]),
+        ("_", ["50%_off", "under_score"]),
+        ("UNDER_", ["under_score"]),
+    ],
+)
+def test_user_search_treats_wildcards_as_literal_text(client, db, search, expected):
+    admin = _create_admin(db)
+    for username in ("50%_off", "under_score", "plain-name"):
+        _make_user(db, username)
+    db.commit()
+
+    response = client.get("/api/admin/users", headers=_headers(admin), params={"search": search})
+
+    assert response.status_code == 200
+    assert [item["username"] for item in response.json()["items"]] == expected
+
+
+def test_user_search_length_is_bounded(client, db):
+    headers = _headers(_create_admin(db))
+    db.commit()
+
+    accepted = client.get("/api/admin/users", headers=headers, params={"search": "x" * 255})
+    rejected = client.get("/api/admin/users", headers=headers, params={"search": "x" * 256})
+
+    assert accepted.status_code == 200
+    assert rejected.status_code == 422
+
+
 def test_password_reset_works_for_deactivated_account_without_reactivating_or_setting_cookies(
     client, db,
 ):
@@ -1316,9 +1357,10 @@ def test_password_reset_works_for_deactivated_account_without_reactivating_or_se
     assert completed.status_code == 200
     assert completed.json()["completed"] is True
     assert completed.json()["purpose"] == "password_reset"
+    assert completed.json()["authenticated"] is False
     assert "al_medlit_session" not in completed.cookies
     assert "al_medlit_csrf" not in completed.cookies
-    assert completed.headers.get("set-cookie") is None
+    _assert_session_cookies_cleared(completed)
     assert client.get("/api/auth/me", headers={"Authorization": ""}).status_code == 401
 
     db.expire_all()
@@ -1340,7 +1382,8 @@ def test_password_reset_works_for_deactivated_account_without_reactivating_or_se
         json={"password": "final-new-secure-password"},
     )
     assert completed_second.status_code == 200
-    assert completed_second.headers.get("set-cookie") is None
+    assert completed_second.json()["authenticated"] is False
+    _assert_session_cookies_cleared(completed_second)
     assert client.get("/api/auth/me", headers={"Authorization": ""}).status_code == 401
 
     # Deactivated user still cannot log in with the new password.

@@ -7,3 +7,12 @@ limit_req_zone $binary_remote_addr zone=al_medlit_auth:10m rate=${AL_MEDLIT_AUTH
 map $request_uri $al_medlit_raw_path {
     "~^(?P<p>[^?]*)" $p;
 }
+
+# Encoded separators in any spelling of an /api/ path. Locations match the
+# normalized $uri, so "//api/", "/%61pi/", and "/x/../api/" all reach the API;
+# test the prefix there and the separators in the raw path. A raw request path
+# cannot contain whitespace, so the first space always divides the two.
+map "$al_medlit_raw_path $uri" $al_medlit_encoded_api_separator {
+    default 0;
+    "~*^\S*%(?:2f|5c)\S* /api/" 1;
+}

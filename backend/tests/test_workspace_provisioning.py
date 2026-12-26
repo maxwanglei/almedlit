@@ -845,6 +845,7 @@ def test_shared_workspace_transitions_request_database_row_locks(db, monkeypatch
         User,
         Workspace,
         WorkspaceInvite,
+        WorkspaceJoinRequest,
     ]
 
     join_request = service.create_join_request(
@@ -952,6 +953,7 @@ def test_accept_invite_revalidates_stale_inviter_authority(
     from al_medlit.auth.models import User
     from al_medlit.core.exceptions import ForbiddenError
     from al_medlit.workspace import service
+    from al_medlit.workspace.models import WorkspaceMember
 
     owner = _make_user(db, f"invite-authority-owner-{authority_change}")
     inviter = _make_user(db, f"invite-authority-actor-{authority_change}")
@@ -987,12 +989,12 @@ def test_accept_invite_revalidates_stale_inviter_authority(
             actor_user_id=owner.id,
         )
     elif authority_change == "removed":
-        service.remove_member(
-            db,
-            workspace.id,
-            inviter.id,
-            actor_user_id=owner.id,
-        )
+        # remove_member revokes the invite as well, so delete only the membership
+        # to reach the authority check.
+        db.query(WorkspaceMember).filter(
+            WorkspaceMember.workspace_id == workspace.id,
+            WorkspaceMember.user_id == inviter.id,
+        ).delete()
     else:
         # Leave the already-loaded inviter stale to verify acceptance refreshes
         # the database row after it acquires the invite lock.
@@ -2510,7 +2512,7 @@ def test_accept_invite_locks_accepting_user_and_inviter_in_ascending_id_order(db
     from al_medlit.auth.models import User
     from al_medlit.core.exceptions import ForbiddenError
     from al_medlit.workspace import service
-    from al_medlit.workspace.models import Workspace, WorkspaceInvite
+    from al_medlit.workspace.models import Workspace, WorkspaceInvite, WorkspaceJoinRequest
 
     owner = _make_user(db, "invite-order-owner")
     lower_user = _make_user(db, "invite-order-lower")
@@ -2543,7 +2545,7 @@ def test_accept_invite_locks_accepting_user_and_inviter_in_ascending_id_order(db
     # Test invitee.id < inviter.id (non-member superuser inviter)
     member = service.accept_invite(db, invite, lower_user)
     assert member.user_id == lower_user.id
-    assert locked_entities == [User, Workspace, WorkspaceInvite]
+    assert locked_entities == [User, Workspace, WorkspaceInvite, WorkspaceJoinRequest]
     assert len(user_queries) == 1
     assert "ORDER BY users.id" in user_queries[0]
 

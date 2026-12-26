@@ -1,3 +1,5 @@
+from collections.abc import Collection
+
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -488,6 +490,7 @@ def list_annotations(
     filter_guideline_version: bool = False,
     annotation_type: str | None = None,
     *,
+    excluded_project_ids: Collection[int] = (),
     limit: int | None = None,
     offset: int = 0,
 ) -> list[Annotation]:
@@ -499,6 +502,8 @@ def list_annotations(
     )
     if project_id is not None:
         query = query.filter(Annotation.project_id == project_id)
+    if excluded_project_ids:
+        query = query.filter(Annotation.project_id.not_in(excluded_project_ids))
     if document_id is not None:
         query = query.filter(Annotation.document_id == document_id)
     if annotation_type is not None:
@@ -984,12 +989,15 @@ def list_corrections(
     project_id: int | None = None,
     user: User | None = None,
     *,
+    excluded_project_ids: Collection[int] = (),
     limit: int = 100,
     offset: int = 0,
 ) -> list[AnnotationCorrection]:
     query = db.query(AnnotationCorrection)
     if project_id is not None:
         query = query.filter(AnnotationCorrection.project_id == project_id)
+    if excluded_project_ids:
+        query = query.filter(AnnotationCorrection.project_id.not_in(excluded_project_ids))
     if user is not None:
         query = query.join(
             Project,

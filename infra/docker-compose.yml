@@ -236,7 +236,10 @@ services:
       dockerfile: infra/docker/backend.Dockerfile
     restart: unless-stopped
     profiles: ["lab"]
-    command: celery -A al_medlit.celery_app:app worker --loglevel=info --queues=control
+    # Without --concurrency Celery forks one process per CPU, and each process
+    # opens its own database connections. Two let reconciliation continue while
+    # one long storage sweep runs.
+    command: python -m scripts.start_celery worker --loglevel=info --queues=control --concurrency=${AL_MEDLIT_CONTROL_WORKER_CONCURRENCY:-2}
     environment:
       AL_MEDLIT_DATABASE_URL: ${AL_MEDLIT_DATABASE_URL:-}
       POSTGRES_USER: ${POSTGRES_USER:-al_medlit}
@@ -539,7 +542,7 @@ services:
       dockerfile: infra/docker/backend.Dockerfile
     restart: unless-stopped
     profiles: ["lab"]
-    command: celery -A al_medlit.celery_app:app beat --loglevel=info --schedule=/var/lib/al-medlit/attempts/celerybeat-schedule
+    command: python -m scripts.start_celery beat --loglevel=info --schedule=/var/lib/al-medlit/attempts/celerybeat-schedule
     environment:
       AL_MEDLIT_DATABASE_URL: ${AL_MEDLIT_DATABASE_URL:-}
       POSTGRES_USER: ${POSTGRES_USER:-al_medlit}

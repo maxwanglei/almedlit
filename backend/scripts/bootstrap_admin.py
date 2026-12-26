@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from sqlalchemy.orm import Session
 
+from al_medlit.administration.events import record_admin_event
+from al_medlit.administration.service import revoke_unused_account_actions
 from al_medlit.auth.models import User
 from al_medlit.auth.security import hash_password, verify_password
 from al_medlit.core.config import settings
@@ -44,6 +48,17 @@ def bootstrap_admin(db: Session) -> User:
         if not verify_password(password, user.password_hash):
             user.password_hash = hash_password(password)
             user.session_version += 1
+            # An outstanding reset link would let its holder replace the
+            # password that was just rotated.
+            revoked_actions = revoke_unused_account_actions(
+                db, user.id, now=datetime.now(UTC)
+            )
+            record_admin_event(
+                db,
+                event_type="account.bootstrap_password_rotated",
+                target_user_id=user.id,
+                details={"revoked_account_actions": revoked_actions},
+            )
         user.display_name = user.display_name or username
         user.is_active = True
         user.is_superuser = True

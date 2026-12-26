@@ -150,10 +150,6 @@ map $al_medlit_trusted_proxy $al_medlit_forwarded_proto {
     1 $al_medlit_client_proto;
     default $scheme;
 }
-map $al_medlit_trusted_proxy $al_medlit_forwarded_for {
-    1 $proxy_add_x_forwarded_for;
-    default $remote_addr;
-}
 EOF
 } > "$temporary"
 mv "$temporary" "$output"

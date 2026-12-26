@@ -75,7 +75,7 @@ def test_authenticate_user_checks_password(db):
     from al_medlit.auth.schemas import UserCreate
 
     service.register_user(db, UserCreate(username="erin", password="pw"))
-    db.flush()
+    db.commit()
     assert service.authenticate_user(db, "erin", "pw") is not None
     assert service.authenticate_user(db, "erin", "nope") is None
     assert service.authenticate_user(db, "ghost", "pw") is None
@@ -92,7 +92,7 @@ def test_authenticate_user_upgrades_legacy_pbkdf2_hash(db):
         display_name="Legacy",
     )
     db.add(user)
-    db.flush()
+    db.commit()
 
     authenticated = service.authenticate_user(db, "legacy", "pw")
     assert authenticated is not None
@@ -105,7 +105,7 @@ def test_authenticate_user_rejects_unknown_hash_without_500(db):
 
     user = User(username="broken", password_hash="not-a-real-hash", display_name="Broken")
     db.add(user)
-    db.flush()
+    db.commit()
 
     assert service.authenticate_user(db, "broken", "pw") is None
 
@@ -125,7 +125,7 @@ def test_authenticate_user_rejects_default_bootstrap_admin_password(db, monkeypa
         is_superuser=True,
     )
     db.add(user)
-    db.flush()
+    db.commit()
 
     assert service.authenticate_user(db, "admin", DEFAULT_BOOTSTRAP_ADMIN_PASSWORD) is None
 
@@ -168,7 +168,7 @@ def test_authenticate_user_allows_rotated_bootstrap_admin_password(db, monkeypat
         is_superuser=True,
     )
     db.add(user)
-    db.flush()
+    db.commit()
 
     assert service.authenticate_user(db, "admin", "rotated-admin-password") is not None
 
@@ -362,6 +362,51 @@ def test_bootstrap_admin_password_change_invalidates_existing_sessions(
     ).status_code == 401
 
 
+def test_bootstrap_admin_password_rotation_revokes_reset_links_and_is_audited(
+    db,
+    monkeypatch,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from al_medlit.administration.models import AccountActionToken, AdminAuditEvent
+    from al_medlit.core.config import settings
+    from scripts.bootstrap_admin import bootstrap_admin
+
+    def rotations():
+        return (
+            db.query(AdminAuditEvent)
+            .filter(AdminAuditEvent.event_type == "account.bootstrap_password_rotated")
+            .all()
+        )
+
+    monkeypatch.setattr(settings, "bootstrap_admin_username", "audited-root")
+    monkeypatch.setattr(settings, "bootstrap_admin_password", "first-admin-password")
+    user = bootstrap_admin(db)
+    link = AccountActionToken(
+        user_id=user.id,
+        purpose="password_reset",
+        token_hash="a" * 64,
+        created_by=user.id,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    db.add(link)
+    db.commit()
+
+    bootstrap_admin(db)
+    db.refresh(link)
+    assert link.revoked_at is None
+    assert rotations() == []
+
+    monkeypatch.setattr(settings, "bootstrap_admin_password", "second-admin-password")
+    bootstrap_admin(db)
+    db.refresh(link)
+    assert link.revoked_at is not None
+    [event] = rotations()
+    assert event.target_user_id == user.id
+    assert event.actor_user_id is None
+    assert event.details == {"revoked_account_actions": 1}
+
+
 def test_authenticate_user_requests_a_user_row_lock(db, monkeypatch):
     from sqlalchemy.orm import Query
 
@@ -525,6 +570,62 @@ def test_cookie_authenticated_mutations_require_csrf_and_logout_clears_session(c
     assert logged_out.json() == {"authenticated": False}
     assert client._client.cookies.get(SESSION_COOKIE_NAME) is None
     assert client._client.cookies.get(CSRF_COOKIE_NAME) is None
+
+
+def _register_cookie_session(client, username):
+    from al_medlit.auth.cookies import SESSION_COOKIE_NAME
+
+    response = client.post(
+        "/api/auth/register",
+        json={"username": username, "password": "strong-password"},
+    )
+    assert response.status_code == 200
+    return client._client.cookies.get(SESSION_COOKIE_NAME)
+
+
+def test_bearer_logout_ignores_cookie_csrf_and_clears_stale_cookies(client):
+    from al_medlit.auth.cookies import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME
+
+    headers = {"Authorization": f"Bearer {_register_cookie_session(client, 'bearer-logout')}"}
+
+    response = client.post("/api/auth/logout", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"authenticated": False}
+    assert client._client.cookies.get(SESSION_COOKIE_NAME) is None
+    assert client._client.cookies.get(CSRF_COOKIE_NAME) is None
+    assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
+def test_logout_without_the_csrf_cookie_clears_only_this_browser(client):
+    from al_medlit.auth.cookies import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME
+
+    token = _register_cookie_session(client, "evicted-csrf")
+    client._client.cookies.delete(CSRF_COOKIE_NAME)
+
+    response = client.post("/api/auth/logout", headers={"Authorization": ""})
+
+    assert response.status_code == 200
+    assert response.json() == {"authenticated": False}
+    assert client._client.cookies.get(SESSION_COOKIE_NAME) is None
+    # Nothing proved intent, so sessions elsewhere must survive.
+    elsewhere = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert elsewhere.status_code == 200
+
+
+@pytest.mark.parametrize("authorization", ["", "Basic dXNlcjpwYXNz"])
+def test_cookie_logout_still_requires_a_matching_csrf_token(client, authorization):
+    from al_medlit.auth.cookies import SESSION_COOKIE_NAME
+
+    token = _register_cookie_session(client, "csrf-mismatch")
+
+    response = client.post(
+        "/api/auth/logout",
+        headers={"Authorization": authorization, "X-CSRF-Token": "forged"},
+    )
+
+    assert response.status_code == 403
+    assert client._client.cookies.get(SESSION_COOKIE_NAME) == token
 
 
 @pytest.mark.parametrize(

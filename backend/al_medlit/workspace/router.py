@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Header, Request, Response, status
 from sqlalchemy.orm import Session
 
+from al_medlit.administration.service import dispatch_remote_inference_cancels
 from al_medlit.auth import service as auth_service
 from al_medlit.auth.cookies import set_session_cookies
 from al_medlit.auth.dependencies import get_current_user
@@ -106,13 +107,14 @@ def delete_member(
     admin: WorkspaceMember = Depends(require_role("admin")),
     db: Session = Depends(get_db),
 ):
-    service.remove_member(
+    remote_jobs = service.remove_member(
         db,
         workspace_id,
         user_id,
         actor_user_id=admin.user_id,
     )
     db.commit()
+    dispatch_remote_inference_cancels(remote_jobs)
 
 
 @router.post("/{workspace_id}/invites", response_model=InviteRead)

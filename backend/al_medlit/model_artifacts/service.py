@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import logging
 import re
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -24,7 +23,12 @@ from al_medlit.core.archive import (
 )
 from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
-from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, StoredObject
+from al_medlit.core.storage import (
+    ObjectNotFoundError,
+    ObjectStorage,
+    StoredObject,
+    object_last_modified,
+)
 from al_medlit.lineage.models import LineageArtifact
 from al_medlit.lineage.service import add_lineage_edge, register_stored_artifact
 from al_medlit.model_artifacts import quota as artifact_quota
@@ -296,13 +300,15 @@ def publish_artifact_package(
     """Publish all files and their manifest.
 
     When ``commit=True`` (the default), publication uses three phases so object
-    storage I/O never holds ``WorkspaceArtifactQuota`` or database locks:
-      1. Reserve quota (or validate ``reservation_id``) and inspect ready blobs,
-         then ``db.commit()`` to release locks.
+    transfers never hold ``WorkspaceArtifactQuota`` or database locks:
+      1. Reserve quota (or validate ``reservation_id``), inspect ready blobs, and
+         take the keys to upload off the reclaim queue, then ``db.commit()`` to
+         release locks.
       2. Stream missing/rehydrated blobs to object storage and verify reused
          blobs outside any database transaction.
       3. Re-acquire ``WorkspaceArtifactQuota`` -> ``Project`` (when lineage edges
-         are created) -> blob/retention locks, persist rows, commit reservation.
+         are created) -> blob/retention locks, confirm that no sweep removed an
+         uploaded object meanwhile, persist rows, commit reservation.
 
     When ``commit=False``, publication executes in a single caller-owned
     savepoint/transaction (intended for small synchronous label-set uploads).
@@ -955,7 +961,7 @@ def _cleanup_failed_three_phase_publication(
     db: Session,
     *,
     temp_reservation_id: int | None,
-    uploaded_keys: Sequence[str],
+    abandoned_keys: Sequence[str],
     error: BaseException,
 ) -> None:
     db.rollback()
@@ -973,7 +979,7 @@ def _cleanup_failed_three_phase_publication(
                 "Failed to release temporary publication reservation %s",
                 temp_reservation_id,
             )
-    for key in dict.fromkeys(uploaded_keys):
+    for key in dict.fromkeys(abandoned_keys):
         try:
             referenced = storage_reclaim_service.storage_key_is_referenced(
                 db,
@@ -982,6 +988,8 @@ def _cleanup_failed_three_phase_publication(
             )
             # Release ArtifactBlob FOR UPDATE locks before locking OrphanedStorageObject
             # to match reclaim_orphaned_objects (OrphanedStorageObject -> ArtifactBlob).
+            # Another publisher of the same bytes may still be uploading this key;
+            # Phase 3 uploads it again if a sweep wins that race.
             db.rollback()
             if not referenced:
                 storage_reclaim_service.record_orphaned_object(
@@ -1024,6 +1032,7 @@ def _publish_artifact_package_three_phase(
     reference_target_ids = sorted({target.id for _ref, target in references})
     needs_project_lock = _needs_project_lineage_lock(project_id, references, upstream_ids)
     temp_reservation_id: int | None = None
+    claimed_keys: list[str] = []
     uploaded_keys: list[str] = []
     uploaded_checksums: set[str] = set()
 
@@ -1063,6 +1072,9 @@ def _publish_artifact_package_three_phase(
         )
         temp_reservation_id = (
             pending_temp_reservation.id if pending_temp_reservation is not None else None
+        )
+        claimed_keys.extend(
+            storage_reclaim_service.claim_queued_objects(db, missing_or_purged.values())
         )
         db.commit()
 
@@ -1123,22 +1135,33 @@ def _publish_artifact_package_three_phase(
                 blob = existing_by_checksum.get(checksum)
                 if blob is not None:
                     _validate_existing_blob(blob, checksum, size_bytes)
-                if (blob is None or blob.status == "purged") and checksum not in uploaded_checksums:
-                    if blob is not None and _blob_has_live_package_reference(db, blob.id):
-                        raise ConflictError(
-                            "A live package references a purged artifact blob"
-                        )
-                    race_missing[checksum] = (
-                        blob.storage_key
-                        if blob is not None
-                        else blob_storage_key(workspace_id, checksum)
-                    )
+                if blob is not None and blob.status != "purged":
+                    continue
+                key = (
+                    blob.storage_key
+                    if blob is not None
+                    else blob_storage_key(workspace_id, checksum)
+                )
+                # Until its row commits, an uploaded object looks abandoned to the
+                # sweeps. They delete only under the quota lock held here, so an
+                # object that is present now stays present.
+                if (
+                    checksum in uploaded_checksums
+                    and object_last_modified(storage, key) is not None
+                ):
+                    continue
+                if blob is not None and _blob_has_live_package_reference(db, blob.id):
+                    raise ConflictError("A live package references a purged artifact blob")
+                race_missing[checksum] = key
             if race_missing:
                 if attempt == max_phase3_attempts - 1:
                     raise ConflictError(
                         "Artifact blobs were concurrently purged during publication"
                     )
-                db.rollback()
+                claimed_keys.extend(
+                    storage_reclaim_service.claim_queued_objects(db, race_missing.values())
+                )
+                db.commit()
                 _upload_blobs_phase2(
                     db,
                     storage,
@@ -1209,7 +1232,7 @@ def _publish_artifact_package_three_phase(
         _cleanup_failed_three_phase_publication(
             db,
             temp_reservation_id=temp_reservation_id,
-            uploaded_keys=uploaded_keys,
+            abandoned_keys=[*claimed_keys, *uploaded_keys],
             error=exc,
         )
         raise
@@ -1412,14 +1435,32 @@ def open_package_blob_stream(
 
     if blob is None or blob.status == "purged":
         raise ConflictError("Package file payload is no longer available")
+    stream = _probed_blob_chunks(storage, blob.storage_key, chunk_size=chunk_size)
     try:
-        stream = iter(storage.iter_bytes(blob.storage_key, chunk_size=chunk_size))
-        first_chunk = next(stream)
-    except StopIteration:
-        return iter(())
+        next(stream)
     except ObjectNotFoundError as exc:
         raise NotFoundError("Package file payload not found in object storage") from exc
-    return itertools.chain((first_chunk,), stream)
+    return stream
+
+
+def _probed_blob_chunks(
+    storage: ObjectStorage,
+    storage_key: str,
+    *,
+    chunk_size: int,
+) -> Iterator[bytes]:
+    """Read ahead one chunk, yield an empty marker, then yield the whole blob.
+
+    The marker lets the caller surface read failures before responding, and
+    leaves the generator started so closing it always closes ``chunks``.
+    """
+
+    with closing(storage.iter_bytes(storage_key, chunk_size=chunk_size)) as chunks:
+        first_chunk = next(chunks, b"")
+        yield b""
+        if first_chunk:
+            yield first_chunk
+        yield from chunks
 
 
 def iter_package_file(
@@ -2113,6 +2154,11 @@ def sweep_unregistered_artifact_objects(
         for key in candidates:
             if should_stop is not None and should_stop():
                 break
+            # The listing predates the lock, so a retried write may have replaced
+            # the object since.
+            modified_at = object_last_modified(storage, key)
+            if modified_at is None or modified_at > cutoff:
+                continue
             if not storage_key_is_referenced(db, key, include_purged_blobs=False):
                 storage.delete(key)
                 reclaimed += 1
@@ -3339,6 +3385,7 @@ def _ensure_blob(
         if existing.status == "purged":
             if _blob_has_live_package_reference(db, existing.id):
                 raise ConflictError("A live package references a purged artifact blob")
+            storage_reclaim_service.claim_queued_objects(db, [existing.storage_key])
             _rehydrate_blob(storage, existing, source=source, content_type=content_type)
             existing.status = "ready"
             db.flush()
@@ -3357,6 +3404,7 @@ def _ensure_blob(
         return existing
 
     key = blob_storage_key(workspace_id, checksum_sha256)
+    storage_reclaim_service.claim_queued_objects(db, [key])
     stored = storage.put_stream(
         key,
         source,

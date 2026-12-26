@@ -34,13 +34,15 @@ fi
 export MC_CONFIG_DIR="${MC_CONFIG_DIR:-/root/.mc}"
 mkdir -p "$MC_CONFIG_DIR/certs/CAs"
 cp "${MINIO_CA_CERT_PATH:-/certs/CAs/ca.crt}" "$MC_CONFIG_DIR/certs/CAs/ca.crt"
-mc alias set bootstrap https://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
-mc mb --ignore-existing "bootstrap/$AL_MEDLIT_STORAGE_BUCKET" >/dev/null
-mc admin user add bootstrap "$AL_MEDLIT_STORAGE_ACCESS_KEY" "$AL_MEDLIT_STORAGE_SECRET_KEY" >/dev/null
+# "--" keeps credentials that start with "-" from being parsed as options. mc
+# honors it only ahead of the first positional argument.
+mc alias set -- bootstrap https://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+mc mb --ignore-existing -- "bootstrap/$AL_MEDLIT_STORAGE_BUCKET" >/dev/null
+mc admin user add -- bootstrap "$AL_MEDLIT_STORAGE_ACCESS_KEY" "$AL_MEDLIT_STORAGE_SECRET_KEY" >/dev/null
 cat > /tmp/al-medlit-policy.json <<EOF
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket","s3:ListBucketMultipartUploads"],"Resource":["arn:aws:s3:::$AL_MEDLIT_STORAGE_BUCKET"]},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::$AL_MEDLIT_STORAGE_BUCKET/*"]}]}
 EOF
-mc admin policy create bootstrap al-medlit-app /tmp/al-medlit-policy.json >/dev/null
+mc admin policy create -- bootstrap al-medlit-app /tmp/al-medlit-policy.json >/dev/null
 if result=$(mc --json admin policy attach bootstrap al-medlit-app \
     --user "$AL_MEDLIT_STORAGE_ACCESS_KEY" 2>&1); then
     exit 0
