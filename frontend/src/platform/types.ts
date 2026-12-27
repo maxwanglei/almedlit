@@ -386,6 +386,7 @@ export interface BlastRadiusCertificate {
   total_eligible_units: number;
   unchanged_count: number;
   changed_count: number;
+  uncovered_unit_count?: number;
   unchanged_fraction: number;
   changed_fraction: number;
   unchanged_point_estimate: number;

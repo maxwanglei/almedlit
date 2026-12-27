@@ -1921,3 +1921,99 @@ def test_ipw_interval_covers_known_error_rate_in_simulation():
         if result["lower_bound"] - 1e-12 <= true_rate <= result["upper_bound"] + 1e-12:
             covered += 1
     assert covered / draws >= 0.95
+
+
+def _blast_setup(client, name, n=10, changed=("w0008", "w0009")):
+    """Two feedback sets differing only on `changed`; v1 is the prior set, v2 the current."""
+    ctx = _cert_setup(client, name, n)
+    v1 = _cert_feedback(client, ctx, lambda key: "neg")
+    v2 = _cert_feedback(client, ctx, lambda key: "pos" if key in changed else "neg")
+    return ctx, v1, v2
+
+
+def _closed_pinned_round(client, ctx, keys, feedback_set, *, name, pin=True):
+    """Review `keys` in a closed round, pinned to `feedback_set` unless pin is False."""
+    selection_set = _cert_select(
+        client,
+        ctx,
+        eligibility_filter={"include_stable_keys": list(keys)},
+        feedback_set_id=feedback_set["id"] if pin else None,
+    )
+    round_, round_items = _cert_open_round(
+        client,
+        ctx,
+        selection_set,
+        feedback_set_id=feedback_set["id"] if pin else None,
+        name=name,
+        assistance_policy="immediate_suggestions" if pin else "blind",
+    )
+    decisions = [
+        _cert_decide(client, ctx, item, "neg", error_tags={"error_found": False})
+        for item in round_items
+    ]
+    _cert_close(client, ctx, round_, decisions)
+    return round_
+
+
+def test_blast_radius_refuses_round_pinned_to_other_feedback_set(client):
+    ctx, v1, v2 = _blast_setup(client, "blast-pins")
+    r1 = _closed_pinned_round(
+        client, ctx, ["w0000", "w0001", "w0002", "w0003", "w0004"], v1, name="prior"
+    )
+    r2 = _closed_pinned_round(client, ctx, ["w0008", "w0009"], v2, name="current")
+    r3 = _closed_pinned_round(
+        client, ctx, ["w0005", "w0006"], v1, name="blind", pin=False
+    )
+    sets = {
+        "prior_feedback_set_version_id": v1["id"],
+        "current_feedback_set_version_id": v2["id"],
+    }
+
+    # The "current" round is pinned to the prior set, not the current one.
+    wrong_current = _cert_evaluate(
+        client, ctx, round_ids=[r1["id"]], prior_round_ids=[r1["id"]], **sets
+    )
+    assert wrong_current.status_code == 422, wrong_current.text
+    assert "current_feedback_set_version_id" in wrong_current.text
+
+    # The "prior" round is pinned to the current set, not the prior one.
+    wrong_prior = _cert_evaluate(
+        client, ctx, round_ids=[r2["id"]], prior_round_ids=[r2["id"]], **sets
+    )
+    assert wrong_prior.status_code == 422, wrong_prior.text
+    assert "prior_feedback_set_version_id" in wrong_prior.text
+
+    # A blind round pins no feedback set at all.
+    blind_current = _cert_evaluate(
+        client, ctx, round_ids=[r3["id"]], prior_round_ids=[r1["id"]], **sets
+    )
+    assert blind_current.status_code == 422, blind_current.text
+    assert "current_feedback_set_version_id" in blind_current.text
+
+
+def test_blast_radius_reports_uncovered_units(client):
+    ctx, v1, v2 = _blast_setup(client, "blast-uncovered")
+    r1 = _closed_pinned_round(
+        client, ctx, ["w0000", "w0001", "w0002", "w0003", "w0004"], v1, name="prior"
+    )
+    r2 = _closed_pinned_round(client, ctx, ["w0008", "w0009"], v2, name="current")
+
+    response = _cert_evaluate(
+        client,
+        ctx,
+        round_ids=[r2["id"]],
+        prior_round_ids=[r1["id"]],
+        prior_feedback_set_version_id=v1["id"],
+        current_feedback_set_version_id=v2["id"],
+        target_error_ceiling=0.99,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    blast = body["blast_radius_certificate"]
+    # 8 unchanged units, but the prior round only covered 5 of them.
+    assert blast["unchanged_count"] == 5
+    assert blast["changed_count"] == 2
+    assert blast["uncovered_unit_count"] == 3
+    assert blast["total_eligible_units"] == 10
+    assert blast["certified"] is False
+    assert body["stopping_criteria"]["quality_certified"] is False

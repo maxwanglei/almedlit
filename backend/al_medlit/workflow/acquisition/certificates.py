@@ -377,9 +377,17 @@ class BlastRadiusCertificatePlugin:
 
         n_unchanged = int(params.get("unchanged_count", len(unchanged_keys)))
         n_changed = int(params.get("changed_count", len(changed_keys)))
-        if n_unchanged < 0 or n_changed < 0 or (n_unchanged + n_changed) != total_eligible_units:
+        # Units outside the pool of the round that would vouch for them have no review.
+        n_uncovered = int(params.get("uncovered_count", 0))
+        if (
+            n_unchanged < 0
+            or n_changed < 0
+            or n_uncovered < 0
+            or (n_unchanged + n_changed + n_uncovered) != total_eligible_units
+        ):
             raise ValidationError(
-                "Blast-radius partition sizes |U| + |Delta| must equal total_eligible_units"
+                "Blast-radius partition sizes |U| + |Delta| + uncovered must equal "
+                "total_eligible_units"
             )
 
         confidence_level = _finite_float(
@@ -461,11 +469,21 @@ class BlastRadiusCertificatePlugin:
 
         unchanged_fraction = float(n_unchanged) / float(total_eligible_units)
         changed_fraction = float(n_changed) / float(total_eligible_units)
+        uncovered_fraction = float(n_uncovered) / float(total_eligible_units)
         combined_point = unchanged_fraction * unchanged_point + changed_fraction * changed_point
+        # Unreviewed units could all be wrong, so they count fully against the bound.
         combined_upper = min(
             1.0,
-            unchanged_fraction * unchanged_upper + changed_fraction * changed_upper,
+            unchanged_fraction * unchanged_upper
+            + changed_fraction * changed_upper
+            + uncovered_fraction,
         )
+        if n_uncovered > 0:
+            certified: bool | None = False
+        elif target_ceiling is not None:
+            certified = combined_upper <= target_ceiling
+        else:
+            certified = None
 
         prior_total_reviews = int(params.get("prior_total_review_count", reused_reviews))
         estimated_labels_saved = max(
@@ -480,10 +498,11 @@ class BlastRadiusCertificatePlugin:
             "upper_bound": combined_upper,
             "confidence_level": confidence_level,
             "target_ceiling": target_ceiling,
-            "certified": (combined_upper <= target_ceiling) if target_ceiling is not None else None,
+            "certified": certified,
             "total_eligible_units": total_eligible_units,
             "unchanged_count": n_unchanged,
             "changed_count": n_changed,
+            "uncovered_unit_count": n_uncovered,
             "unchanged_fraction": unchanged_fraction,
             "changed_fraction": changed_fraction,
             "unchanged_point_estimate": unchanged_point,
@@ -775,6 +794,24 @@ def _resolve_working_pool_items(
             continue
         eligible.append(item)
     return eligible
+
+
+def _covered_units(
+    working_items: Sequence[models.DatasetItem],
+    pool_item_ids: set[int],
+    unit_mode: str,
+) -> set[str]:
+    """Unit keys whose items all lie inside a round's recorded pool."""
+    if unit_mode == "item":
+        return {item.stable_key for item in working_items if item.id in pool_item_ids}
+    by_group: dict[str, list[models.DatasetItem]] = {}
+    for item in working_items:
+        by_group.setdefault(item.group_key or item.stable_key, []).append(item)
+    return {
+        group_key
+        for group_key, members in by_group.items()
+        if all(member.id in pool_item_ids for member in members)
+    }
 
 
 def _require_certifiable_round(
@@ -1514,6 +1551,12 @@ def evaluate_project_certificates(
             )
         from .utilities_egl import _load_candidates_map_for_set
 
+        if current_round.feedback_set_version_id != current_feedback_set_version_id:
+            raise ValidationError(
+                f"Current round {current_round.id} must be pinned to "
+                f"current_feedback_set_version_id {current_feedback_set_version_id}"
+            )
+
         prior_cands = _load_candidates_map_for_set(
             db,
             project_id=project_id,
@@ -1583,7 +1626,7 @@ def evaluate_project_certificates(
                 .filter(
                     models.AnnotationRound.project_id == project_id,
                     models.AnnotationRound.feedback_set_version_id == prior_feedback_set_version_id,
-                    models.AnnotationRound.status != "cancelled",
+                    models.AnnotationRound.status == "closed",
                 )
                 .order_by(models.AnnotationRound.id)
                 .all()
@@ -1593,14 +1636,37 @@ def evaluate_project_certificates(
                 "Blast-radius certificate requires prior_round_ids or rounds pinned to "
                 "prior_feedback_set_version_id"
             )
+        prior_pool_ids: set[int] = set()
         if prior_rounds:
-            _require_certifiable_round(
+            prior_round = _require_certifiable_round(
                 db,
                 project_id=project_id,
                 rounds=prior_rounds,
                 unit_mode=unit_mode,
                 label="Prior round",
             )
+            if prior_round.feedback_set_version_id != prior_feedback_set_version_id:
+                raise ValidationError(
+                    f"Prior round {prior_round.id} must be pinned to "
+                    f"prior_feedback_set_version_id {prior_feedback_set_version_id}"
+                )
+            prior_pool_ids = _recorded_pool_item_ids(
+                db, project_id=project_id, ann_round=prior_round
+            )
+
+        # A review only vouches for units its own round could have sampled: unchanged
+        # units count only inside the prior round's pool, changed units only inside the
+        # current round's pool. The rest are reported, never silently assumed clean.
+        covered_unchanged_keys = unchanged_unit_keys & _covered_units(
+            working_items, prior_pool_ids, unit_mode
+        )
+        covered_changed_keys = changed_unit_keys & _covered_units(
+            working_items, recorded_pool, unit_mode
+        )
+        total_pool_units = len(unchanged_unit_keys) + len(changed_unit_keys)
+        uncovered_unit_count = (
+            total_pool_units - len(covered_unchanged_keys) - len(covered_changed_keys)
+        )
 
         prior_bundle = (
             _extract_reviews_from_rounds(
@@ -1610,35 +1676,24 @@ def evaluate_project_certificates(
                 task=task,
                 unit_mode=unit_mode,
                 repaired_error_types=repaired_error_types,
-                allowed_item_ids=working_item_ids,
+                allowed_item_ids=working_item_ids & prior_pool_ids,
             )
-            if prior_rounds
+            if prior_rounds and covered_unchanged_keys
             else _ExtractedRoundReviewBundle([], {}, {}, set(), {}, 0)
         )
-        blast_current_bundle = (
-            current_bundle
-            if ipw_domain_item_ids == working_item_ids
-            else _extract_reviews_from_rounds(
-                db,
-                project_id=project_id,
-                rounds=resolved_rounds,
-                task=task,
-                unit_mode=unit_mode,
-                repaired_error_types=repaired_error_types,
-                allowed_item_ids=working_item_ids,
-            )
-        )
-        total_pool_units = len(unchanged_unit_keys) + len(changed_unit_keys)
+        # The current bundle was already extracted over the round's recorded pool.
+        blast_current_bundle = current_bundle
         blast_plugin = certificate_evaluators.get("blast_radius_certificate")
         blast_result = blast_plugin.evaluate(
             blast_current_bundle.sampled_units,
             outcomes=blast_current_bundle.outcomes,
             total_eligible_units=total_pool_units,
             parameters={
-                "unchanged_unit_keys": unchanged_unit_keys,
-                "changed_unit_keys": changed_unit_keys,
-                "unchanged_count": len(unchanged_unit_keys),
-                "changed_count": len(changed_unit_keys),
+                "unchanged_unit_keys": covered_unchanged_keys,
+                "changed_unit_keys": covered_changed_keys,
+                "unchanged_count": len(covered_unchanged_keys),
+                "changed_count": len(covered_changed_keys),
+                "uncovered_count": uncovered_unit_count,
                 "prior_sampled_units": prior_bundle.sampled_units,
                 "prior_outcomes": prior_bundle.outcomes,
                 "prior_review_origins": prior_bundle.review_origins,
@@ -1655,11 +1710,16 @@ def evaluate_project_certificates(
         if set(r.id for r in prior_rounds).isdisjoint({r.id for r in resolved_rounds}):
             total_hours += prior_hours
 
-    active_upper_bound = (
-        float(blast_result["upper_bound"])
-        if blast_result is not None
-        else float(ipw_result["upper_bound"])
-    )
+    if blast_result is not None:
+        # While any unit lacks a covering review, the blast-radius bound is not a
+        # certificate, so the stopping gate must not treat it as one.
+        active_upper_bound: float | None = (
+            None
+            if int(blast_result["uncovered_unit_count"]) > 0
+            else float(blast_result["upper_bound"])
+        )
+    else:
+        active_upper_bound = float(ipw_result["upper_bound"])
     stopping_plugin = certificate_evaluators.get("stopping_criteria")
     stopping_result = stopping_plugin.evaluate(
         current_bundle.sampled_units,
