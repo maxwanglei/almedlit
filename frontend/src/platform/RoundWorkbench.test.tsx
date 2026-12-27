@@ -908,4 +908,278 @@ describe("RoundWorkbench", () => {
     expect(onRefresh).not.toHaveBeenCalled();
     expect(screen.queryByText("Round closed.")).toBeNull();
   });
+
+  it("renders schema-driven structured_record inputs grouped by role with Add/Remove record and JSON fallback", async () => {
+    mocks.loadRoundWork.mockResolvedValue(
+      roundWork(41, "Patient serum glucose 6.4 mmol/L at fasting baseline"),
+    );
+    let nextDecisionId = 501;
+    mocks.addRoundDecision.mockImplementation(
+      async (_pid: number, payload: { output: unknown; supersedesDecisionId: number | null }) => ({
+        ...decision(410, nextDecisionId++, "annotation"),
+        supersedes_decision_id: payload.supersedesDecisionId,
+        output: payload.output,
+      }),
+    );
+
+    const structuredTask: TaskVersion = {
+      ...task,
+      task_kind: "structured_record",
+      output_schema: {
+        type: "array",
+        fields: {
+          analyte: { role: "identifier", type: "string", required: true },
+          fasting_state: { role: "condition", type: "string" },
+          concentration: { role: "value", type: "number", required: true },
+        },
+      },
+    };
+
+    const { unmount } = render(
+      <RoundWorkbench
+        round={round(41, "Structured extraction")}
+        task={structuredTask}
+        currentUserId={12}
+        canManage={false}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByText(/Patient serum glucose/);
+    expect(screen.queryByRole("textbox", { name: "Structured annotation" })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/analyte/i), {
+      target: { value: "Glucose" },
+    });
+    fireEvent.change(screen.getByLabelText(/fasting state/i), {
+      target: { value: "fasting" },
+    });
+    fireEvent.change(screen.getByLabelText(/concentration/i), {
+      target: { value: "6.4" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Add record/i }));
+    const analyteInputs = screen.getAllByLabelText(/analyte/i);
+    expect(analyteInputs).toHaveLength(2);
+    fireEvent.change(analyteInputs[1], { target: { value: "HbA1c" } });
+    fireEvent.change(screen.getAllByLabelText(/concentration/i)[1], {
+      target: { value: "5.7" },
+    });
+
+    // Remove the second record and save the single-item array
+    fireEvent.click(screen.getAllByRole("button", { name: /Remove record/i })[1]);
+    expect(screen.getAllByLabelText(/analyte/i)).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+    await waitFor(() =>
+      expect(mocks.addRoundDecision).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({
+          output: [
+            {
+              analyte: "Glucose",
+              fasting_state: "fasting",
+              concentration: 6.4,
+            },
+          ],
+        }),
+      ),
+    );
+    unmount();
+
+    // Seamless fallback to raw JSON view when schema defines no fields
+    render(
+      <RoundWorkbench
+        round={round(41, "Schemaless structured")}
+        task={{ ...task, task_kind: "structured_record", output_schema: {} }}
+        currentUserId={12}
+        canManage={false}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    expect(await screen.findByRole("textbox", { name: "Structured annotation" })).toBeTruthy();
+  });
+
+  it("renders concept_linking candidate selector, mapping_relation, and custom concept ID input", async () => {
+    const work = roundWork(41, "Elevated cardiac troponin I");
+    work.datasetItems[0].payload = {
+      mention: "cardiac troponin I",
+      context: "Elevated cardiac troponin I on admission.",
+      candidates: [
+        {
+          concept_id: "MESH:D019210",
+          preferred_name: "Troponin I",
+          source_tier: "tier_1",
+          score: 0.94,
+        },
+        {
+          concept_id: "MESH:D014336",
+          label: "Troponin",
+          source_tier: "tier_2",
+          score: 0.72,
+        },
+      ],
+    };
+    mocks.loadRoundWork.mockResolvedValue(work);
+    let nextDecisionId = 501;
+    mocks.addRoundDecision.mockImplementation(
+      async (_pid: number, payload: { output: unknown; supersedesDecisionId: number | null }) => ({
+        ...decision(410, nextDecisionId++, "annotation"),
+        supersedes_decision_id: payload.supersedesDecisionId,
+        output: payload.output,
+      }),
+    );
+
+    render(
+      <RoundWorkbench
+        round={round(41, "Concept linking")}
+        task={{ ...task, task_kind: "concept_linking", output_schema: { type: "object" } }}
+        currentUserId={12}
+        canManage={false}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const conceptGroup = within(
+      await screen.findByRole("group", { name: "Concept linking" }),
+    );
+    const firstCandidate = conceptGroup.getByRole("checkbox", {
+      name: /MESH:D019210.*Troponin I/i,
+    });
+    expect(conceptGroup.getByText(/tier_1/i)).toBeTruthy();
+    expect(conceptGroup.getByText(/0\.94/)).toBeTruthy();
+
+    fireEvent.click(firstCandidate);
+    fireEvent.change(screen.getByRole("combobox", { name: "Mapping relation" }), {
+      target: { value: "broader" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Custom concept ID" }), {
+      target: { value: "SNOMED:102730006" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+
+    await waitFor(() =>
+      expect(mocks.addRoundDecision).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({
+          output: {
+            concept_ids: ["MESH:D019210", "SNOMED:102730006"],
+            mapping_relation: "broader",
+          },
+        }),
+      ),
+    );
+
+    await screen.findByText("Decision saved.");
+
+    // Switching to unmapped_new_concept clears concept_ids to []
+    fireEvent.change(screen.getByRole("combobox", { name: "Mapping relation" }), {
+      target: { value: "unmapped_new_concept" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+    await waitFor(() =>
+      expect(mocks.addRoundDecision).toHaveBeenLastCalledWith(
+        7,
+        expect.objectContaining({
+          output: {
+            concept_ids: [],
+            mapping_relation: "unmapped_new_concept",
+          },
+        }),
+      ),
+    );
+  });
+
+  it("tracks active review and evidence marking seconds (pausing when hidden) and submits error quick-tags", async () => {
+    let nowMs = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    let hidden = false;
+    const originalHidden = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hidden,
+    });
+
+    try {
+      mocks.loadRoundWork.mockResolvedValue(roundWork(41, "Assisted source with error"));
+      mocks.revealRoundFeedback.mockResolvedValue({
+        exposure: { id: 701 },
+        candidate: { output: "Not relevant", score: 0.65 },
+      });
+      mocks.addRoundDecision.mockResolvedValue(decision(410, 501, "annotation"));
+
+      render(
+        <RoundWorkbench
+          round={{
+            ...round(41, "Assisted co-learning"),
+            assistance_policy: "immediate_suggestions",
+            feedback_available: true,
+          }}
+          task={task}
+          currentUserId={12}
+          canManage={false}
+          onClose={vi.fn()}
+          onRefresh={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+
+      await screen.findByRole("region", { name: "Revealed feedback" });
+
+      // 4 seconds active review while visible
+      nowMs += 4_000;
+      hidden = true;
+      fireEvent(document, new Event("visibilitychange"));
+      // 10 seconds while tab is hidden (must be ignored)
+      nowMs += 10_000;
+      hidden = false;
+      fireEvent(document, new Event("visibilitychange"));
+
+      // Toggle Marking evidence passage for 3 seconds
+      fireEvent.click(screen.getByRole("button", { name: /Marking evidence passage/i }));
+      nowMs += 3_000;
+      fireEvent.click(screen.getByRole("button", { name: /Marking evidence passage/i }));
+
+      fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
+        target: { value: "Relevant" },
+      });
+      fireEvent.change(screen.getByRole("combobox", { name: "Feedback decision" }), {
+        target: { value: "modified" },
+      });
+
+      // Select error-type and unclear_guideline quick-tags
+      fireEvent.click(screen.getByRole("button", { name: "Label confusion" }));
+      fireEvent.click(screen.getByRole("button", { name: "Unclear guideline" }));
+
+      fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+
+      await waitFor(() =>
+        expect(mocks.addRoundDecision).toHaveBeenCalledWith(
+          7,
+          expect.objectContaining({
+            output: "Relevant",
+            activeReviewSeconds: 4,
+            evidenceMarkingSeconds: 3,
+            errorTags: {
+              error_types: ["label_confusion"],
+              causal_stage: "unclear_guideline",
+            },
+            feedbackDecision: {
+              exposureId: 701,
+              decision: "modified",
+            },
+          }),
+        ),
+      );
+    } finally {
+      nowSpy.mockRestore();
+      if (originalHidden) {
+        Object.defineProperty(Document.prototype, "hidden", originalHidden);
+      } else {
+        delete (document as unknown as Record<string, unknown>).hidden;
+      }
+    }
+  });
 });

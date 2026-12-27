@@ -1146,3 +1146,158 @@ def test_compute_evidence_iaa_eager_loads_evidence_blocks_without_n_plus_one(db)
     assert report.status == "ok"
     eb_queries = [s for s in statements if "FROM evidence_block_annotations" in s]
     assert eb_queries == [], f"Unexpected lazy loads on evidence_block_annotations: {eb_queries}"
+
+
+def test_compute_table_cell_iaa_aligns_offsetless_cells_by_locator_without_collapsing(db):
+    project, document = _make_project_and_document(db, "iaa-offsetless-table-cells")
+    # Cell (1, 1): alice and bob agree ("Measurement")
+    # Cell (1, 2): only alice marks ("Condition")
+    # Cell (2, 1): alice marks "Measurement", bob marks "Footnote"
+    cell_specs = [
+        ("alice", "tbl_1", 1, 1, "Measurement"),
+        ("bob", "tbl_1", 1, 1, "Measurement"),
+        ("alice", "tbl_1", 1, 2, "Condition"),
+        ("alice", "tbl_1", 2, 1, "Measurement"),
+        ("bob", "tbl_1", 2, 1, "Footnote"),
+    ]
+    for annotator_id, table_id, row_idx, col_idx, label in cell_specs:
+        db.add(
+            Annotation(
+                project_id=project.id,
+                document_id=document.id,
+                annotation_type="table_cell",
+                label=label,
+                start_offset=None,
+                end_offset=None,
+                annotator_id=annotator_id,
+                source="human",
+                status="draft",
+                attributes={
+                    "cell_locator": {
+                        "table_id": table_id,
+                        "row_index": row_idx,
+                        "col_index": col_idx,
+                    }
+                },
+            )
+        )
+    db.commit()
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="table_cell")
+
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob"]
+    assert report.item_count == 3
+    assert report.percent_agreement == pytest.approx(1 / 3)
+    assert report.cohens_kappa is not None
+    assert report.fleiss_kappa is not None
+
+
+def test_compute_relation_iaa_supports_offsetless_table_cell_endpoints(db, client):
+    from al_medlit.auth.security import create_access_token
+    from al_medlit.workspace import capability_service
+
+    owner = User(username="iaa-tbl-rel-mgr", password_hash="x", display_name="Mgr")
+    db.add(owner)
+    db.flush()
+    ws = workspace_service.create_team_workspace(db, owner, "IAA Table Cell WS")
+    capability_service.set_capability(db, ws.id, preset="full", actor_user_id=owner.id)
+    project, document = _make_project_and_document(
+        db, "iaa-relation-table-cells", workspace_id=ws.id
+    )
+
+    for annotator_id, header_rel_label in (("alice", "has_header"), ("bob", "has_unit")):
+        entity = Annotation(
+            project_id=project.id,
+            document_id=document.id,
+            annotation_type="entity",
+            label="Drug",
+            start_offset=19,
+            end_offset=26,
+            annotator_id=annotator_id,
+            source="human",
+            status="draft",
+        )
+        data_cell = Annotation(
+            project_id=project.id,
+            document_id=document.id,
+            annotation_type="table_cell",
+            label="Measurement",
+            start_offset=None,
+            end_offset=None,
+            annotator_id=annotator_id,
+            source="human",
+            status="draft",
+            attributes={
+                "cell_locator": {"table_id": "tbl_1", "row_index": 1, "col_index": 1}
+            },
+        )
+        header_cell = Annotation(
+            project_id=project.id,
+            document_id=document.id,
+            annotation_type="table_cell",
+            label="ColHeader",
+            start_offset=None,
+            end_offset=None,
+            annotator_id=annotator_id,
+            source="human",
+            status="draft",
+            attributes={
+                "cell_locator": {"table_id": "tbl_1", "row_index": 0, "col_index": 1}
+            },
+        )
+        db.add_all([entity, data_cell, header_cell])
+        db.flush()
+
+        db.add_all(
+            [
+                Annotation(
+                    project_id=project.id,
+                    document_id=document.id,
+                    annotation_type="relation",
+                    label="measured_in",
+                    head_annotation_id=entity.id,
+                    tail_annotation_id=data_cell.id,
+                    annotator_id=annotator_id,
+                    source="human",
+                    status="draft",
+                ),
+                Annotation(
+                    project_id=project.id,
+                    document_id=document.id,
+                    annotation_type="relation",
+                    label=header_rel_label,
+                    head_annotation_id=data_cell.id,
+                    tail_annotation_id=header_cell.id,
+                    annotator_id=annotator_id,
+                    source="human",
+                    status="draft",
+                ),
+            ]
+        )
+    db.commit()
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="relation")
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob"]
+    assert report.item_count == 2
+    assert report.percent_agreement == pytest.approx(0.5)
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(owner.id))}"}
+    resp = client.get(
+        f"/api/projects/{project.id}/iaa",
+        params={"annotation_type": "relation"},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["item_count"] == 2
+    assert resp.json()["percent_agreement"] == pytest.approx(0.5)
+
+    cell_resp = client.get(
+        f"/api/projects/{project.id}/iaa",
+        params={"annotation_type": "table_cell"},
+        headers=headers,
+    )
+    assert cell_resp.status_code == 200, cell_resp.text
+    assert cell_resp.json()["item_count"] == 2
+    assert cell_resp.json()["percent_agreement"] == pytest.approx(1.0)

@@ -1,8 +1,8 @@
-"""Domain operations for the canonical learning workflow."""
+"""Domain operations for multi-mode active-learning selection and materialization."""
 
-import hashlib
 import math
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -13,6 +13,17 @@ from al_medlit.core.exceptions import (
     ValidationError,
 )
 from al_medlit.workflow import access, models, schemas
+from al_medlit.workflow.acquisition import (
+    PluginDescriptor,
+    SamplingBudget,
+    UtilityContext,
+    acquisition_utilities,
+    aggregate_scored_units,
+    operating_modes,
+    protected_pool_splits,
+    sampling_laws,
+    signal_producers,
+)
 
 from .common import (
     _canonical_hash,
@@ -42,6 +53,21 @@ _FEEDBACK_SELECTION_STRATEGIES = {
     "error_based",
     "hybrid_uncertainty_diversity",
 }
+_ACQUISITION_PARAMETER_KEYS = {
+    "unit_mode",
+    "group_reducer",
+    "group_top_k",
+    "group_bonus",
+    "default_item_minutes",
+    "sampling_law",
+    "epsilon_floor",
+    "stratum_field",
+    "stratum_quotas",
+    "allocation",
+    "budget_mode",
+    "max_expert_minutes",
+    "signal_producers",
+}
 _SENSITIVE_TRAINING_CONFIG_FRAGMENTS = {
     "access_token",
     "api_key",
@@ -54,34 +80,81 @@ _SENSITIVE_TRAINING_CONFIG_FRAGMENTS = {
 }
 
 
-
-
-def _selection_limit(parameters: dict, eligible_count: int, strategy: str) -> int:
-    allowed = {"limit", "batch_size"}
+def _validate_selection_parameters(
+    parameters: dict,
+    eligible_count: int,
+    strategy: str,
+    utility_descriptor: PluginDescriptor | None = None,
+) -> int | None:
+    allowed = {"limit", "batch_size"} | _ACQUISITION_PARAMETER_KEYS
     if strategy in _FEEDBACK_SELECTION_STRATEGIES:
         allowed.add("candidate_key")
     if strategy in {"diversity", "hybrid_uncertainty_diversity"}:
         allowed.add("allow_stable_hash_fallback")
     if strategy == "hybrid_uncertainty_diversity":
         allowed.update({"uncertainty_weight", "diversity_weight"})
-    unknown = set(parameters) - allowed
-    if unknown:
-        raise ValidationError(
-            "Unsupported automatic selection parameters: "
-            + ", ".join(sorted(str(key) for key in unknown))
-        )
+
+    producers = parameters.get("signal_producers")
+    if producers is not None:
+        if not isinstance(producers, list) or any(
+            not isinstance(p, str) or not p for p in producers
+        ):
+            raise ValidationError("Selection signal_producers must be a list of plugin keys")
+        for producer_key in producers:
+            producer_desc = signal_producers.get_descriptor(producer_key)
+            producer_props = (producer_desc.parameter_schema or {}).get("properties")
+            if isinstance(producer_props, Mapping):
+                allowed.update(str(key) for key in producer_props)
+
+    allow_additional = False
+    if utility_descriptor is not None:
+        schema = utility_descriptor.parameter_schema or {}
+        props = schema.get("properties")
+        if isinstance(props, Mapping):
+            allowed.update(str(key) for key in props)
+        if schema.get("additionalProperties") is True:
+            allow_additional = True
+
+    if not allow_additional:
+        unknown = set(parameters) - allowed
+        if unknown:
+            raise ValidationError(
+                "Unsupported automatic selection parameters: "
+                + ", ".join(sorted(str(key) for key in unknown))
+            )
+
     if "limit" in parameters and "batch_size" in parameters:
         raise ValidationError("Specify only one of selection limit or batch_size")
-    value = parameters.get("limit", parameters.get("batch_size", eligible_count))
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValidationError("Selection limit must be a positive integer")
+
+    explicit_limit: int | None = None
+    if "limit" in parameters or "batch_size" in parameters:
+        raw_limit = parameters.get("limit", parameters.get("batch_size"))
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit <= 0:
+            raise ValidationError("Selection limit must be a positive integer")
+        explicit_limit = min(raw_limit, eligible_count)
+
     candidate_key = parameters.get("candidate_key")
     if candidate_key is not None and (not isinstance(candidate_key, str) or not candidate_key):
         raise ValidationError("Selection candidate_key must be a non-empty string")
     allow_hash_fallback = parameters.get("allow_stable_hash_fallback")
     if allow_hash_fallback is not None and not isinstance(allow_hash_fallback, bool):
         raise ValidationError("Selection allow_stable_hash_fallback must be a boolean")
-    return min(value, eligible_count)
+
+    budget_mode = parameters.get("budget_mode", "count")
+    if budget_mode not in {"count", "expert_minutes"}:
+        raise ValidationError("Selection budget_mode must be 'count' or 'expert_minutes'")
+
+    return explicit_limit
+
+
+def _selection_limit(parameters: dict, eligible_count: int, strategy: str) -> int:
+    descriptor = (
+        acquisition_utilities.get_descriptor(strategy)
+        if strategy in acquisition_utilities
+        else None
+    )
+    explicit = _validate_selection_parameters(parameters, eligible_count, strategy, descriptor)
+    return eligible_count if explicit is None else explicit
 
 
 def _filter_value_set(eligibility_filter: dict, key: str) -> set[str] | None:
@@ -145,7 +218,6 @@ def _unavailable_selection_item_ids(
     if not submitted_decisions:
         return _current_unavailable_items(db, run, unavailable)
 
-    # Membership lives in JSON; match it in Python for both SQLite and PostgreSQL.
     decisions = (
         db.query(
             models.RoundAnnotationDecision.id,
@@ -175,7 +247,9 @@ def _unavailable_selection_item_ids(
 
 
 def _current_unavailable_items(
-    db: Session, run: models.SelectionRun | models.FeedbackRun, unavailable: set[int],
+    db: Session,
+    run: models.SelectionRun | models.FeedbackRun,
+    unavailable: set[int],
 ) -> set[int]:
     if not unavailable:
         return set()
@@ -219,6 +293,10 @@ def _eligible_selection_items(
             "Unsupported selection eligibility filters: "
             + ", ".join(sorted(str(key) for key in unknown))
         )
+    unit_mode = (run.parameters or {}).get("unit_mode", "item")
+    if unit_mode not in {"item", "group"}:
+        raise ValidationError("Selection unit_mode must be 'item' or 'group'")
+
     include_stable = _filter_value_set(eligibility_filter, "include_stable_keys")
     exclude_stable = _filter_value_set(eligibility_filter, "exclude_stable_keys") or set()
     include_groups = _filter_value_set(eligibility_filter, "include_group_keys")
@@ -228,6 +306,7 @@ def _eligible_selection_items(
 
     split_assignments: dict[str, str] = {}
     protected_splits: set[str] = set()
+    working_splits: set[str] = set()
     if run.split_map_id is not None:
         split_map = _scoped(
             db,
@@ -237,7 +316,9 @@ def _eligible_selection_items(
             "Split map",
         )
         split_assignments = dict(split_map.assignments or {})
-        protected_splits = set(split_map.protected_splits or [])
+        protected_splits = protected_pool_splits(split_map)
+        if isinstance(split_map.pool_policy, Mapping):
+            working_splits = set(split_map.pool_policy.get("working_splits") or [])
         if allowed_splits is not None and allowed_splits & protected_splits:
             raise ValidationError(
                 "Protected splits cannot be requested by an active-learning selection"
@@ -253,12 +334,34 @@ def _eligible_selection_items(
         .all()
     )
     protected_item_ids = protected_dataset_item_ids(db, items, run.task_version_id)
+
+    contaminated_groups: set[str] = set()
+    if unit_mode == "group":
+        for item in items:
+            if item.group_key is None:
+                continue
+            split = split_assignments.get(item.stable_key)
+            if (
+                item.id in unavailable_item_ids
+                or item.id in protected_item_ids
+                or split in protected_splits
+            ):
+                contaminated_groups.add(item.group_key)
+
     eligible: list[models.DatasetItem] = []
     for item in items:
         if item.id in unavailable_item_ids or item.id in protected_item_ids:
             continue
+        if (
+            unit_mode == "group"
+            and item.group_key is not None
+            and item.group_key in contaminated_groups
+        ):
+            continue
         split = split_assignments.get(item.stable_key)
         if split in protected_splits:
+            continue
+        if working_splits and split not in working_splits:
             continue
         if allowed_splits is not None and split not in allowed_splits:
             continue
@@ -272,70 +375,6 @@ def _eligible_selection_items(
             continue
         eligible.append(item)
     return eligible
-
-
-def _finite_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
-
-
-def _candidate_scalar_signal(
-    candidate: models.FeedbackCandidate,
-    signal_key: str,
-    *,
-    allow_candidate_score: bool = False,
-) -> tuple[float, str] | None:
-    for container_name, values in (
-        ("explanation", candidate.explanation),
-        ("output", candidate.output),
-    ):
-        if not isinstance(values, dict) or signal_key not in values:
-            continue
-        value = _finite_float(values[signal_key])
-        if value is None:
-            raise ValidationError(
-                f"Feedback candidate {candidate.id} has an invalid finite numeric "
-                f"{container_name}.{signal_key} signal"
-            )
-        return value, f"{container_name}.{signal_key}"
-    if allow_candidate_score and candidate.score is not None:
-        value = _finite_float(candidate.score)
-        if value is None or not 0.0 <= value <= 1.0:
-            raise ValidationError(
-                f"Feedback candidate {candidate.id} requires a finite confidence score "
-                "in [0, 1] for uncertainty selection"
-            )
-        # Model scores are confidence. Convert before choosing the most
-        # uncertain candidate per item or normalizing hybrid signals.
-        return 1.0 - value, "score"
-    return None
-
-
-def _candidate_embedding(
-    candidate: models.FeedbackCandidate,
-) -> tuple[tuple[float, ...], str] | None:
-    for container_name, values in (
-        ("explanation", candidate.explanation),
-        ("output", candidate.output),
-    ):
-        if not isinstance(values, dict) or "embedding" not in values:
-            continue
-        raw_embedding = values["embedding"]
-        if not isinstance(raw_embedding, list) or not raw_embedding:
-            raise ValidationError(
-                f"Feedback candidate {candidate.id} has an invalid non-empty "
-                f"{container_name}.embedding vector"
-            )
-        embedding = tuple(_finite_float(value) for value in raw_embedding)
-        if any(value is None for value in embedding):
-            raise ValidationError(
-                f"Feedback candidate {candidate.id} has a non-numeric or non-finite "
-                f"{container_name}.embedding vector"
-            )
-        return tuple(float(value) for value in embedding), f"{container_name}.embedding"
-    return None
 
 
 def _feedback_selection_candidates(
@@ -364,67 +403,6 @@ def _feedback_selection_candidates(
     ]
 
 
-def _candidate_groups(
-    candidates: list[models.FeedbackCandidate],
-) -> dict[int, list[models.FeedbackCandidate]]:
-    groups: dict[int, list[models.FeedbackCandidate]] = {}
-    for candidate in candidates:
-        groups.setdefault(candidate.dataset_item_id, []).append(candidate)
-    return groups
-
-
-def _best_scalar_signals(
-    groups: dict[int, list[models.FeedbackCandidate]],
-    signal_key: str,
-    *,
-    allow_candidate_score: bool = False,
-) -> tuple[
-    dict[int, tuple[float, models.FeedbackCandidate, str]],
-    list[int],
-]:
-    best_by_item: dict[int, tuple[float, models.FeedbackCandidate, str]] = {}
-    missing_item_ids: list[int] = []
-    for item_id, item_candidates in groups.items():
-        scored: list[tuple[float, models.FeedbackCandidate, str]] = []
-        for candidate in item_candidates:
-            signal = _candidate_scalar_signal(
-                candidate,
-                signal_key,
-                allow_candidate_score=allow_candidate_score,
-            )
-            if signal is not None:
-                scored.append((signal[0], candidate, signal[1]))
-        if not scored:
-            missing_item_ids.append(item_id)
-            continue
-        best_by_item[item_id] = max(
-            scored,
-            key=lambda value: (value[0], -value[1].id),
-        )
-    return best_by_item, sorted(missing_item_ids)
-
-
-def _best_embeddings(
-    groups: dict[int, list[models.FeedbackCandidate]],
-) -> tuple[
-    dict[int, tuple[tuple[float, ...], models.FeedbackCandidate, str]],
-    list[int],
-]:
-    best_by_item: dict[int, tuple[tuple[float, ...], models.FeedbackCandidate, str]] = {}
-    missing_item_ids: list[int] = []
-    for item_id, item_candidates in groups.items():
-        available: list[tuple[tuple[float, ...], models.FeedbackCandidate, str]] = []
-        for candidate in item_candidates:
-            signal = _candidate_embedding(candidate)
-            if signal is not None:
-                available.append((signal[0], candidate, signal[1]))
-        if not available:
-            missing_item_ids.append(item_id)
-            continue
-        best_by_item[item_id] = min(available, key=lambda value: value[1].id)
-    return best_by_item, sorted(missing_item_ids)
-
-
 def _confidence_fallback_reason(candidate: models.FeedbackCandidate, source: str) -> dict:
     if source != "score":
         return {}
@@ -449,26 +427,6 @@ def _signal_reason(
         "candidate_key": candidate.candidate_key,
         **_confidence_fallback_reason(candidate, source),
     }
-
-
-def _rank_scalar_strategy(
-    *,
-    strategy: str,
-    signal_name: str,
-    signals: dict[int, tuple[float, models.FeedbackCandidate, str]],
-    item_by_id: dict[int, models.DatasetItem],
-) -> list[tuple[models.DatasetItem, float, float, dict]]:
-    ranked = [
-        (
-            item_by_id[item_id],
-            score,
-            1.0,
-            _signal_reason(strategy, signal_name, score, candidate, source),
-        )
-        for item_id, (score, candidate, source) in signals.items()
-    ]
-    ranked.sort(key=lambda value: (-value[1], value[0].stable_key, value[0].id))
-    return ranked
 
 
 def _embedding_distance(
@@ -506,14 +464,17 @@ def _rank_embedding_diversity(
             item_id: _embedding_distance(embedding, centroid)
             for item_id, (embedding, _, _) in remaining.items()
         }
-        if limit > 0 else {}
+        if limit > 0
+        else {}
     )
     ranked: list[tuple[models.DatasetItem, float, float, dict]] = []
     while remaining and len(ranked) < limit:
         item_id = min(
             remaining,
             key=lambda item_id: (
-                -scores[item_id], item_by_id[item_id].stable_key, item_id,
+                -scores[item_id],
+                item_by_id[item_id].stable_key,
+                item_id,
             ),
         )
         item = item_by_id[item_id]
@@ -542,99 +503,12 @@ def _rank_embedding_diversity(
         )
         if len(ranked) >= limit:
             break
-        # A candidate's nearest selected vector can only change when a new
-        # vector is selected. Cache that minimum instead of rescanning the
-        # entire selected prefix on each iteration (O(N * L) distances).
         for remaining_id, (vector, _, _) in remaining.items():
             distance = _embedding_distance(vector, embedding)
             scores[remaining_id] = (
                 min(scores[remaining_id], distance) if len(ranked) > 1 else distance
             )
     return ranked
-
-
-def _stable_hash_score(run: models.SelectionRun, item: models.DatasetItem) -> float:
-    digest = hashlib.sha256(
-        f"{run.seed}\x00{item.stable_key}\x00{item.content_hash}".encode()
-    ).digest()
-    return int.from_bytes(digest, "big") / ((1 << (len(digest) * 8)) - 1)
-
-
-def _rank_stable_hash_diversity(
-    run: models.SelectionRun,
-    eligible: list[models.DatasetItem],
-) -> list[tuple[models.DatasetItem, float, float, dict]]:
-    ranked = [
-        (
-            item,
-            _stable_hash_score(run, item),
-            1.0,
-            {
-                "strategy": "diversity",
-                "selection_basis": "deterministic_rank",
-                "probability_basis": "deterministic_rank",
-                "signal": "stable_hash",
-                "signal_source": "stable_hash_fallback",
-                "fallback_explicitly_enabled": True,
-                "hash_algorithm": "sha256",
-                "hash_input_fields": ["seed", "stable_key", "content_hash"],
-                "seed": run.seed,
-            },
-        )
-        for item in eligible
-    ]
-    ranked.sort(key=lambda value: (-value[1], value[0].stable_key, value[0].id))
-    return ranked
-
-
-def _hybrid_weights(parameters: dict) -> tuple[float, float, dict]:
-    uncertainty = parameters.get("uncertainty_weight", 0.5)
-    diversity = parameters.get("diversity_weight", 0.5)
-    uncertainty_value = _finite_float(uncertainty)
-    diversity_value = _finite_float(diversity)
-    if (
-        uncertainty_value is None
-        or diversity_value is None
-        or uncertainty_value < 0
-        or diversity_value < 0
-        or uncertainty_value + diversity_value <= 0
-    ):
-        raise ValidationError(
-            "Hybrid selection weights must be finite, non-negative numbers with a positive total"
-        )
-    total = uncertainty_value + diversity_value
-    if not math.isfinite(total):
-        raise ValidationError("Hybrid selection weight total must be finite")
-    return (
-        uncertainty_value / total,
-        diversity_value / total,
-        {
-            "uncertainty": uncertainty_value,
-            "diversity": diversity_value,
-            "normalized_uncertainty": uncertainty_value / total,
-            "normalized_diversity": diversity_value / total,
-        },
-    )
-
-
-def _min_max_normalize(values: dict[int, float]) -> tuple[dict[int, float], dict]:
-    minimum = min(values.values())
-    maximum = max(values.values())
-    if maximum == minimum:
-        normalized = {item_id: 1.0 for item_id in values}
-        constant_value = 1.0
-    else:
-        span = maximum - minimum
-        if not math.isfinite(span):
-            raise ValidationError("Hybrid selection signal range is too large to normalize safely")
-        normalized = {item_id: (value - minimum) / span for item_id, value in values.items()}
-        constant_value = None
-    return normalized, {
-        "method": "min_max",
-        "minimum": minimum,
-        "maximum": maximum,
-        "constant_result": constant_value,
-    }
 
 
 def _embedding_centroid_scores(
@@ -646,132 +520,65 @@ def _embedding_centroid_scores(
         for axis in range(dimension)
     )
     return (
-        {item_id: _embedding_distance(value[0], centroid) for item_id, value in embeddings.items()},
+        {
+            item_id: _embedding_distance(value[0], centroid)
+            for item_id, value in embeddings.items()
+        },
         dimension,
     )
 
 
-def _rank_hybrid_strategy(
-    run: models.SelectionRun,
-    eligible: list[models.DatasetItem],
-    candidates: list[models.FeedbackCandidate],
-    parameters: dict,
-) -> list[tuple[models.DatasetItem, float, float, dict]]:
-    if not candidates:
-        raise ValidationError(
-            "Hybrid uncertainty-diversity selection requires eligible feedback candidates"
-        )
-    groups = _candidate_groups(candidates)
-    uncertainty, missing_uncertainty = _best_scalar_signals(
-        groups,
-        "uncertainty",
-        allow_candidate_score=True,
-    )
-    if missing_uncertainty:
-        raise ValidationError(
-            "Hybrid selection requires an uncertainty signal for every candidate-covered "
-            "item; missing dataset item IDs: "
-            + ", ".join(str(item_id) for item_id in missing_uncertainty[:5])
-        )
+def _augment_candidates_with_producers(
+    context: UtilityContext,
+    producer_keys: list[str],
+) -> list[models.FeedbackCandidate]:
+    if not producer_keys:
+        return list(context.candidates)
+    produced_by_item: dict[int, dict[str, Any]] = {}
+    for producer_key in producer_keys:
+        plugin = signal_producers.get(producer_key)
+        signals = plugin.produce(context)
+        for item_id, item_signals in signals.items():
+            produced_by_item.setdefault(item_id, {}).update(item_signals)
 
-    diversity, missing_diversity = _best_scalar_signals(
-        groups,
-        "diversity_score",
-    )
-    diversity_scores: dict[int, float]
-    diversity_details: dict[int, dict]
-    if not missing_diversity:
-        diversity_scores = {item_id: value[0] for item_id, value in diversity.items()}
-        diversity_details = {
-            item_id: {
-                "signal": "diversity_score",
-                "signal_source": source,
-                "feedback_candidate_id": candidate.id,
-                "candidate_key": candidate.candidate_key,
-            }
-            for item_id, (_, candidate, source) in diversity.items()
-        }
-    else:
-        embeddings, missing_embeddings = _best_embeddings(groups)
-        if not missing_embeddings:
-            diversity_scores, dimension = _embedding_centroid_scores(embeddings)
-            diversity_details = {
-                item_id: {
-                    "signal": "embedding_centroid_distance",
-                    "signal_source": source,
-                    "feedback_candidate_id": candidate.id,
-                    "candidate_key": candidate.candidate_key,
-                    "embedding_dimension": dimension,
-                    "distance_metric": "euclidean",
-                }
-                for item_id, (_, candidate, source) in embeddings.items()
-            }
-        elif parameters.get("allow_stable_hash_fallback") is True:
-            item_by_id = {item.id: item for item in eligible}
-            diversity_scores = {
-                item_id: _stable_hash_score(run, item_by_id[item_id]) for item_id in groups
-            }
-            diversity_details = {
-                item_id: {
-                    "signal": "stable_hash",
-                    "signal_source": "stable_hash_fallback",
-                    "fallback_explicitly_enabled": True,
-                    "hash_algorithm": "sha256",
-                    "hash_input_fields": ["seed", "stable_key", "content_hash"],
-                    "seed": run.seed,
-                }
-                for item_id in groups
-            }
+    existing_by_item: dict[int, list[models.FeedbackCandidate]] = {}
+    augmented: list[models.FeedbackCandidate] = []
+    for cand in context.candidates:
+        extra = produced_by_item.get(cand.dataset_item_id)
+        if extra:
+            merged = models.FeedbackCandidate(
+                id=cand.id,
+                project_id=cand.project_id,
+                feedback_set_version_id=cand.feedback_set_version_id,
+                dataset_item_id=cand.dataset_item_id,
+                candidate_key=cand.candidate_key,
+                output=cand.output,
+                score=cand.score,
+                explanation={**(cand.explanation or {}), **extra},
+                content_hash=cand.content_hash,
+            )
+            augmented.append(merged)
+            existing_by_item.setdefault(cand.dataset_item_id, []).append(merged)
         else:
-            raise ValidationError(
-                "Hybrid selection requires diversity_score or same-dimension embedding "
-                "signals for every candidate-covered item; enable "
-                "allow_stable_hash_fallback explicitly to use the hash fallback"
-            )
+            augmented.append(cand)
+            existing_by_item.setdefault(cand.dataset_item_id, []).append(cand)
 
-    uncertainty_scores = {item_id: value[0] for item_id, value in uncertainty.items()}
-    normalized_uncertainty, uncertainty_normalization = _min_max_normalize(uncertainty_scores)
-    normalized_diversity, diversity_normalization = _min_max_normalize(diversity_scores)
-    uncertainty_weight, diversity_weight, weights = _hybrid_weights(parameters)
-    item_by_id = {item.id: item for item in eligible}
-    ranked: list[tuple[models.DatasetItem, float, float, dict]] = []
-    for item_id, uncertainty_value in uncertainty.items():
-        uncertainty_score, candidate, source = uncertainty_value
-        combined = (
-            uncertainty_weight * normalized_uncertainty[item_id]
-            + diversity_weight * normalized_diversity[item_id]
-        )
-        ranked.append(
-            (
-                item_by_id[item_id],
-                combined,
-                1.0,
-                {
-                    "strategy": "hybrid_uncertainty_diversity",
-                    "selection_basis": "deterministic_rank",
-                    "probability_basis": "deterministic_rank",
-                    "score_formula": "weighted_min_max_normalized_sum",
-                    "weights": weights,
-                    "uncertainty": {
-                        "raw_score": uncertainty_score,
-                        "normalized_score": normalized_uncertainty[item_id],
-                        "signal_source": source,
-                        "feedback_candidate_id": candidate.id,
-                        "candidate_key": candidate.candidate_key,
-                        "normalization": uncertainty_normalization,
-                        **_confidence_fallback_reason(candidate, source),
-                    },
-                    "diversity": {
-                        "raw_score": diversity_scores[item_id],
-                        "normalized_score": normalized_diversity[item_id],
-                        "normalization": diversity_normalization,
-                        **diversity_details[item_id],
-                    },
-                },
+    for item in context.eligible_items:
+        if item.id not in existing_by_item and item.id in produced_by_item:
+            augmented.append(
+                models.FeedbackCandidate(
+                    id=0,
+                    project_id=context.run.project_id,
+                    feedback_set_version_id=0,
+                    dataset_item_id=item.id,
+                    candidate_key="produced",
+                    output={},
+                    score=None,
+                    explanation=dict(produced_by_item[item.id]),
+                    content_hash="",
+                )
             )
-        )
-    ranked.sort(key=lambda value: (-value[1], value[0].stable_key, value[0].id))
-    return ranked
+    return augmented
 
 
 def _materialized_selection_items(
@@ -780,12 +587,15 @@ def _materialized_selection_items(
     *,
     eligible: list[models.DatasetItem] | None = None,
 ) -> list[schemas.SelectionItem]:
-    if run.strategy not in _AUTOMATIC_SELECTION_STRATEGIES:
-        supported = ", ".join(sorted(_AUTOMATIC_SELECTION_STRATEGIES))
+    if run.strategy not in acquisition_utilities:
+        supported = ", ".join(acquisition_utilities.keys())
         raise ValidationError(
             f"Automatic selection does not yet support {run.strategy!r}; "
             f"supported strategies: {supported}"
         )
+    mode = operating_modes.get(run.operating_mode or "rapid_exploration")
+    utility_plugin = acquisition_utilities.get(run.strategy)
+
     if eligible is None:
         eligible = _eligible_selection_items(db, run)
     if not eligible:
@@ -793,150 +603,165 @@ def _materialized_selection_items(
             "No eligible dataset items remain after excluding submitted annotations, "
             "open-round items, protected splits, and eligibility filtering"
         )
-    parameters = run.parameters or {}
-    limit = _selection_limit(parameters, len(eligible), run.strategy)
 
-    ranked: list[tuple[models.DatasetItem, float | None, float | None, dict]]
-    if run.strategy == "all":
-        ranked = [
-            (
-                item,
-                None,
-                1.0,
-                {
-                    "strategy": "all",
-                    "selection_basis": "stable_key_order",
-                    "probability_basis": "deterministic_inclusion",
-                    "eligible_count": len(eligible),
-                    "selection_limit": limit,
-                },
-            )
-            for item in eligible
-        ]
-    elif run.strategy == "random":
-        ranked_random = sorted(
-            eligible,
-            key=lambda item: (
-                hashlib.sha256(
-                    f"{run.seed}\x00{item.stable_key}\x00{item.content_hash}".encode()
-                ).hexdigest(),
-                item.stable_key,
-                item.id,
-            ),
-        )
-        ranked = [
-            (
-                item,
-                None,
-                limit / len(eligible),
-                {
-                    "strategy": "random",
-                    "selection_basis": "seeded_sha256_order",
-                    "probability_basis": "uniform_without_replacement",
-                    "eligible_count": len(eligible),
-                    "selection_limit": limit,
-                    "hash_algorithm": "sha256",
-                    "hash_input_fields": ["seed", "stable_key", "content_hash"],
-                    "seed": run.seed,
-                },
-            )
-            for item in ranked_random
-        ]
-    else:
-        allow_hash_fallback = parameters.get("allow_stable_hash_fallback") is True
-        if run.feedback_set_version_id is None and not (
-            run.strategy == "diversity" and allow_hash_fallback
+    parameters = dict(run.parameters or {})
+    explicit_limit = _validate_selection_parameters(
+        parameters,
+        len(eligible),
+        run.strategy,
+        utility_plugin.descriptor,
+    )
+
+    unit_mode = parameters.get("unit_mode", "item")
+    sampling_law_key = parameters.get("sampling_law", mode.default_sampling_law)
+    if not isinstance(sampling_law_key, str) or not sampling_law_key:
+        raise ValidationError("Selection sampling_law must be a non-empty string")
+    law_plugin = sampling_laws.get(sampling_law_key)
+    epsilon_floor = parameters.get("epsilon_floor", mode.default_epsilon_floor)
+    if mode.require_positive_propensity:
+        if (
+            sampling_law_key == "deterministic_top_k"
+            or not law_plugin.descriptor.certified_propensity
         ):
-            if run.strategy == "diversity":
-                raise ValidationError(
-                    "Diversity selection requires a pinned feedback_set_version_id; "
-                    "enable allow_stable_hash_fallback explicitly to use the hash fallback"
-                )
             raise ValidationError(
-                f"{run.strategy} selection requires a pinned feedback_set_version_id"
+                f"Operating mode {mode.key!r} requires a certified positive-propensity "
+                f"sampling law, got {sampling_law_key!r}"
             )
-        candidates = _feedback_selection_candidates(db, run, eligible)
-        item_by_id = {item.id: item for item in eligible}
-        groups = _candidate_groups(candidates)
-        if run.feedback_set_version_id is not None and set(item_by_id) - set(groups):
-            raise ValidationError("Feedback selection requires predictions for every eligible item")
-        if run.strategy in {"uncertainty", "disagreement", "error_based"}:
-            signal_name = {
-                "uncertainty": "uncertainty",
-                "disagreement": "disagreement_score",
-                "error_based": "error_score",
-            }[run.strategy]
-            signals, missing_item_ids = _best_scalar_signals(
-                groups,
-                signal_name,
-                allow_candidate_score=run.strategy == "uncertainty",
+        if epsilon_floor is None or float(epsilon_floor) <= 0.0:
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires a positive epsilon_floor > 0"
             )
-            if not signals:
-                raise ValidationError(
-                    f"No eligible feedback candidates provide a finite {signal_name} signal"
-                )
-            if missing_item_ids:
-                raise ValidationError(
-                    f"{run.strategy} selection requires {signal_name} for every "
-                    "candidate-covered item; missing dataset item IDs: "
-                    + ", ".join(str(item_id) for item_id in missing_item_ids[:5])
-                )
-            ranked = _rank_scalar_strategy(
-                strategy=run.strategy,
-                signal_name=signal_name,
-                signals=signals,
-                item_by_id=item_by_id,
-            )
-        elif run.strategy == "diversity":
-            diversity, missing_diversity = _best_scalar_signals(
-                groups,
-                "diversity_score",
-            )
-            if groups and not missing_diversity:
-                ranked = _rank_scalar_strategy(
-                    strategy="diversity",
-                    signal_name="diversity_score",
-                    signals=diversity,
-                    item_by_id=item_by_id,
-                )
-            else:
-                embeddings, missing_embeddings = _best_embeddings(groups)
-                if groups and not missing_embeddings:
-                    ranked = _rank_embedding_diversity(
-                        embeddings,
-                        item_by_id,
-                        limit,
-                    )
-                elif allow_hash_fallback:
-                    ranked = _rank_stable_hash_diversity(run, eligible)
-                else:
-                    raise ValidationError(
-                        "Diversity selection requires diversity_score or same-dimension "
-                        "embedding signals for every candidate-covered item; enable "
-                        "allow_stable_hash_fallback explicitly to use the hash fallback"
-                    )
-        else:
-            ranked = _rank_hybrid_strategy(
-                run,
-                eligible,
-                candidates,
-                parameters,
-            )
-        limit = min(limit, len(ranked))
 
-    return [
-        schemas.SelectionItem(
-            dataset_item_id=item.id,
-            rank=rank,
-            score=score,
-            probability=probability,
-            reason=reason,
+    budget_mode = parameters.get("budget_mode", "count")
+    is_legacy_rapid = (
+        mode.key == "rapid_exploration"
+        and run.strategy in _AUTOMATIC_SELECTION_STRATEGIES
+        and unit_mode == "item"
+        and sampling_law_key == "deterministic_top_k"
+        and budget_mode == "count"
+        and not (_ACQUISITION_PARAMETER_KEYS & set(parameters))
+    )
+
+    resolved_item_limit = len(eligible) if explicit_limit is None else explicit_limit
+    candidates = _feedback_selection_candidates(db, run, eligible)
+    context_params: dict[str, Any] = {
+        **parameters,
+        "_resolved_limit": resolved_item_limit,
+        "_diversity_greedy_limit": (
+            resolved_item_limit if is_legacy_rapid else len(eligible)
+        ),
+    }
+    initial_context = UtilityContext(
+        db=db,
+        run=run,
+        eligible_items=eligible,
+        candidates=candidates,
+        parameters=context_params,
+    )
+    producer_keys = parameters.get("signal_producers") or []
+    if producer_keys:
+        candidates = _augment_candidates_with_producers(initial_context, producer_keys)
+        context = UtilityContext(
+            db=db,
+            run=run,
+            eligible_items=eligible,
+            candidates=candidates,
+            parameters=context_params,
         )
-        for rank, (item, score, probability, reason) in enumerate(
-            ranked[:limit],
-            start=1,
+    else:
+        context = initial_context
+
+    scored_items = utility_plugin.score(context)
+    scored_units = aggregate_scored_units(
+        scored_items,
+        unit_mode=unit_mode,
+        stratum_field=parameters.get("stratum_field"),
+        parameters=parameters,
+    )
+
+    if budget_mode == "expert_minutes":
+        budget = SamplingBudget(
+            budget_mode="expert_minutes",
+            max_units=explicit_limit,
+            max_expert_minutes=parameters.get("max_expert_minutes"),
         )
-    ]
+    else:
+        if explicit_limit is not None:
+            max_units: int | None = min(explicit_limit, len(scored_units))
+        elif (
+            parameters.get("stratum_quotas") is not None
+            and sampling_law_key == "stratified_propensity"
+        ):
+            max_units = None
+        else:
+            max_units = len(scored_units)
+        budget = SamplingBudget(budget_mode="count", max_units=max_units)
+
+    sampled_units = law_plugin.sample(
+        scored_units,
+        budget=budget,
+        seed=run.seed,
+        epsilon_floor=epsilon_floor,
+        parameters=parameters,
+    )
+
+    if is_legacy_rapid:
+        return [
+            schemas.SelectionItem(
+                dataset_item_id=sampled.unit.dataset_item_ids[0],
+                rank=sampled.rank,
+                score=None if run.strategy in {"all", "random"} else sampled.unit.utility,
+                probability=sampled.inclusion_probability,
+                reason=dict(sampled.unit.reason),
+            )
+            for sampled in sampled_units
+        ]
+
+    materialized: list[schemas.SelectionItem] = []
+    item_rank = 0
+    for sampled in sampled_units:
+        for item_id in sampled.unit.dataset_item_ids:
+            item_rank += 1
+            reason: dict[str, Any] = {
+                **sampled.unit.reason,
+                "operating_mode": mode.key,
+                "sampling_law": sampling_law_key,
+            }
+            if sampled.ipw_weight is not None:
+                reason["ipw_weight"] = sampled.ipw_weight
+                reason["probability_basis"] = sampling_law_key
+            if epsilon_floor is not None:
+                reason["epsilon_floor"] = float(epsilon_floor)
+            if unit_mode == "group":
+                reason["unit_mode"] = "group"
+                reason["unit_key"] = sampled.unit.unit_key
+                reason["unit_rank"] = sampled.rank
+                reason["group_item_ids"] = list(sampled.unit.dataset_item_ids)
+                reason["predicted_minutes"] = sampled.unit.predicted_minutes
+            elif budget_mode == "expert_minutes":
+                reason["budget_mode"] = "expert_minutes"
+                reason["predicted_minutes"] = sampled.unit.predicted_minutes
+            if sampled.unit.stratum is not None:
+                reason["stratum"] = sampled.unit.stratum
+            for meta_key, meta_val in sampled.sampling_metadata.items():
+                reason.setdefault(meta_key, meta_val)
+
+            omit_score = (
+                run.strategy in {"all", "random"}
+                and unit_mode == "item"
+                and sampling_law_key == "deterministic_top_k"
+                and budget_mode == "count"
+            )
+            materialized.append(
+                schemas.SelectionItem(
+                    dataset_item_id=item_id,
+                    rank=item_rank,
+                    score=None if omit_score else sampled.unit.utility,
+                    probability=sampled.inclusion_probability,
+                    reason=reason,
+                )
+            )
+    return materialized
 
 
 def _selection_input_hash(run: models.SelectionRun) -> str:
@@ -949,6 +774,7 @@ def _selection_input_hash(run: models.SelectionRun) -> str:
             "task_version_id",
             "feedback_set_version_id",
             "split_map_id",
+            "operating_mode",
             "strategy",
             "parameters",
             "eligibility_filter",
@@ -972,8 +798,6 @@ def materialize_selection_run(
         project_id,
         "Selection run",
     )
-    # Ranking is read-only and can be expensive. Defer mutation locks until
-    # publication, then reject a stale result instead of reranking under locks.
     input_hash = _selection_input_hash(run)
     eligible_ids: set[int] | None = None
     items: list[schemas.SelectionItem] | None = None
@@ -1050,11 +874,16 @@ def create_selection_set(
 
     protected_ids = protected_dataset_item_ids(db, selected_items, run.task_version_id)
     leaked = {item.stable_key for item in selected_items if item.id in protected_ids}
+    split_map: models.SplitMap | None = None
     split_assignments: dict[str, str] = {}
+    protected_splits: set[str] = set()
+    working_splits: set[str] = set()
     if run.split_map_id is not None:
         split_map = _scoped(db, models.SplitMap, run.split_map_id, data.project_id, "Split map")
         split_assignments = dict(split_map.assignments or {})
-        protected_splits = set(split_map.protected_splits)
+        protected_splits = protected_pool_splits(split_map)
+        if isinstance(split_map.pool_policy, Mapping):
+            working_splits = set(split_map.pool_policy.get("working_splits") or [])
         protected_keys = {
             key for key, split in split_assignments.items() if split in protected_splits
         }
@@ -1067,6 +896,57 @@ def create_selection_set(
             + ", ".join(sorted(leaked)[:5])
         )
 
+    mode = operating_modes.get(run.operating_mode or "rapid_exploration")
+    if mode.require_pool_governance:
+        assigned_splits = set(split_assignments.values())
+        if (
+            split_map is None
+            or not protected_splits
+            or (assigned_splits and not (assigned_splits & protected_splits))
+        ):
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires SplitMap pool governance with "
+                "non-empty check_splits, reserve_splits, or protected_splits"
+            )
+
+    params = run.parameters or {}
+    if mode.require_positive_propensity:
+        sampling_law_key = params.get("sampling_law", mode.default_sampling_law)
+        if not isinstance(sampling_law_key, str) or not sampling_law_key:
+            raise ValidationError("Selection sampling_law must be a non-empty string")
+        law = sampling_laws.get(sampling_law_key)
+        if sampling_law_key == "deterministic_top_k" or not law.descriptor.certified_propensity:
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires a certified positive-propensity "
+                f"sampling law, got {sampling_law_key!r}"
+            )
+        raw_eps = params.get("epsilon_floor", mode.default_epsilon_floor)
+        if (
+            raw_eps is None
+            or isinstance(raw_eps, bool)
+            or not isinstance(raw_eps, int | float)
+            or not math.isfinite(float(raw_eps))
+            or float(raw_eps) <= 0.0
+            or float(raw_eps) > 1.0
+        ):
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires a positive epsilon_floor in (0, 1]"
+            )
+        eps_floor = float(raw_eps)
+        invalid_probs = [
+            item.dataset_item_id
+            for item in data.items
+            if item.probability is None
+            or not math.isfinite(float(item.probability))
+            or float(item.probability) + 1e-12 < eps_floor
+            or float(item.probability) > 1.0 + 1e-12
+        ]
+        if invalid_probs:
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires every selection item probability "
+                f"in [{eps_floor}, 1.0]"
+            )
+
     reserved_ids = _unavailable_selection_item_ids(db, run, include_submitted=False)
     reserved_keys = sorted(item.stable_key for item in selected_items if item.id in reserved_ids)
     if reserved_keys:
@@ -1074,6 +954,38 @@ def create_selection_set(
             "Items currently reserved in open annotation rounds cannot be selected: "
             + ", ".join(reserved_keys[:5])
         )
+
+    selected_groups: set[str] = set()
+    group_peers: list[models.DatasetItem] = []
+    if params.get("unit_mode") == "group":
+        selected_groups = {item.group_key for item in selected_items if item.group_key is not None}
+        if selected_groups:
+            group_peers = (
+                db.query(models.DatasetItem)
+                .filter(
+                    models.DatasetItem.project_id == data.project_id,
+                    models.DatasetItem.dataset_version_id == run.dataset_version_id,
+                    models.DatasetItem.group_key.in_(sorted(selected_groups)),
+                )
+                .all()
+            )
+            peer_protected_ids = protected_dataset_item_ids(db, group_peers, run.task_version_id)
+            unavailable_all = _unavailable_selection_item_ids(db, run, include_submitted=True)
+            tainted_groups = {
+                peer.group_key
+                for peer in group_peers
+                if peer.group_key is not None
+                and (
+                    peer.id in peer_protected_ids
+                    or peer.id in unavailable_all
+                    or split_assignments.get(peer.stable_key) in protected_splits
+                )
+            }
+            if tainted_groups:
+                raise ValidationError(
+                    "Contaminated group keys cannot enter group-mode active-learning selection: "
+                    + ", ".join(sorted(tainted_groups)[:5])
+                )
 
     eligibility_filter = run.eligibility_filter or {}
     allowed_filter_keys = {
@@ -1094,15 +1006,16 @@ def create_selection_set(
     include_groups = _filter_value_set(eligibility_filter, "include_group_keys")
     exclude_groups = _filter_value_set(eligibility_filter, "exclude_group_keys") or set()
     allowed_splits = _filter_value_set(eligibility_filter, "splits")
-    if allowed_splits is not None and run.split_map_id is not None:
-        split_map = _scoped(db, models.SplitMap, run.split_map_id, data.project_id, "Split map")
-        if allowed_splits & set(split_map.protected_splits or []):
-            raise ValidationError(
-                "Protected splits cannot be requested by an active-learning selection"
-            )
+    if allowed_splits is not None and (allowed_splits & protected_splits):
+        raise ValidationError(
+            "Protected splits cannot be requested by an active-learning selection"
+        )
     ineligible_keys: list[str] = []
     for item in selected_items:
         split = split_assignments.get(item.stable_key)
+        if working_splits and split not in working_splits:
+            ineligible_keys.append(item.stable_key)
+            continue
         if allowed_splits is not None and split not in allowed_splits:
             ineligible_keys.append(item.stable_key)
             continue
@@ -1123,6 +1036,33 @@ def create_selection_set(
             "Selected items violate the selection run eligibility filter: "
             + ", ".join(sorted(ineligible_keys)[:5])
         )
+
+    if params.get("unit_mode") == "group" and selected_groups:
+        selected_id_set = set(item_ids)
+        missing_group_peers: list[str] = []
+        for peer in group_peers:
+            if peer.id in selected_id_set:
+                continue
+            peer_split = split_assignments.get(peer.stable_key)
+            if working_splits and peer_split not in working_splits:
+                continue
+            if allowed_splits is not None and peer_split not in allowed_splits:
+                continue
+            if include_stable is not None and peer.stable_key not in include_stable:
+                continue
+            if peer.stable_key in exclude_stable:
+                continue
+            if include_groups is not None and peer.group_key not in include_groups:
+                continue
+            if peer.group_key is not None and peer.group_key in exclude_groups:
+                continue
+            missing_group_peers.append(peer.stable_key)
+        if missing_group_peers:
+            raise ValidationError(
+                "Group-mode selection must include all eligible items for each selected "
+                "group; missing: "
+                + ", ".join(sorted(missing_group_peers)[:5])
+            )
 
     payloads = [item.model_dump() for item in sorted(data.items, key=lambda value: value.rank)]
     selection_set = models.SelectionSetVersion(

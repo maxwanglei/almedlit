@@ -35,6 +35,7 @@ interface OverviewScreenProps {
   onOpenModels?: () => void;
   onImport?: () => void;
   onOpenInference?: () => void;
+  onOpenLearning?: () => void;
   onCreateTraining?: () => void;
   currentUserId?: number | null;
   onContinueAnnotation?: (roundId: number) => void;
@@ -93,9 +94,9 @@ const ROADMAP_CAPABILITIES = [
   {
     id: "active-learning",
     title: "Active learning",
-    status: "planned",
+    status: "foundation",
     description:
-      "Strategy execution, pool management, and stopping criteria will close the annotation-to-model loop.",
+      "Descriptor-driven operating modes, 3-pool governance, and honest IPW error certificates close the annotation-to-model loop.",
     milestones: [
       "Uncertainty, committee, diversity, and hybrid ranking",
       "Document-, sentence-, and span-level selection",
@@ -262,6 +263,7 @@ export default function OverviewScreen({
   onOpenModels,
   onImport,
   onOpenInference,
+  onOpenLearning,
   onCreateTraining,
   currentUserId = null,
   onContinueAnnotation,
@@ -395,6 +397,11 @@ export default function OverviewScreen({
             readiness={`${sourceCount} source ${sourceCount === 1 ? "dataset" : "datasets"} · ${compatibleModelCount} compatible TF-IDF ${compatibleModelCount === 1 ? "model" : "models"}`}
             description={!onOpenInference ? "Your role does not have access to predictions." : !sourceCount ? "Import a source dataset, then choose a saved model for predictions." : !compatibleModelCount ? "A saved TF-IDF classification model with a checkpoint is needed." : "Apply a saved model, export predictions, or review selected results."}
             action={onOpenInference ? { href: `/projects/${projectId}/inference`, label: sourceCount && compatibleModelCount ? "Run predictions" : "Set up predictions", onNavigate: onOpenInference } : undefined} /> : null}
+          {effectiveModules.has("learning") && workspaceCapabilities.has("active_learning") ? <WorkflowCard title="Active learning"
+            icon={Radar}
+            readiness={data.cycles.length ? `${formatCount(data.cycles.length, "learning cycle")} · ${formatCount(data.splitMaps.length, "governed split")}` : sourceCount ? `${formatCount(sourceCount, "source dataset")} ready for acquisition` : "Descriptor-driven console ready"}
+            description={!onOpenLearning ? "Your role does not have access to active learning." : "Launch propensity-governed selections, inspect 3-pool holdout budgets, and evaluate honest error certificates."}
+            action={onOpenLearning ? { href: `/projects/${projectId}/learning`, label: "Open active learning", onNavigate: onOpenLearning } : undefined} /> : null}
         </div>
         {effectiveModules.has("data") ? <p><PlatformRouteLink href={`/projects/${projectId}/data?tab=source`} onNavigate={onOpenData}>View source datasets and imports</PlatformRouteLink></p> : null}
       </PlatformSection>

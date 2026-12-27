@@ -343,6 +343,8 @@ function TaskForm({
           <option value="ranking">Ranking</option>
           <option value="generation">Generation</option>
           <option value="instruction_tuning">Instruction tuning</option>
+          <option value="structured_record">Structured record</option>
+          <option value="concept_linking">Concept linking</option>
         </NativeSelect>
       </label>
       <label><span>Description</span><NativeTextarea rows={3} value={description} onChange={(event) => setDescription(event.target.value)} /></label>

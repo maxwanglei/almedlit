@@ -14,6 +14,7 @@ from al_medlit.core.storage import ObjectStorage
 from al_medlit.model_artifacts import quota as artifact_quota
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
+from al_medlit.workflow.acquisition.pool_governance import protected_pool_splits
 
 from .common import (
     _canonical_hash,
@@ -545,7 +546,7 @@ def list_split_maps(
         full_counts: dict[str, int] = {}
         for split_name in split_map.assignments.values():
             full_counts[split_name] = full_counts.get(split_name, 0) + 1
-        protected_splits = set(split_map.protected_splits)
+        protected_splits = protected_pool_splits(split_map)
         protected_keys = protected_by_version.get(split_map.dataset_version_id, set())
         filtered_assignments = {
             key: split_name

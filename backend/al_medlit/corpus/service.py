@@ -63,7 +63,11 @@ def create_document(
     structure_version = _build_structure_version(
         db,
         doc,
-        source_metadata=structure_source_metadata,
+        source_metadata=(
+            structure_source_metadata
+            if structure_source_metadata is not None
+            else _structure_source_metadata(doc)
+        ),
     )
     doc.active_structure_version = structure_version
     if commit:
@@ -261,6 +265,23 @@ def get_document_structure(
     )
     paragraph_ids = {sentence.paragraph_id for sentence in sentences}
     section_ids = {sentence.section_id for sentence in sentences}
+    if sentence_start == 0:
+        sentenceless_section_ids = [
+            section_id
+            for (section_id,) in (
+                db.query(DocumentSection.id)
+                .filter(
+                    DocumentSection.structure_version_id == structure_version.id,
+                    ~DocumentSection.id.in_(
+                        db.query(DocumentSentence.section_id).filter(
+                            DocumentSentence.structure_version_id == structure_version.id
+                        )
+                    ),
+                )
+                .all()
+            )
+        ]
+        section_ids.update(sentenceless_section_ids)
     paragraphs = (
         db.query(DocumentParagraph)
         .filter(DocumentParagraph.id.in_(paragraph_ids))

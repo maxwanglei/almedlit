@@ -10,6 +10,8 @@ const TASK_KIND_LABELS: Record<TaskKind, string> = {
   ranking: "Ranking",
   generation: "Generation",
   instruction_tuning: "Instruction tuning",
+  structured_record: "Structured record",
+  concept_linking: "Concept linking",
 };
 
 export function formatTaskKind(kind: TaskKind, preset?: unknown): string {

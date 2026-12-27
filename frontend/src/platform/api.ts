@@ -9,8 +9,12 @@ import type { Project, WorkspaceRole } from "@/types/api";
 import type { TrainingLaunchDraft } from "./TrainingScreen";
 import { createPaperEntityTaskVersionPayload } from "./paperTaskContracts";
 import type {
+  AcquisitionDescriptors,
   AnnotationRound,
   AnnotationDecision,
+  AssistancePolicy,
+  CertificateEvaluatePayload,
+  CertificateEvaluation,
   Dataset,
   DatasetItem,
   DatasetVersion,
@@ -28,10 +32,14 @@ import type {
   ProjectModule,
   ProjectModules,
   RegisteredModel,
+  ReviewOrigin,
   RoundWorkContext,
   RoundWorkItemIdentity,
   RoundWorkRound,
   RoundSubmission,
+  SelectionRun,
+  SelectionRunCreatePayload,
+  SelectionSet,
   SplitMap,
   StoragePolicy,
   TaskDefinition,
@@ -55,6 +63,7 @@ export type PlatformLoadScope =
   | "data"
   | "tasks"
   | "rounds"
+  | "learning"
   | "quality"
   | "activity"
   | "settings"
@@ -167,6 +176,20 @@ function collectionPlan(
       add("cycles", "splitMaps", "feedbackRuns", "feedbackSets");
     }
     if (enabled.has("learning") && enabled.has("models")) {
+      add("models", "modelVersions");
+    }
+    return plan;
+  }
+
+  if (scope === "learning" && enabled.has("learning")) {
+    if (enabled.has("data")) {
+      add("tasks", "taskVersions", "datasets", "datasetVersions", "splitMaps");
+    }
+    if (enabled.has("annotate")) {
+      add("rounds", "members");
+    }
+    add("cycles", "feedbackRuns", "feedbackSets");
+    if (enabled.has("models")) {
       add("models", "modelVersions");
     }
     return plan;
@@ -1279,6 +1302,93 @@ export async function createRound(
   );
 }
 
+export function getAcquisitionDescriptors(): Promise<AcquisitionDescriptors> {
+  return request<AcquisitionDescriptors>("/acquisition/descriptors");
+}
+
+export function listSelectionRuns(projectId: number): Promise<SelectionRun[]> {
+  return request<SelectionRun[]>(`/selection-runs?${projectQuery(projectId)}`);
+}
+
+export function createSelectionRun(
+  payload: SelectionRunCreatePayload,
+): Promise<SelectionRun> {
+  return post<SelectionRun>("/selection-runs", {
+    project_id: payload.project_id,
+    dataset_version_id: payload.dataset_version_id,
+    task_version_id: payload.task_version_id,
+    cycle_id: payload.cycle_id ?? null,
+    feedback_set_version_id: payload.feedback_set_version_id ?? null,
+    split_map_id: payload.split_map_id ?? null,
+    operating_mode: payload.operating_mode ?? "rapid_exploration",
+    strategy: payload.strategy,
+    parameters: payload.parameters ?? {},
+    eligibility_filter: payload.eligibility_filter ?? {},
+    ...(payload.seed !== undefined ? { seed: payload.seed } : {}),
+  });
+}
+
+export function materializeSelectionRun(
+  projectId: number,
+  selectionRunId: number,
+): Promise<SelectionSet> {
+  return post<SelectionSet>(
+    `/projects/${projectId}/selection-runs/${selectionRunId}/materialize`,
+    {},
+  );
+}
+
+export async function createRoundFromSelectionSet(
+  projectId: number,
+  payload: {
+    name: string;
+    datasetVersionId: number;
+    taskVersionId: number;
+    selectionSetVersionId: number;
+    cycleId?: number | null;
+    feedbackSetVersionId?: number | null;
+    assistancePolicy: AssistancePolicy;
+    annotatorUserIds?: number[];
+    openToAllAnnotators?: boolean;
+    reason?: string | null;
+    requestKey?: string;
+  },
+): Promise<AnnotationRound> {
+  const annotatorIds = payload.annotatorUserIds ?? [];
+  const openToAll = payload.openToAllAnnotators ?? annotatorIds.length === 0;
+  const round = await post<AnnotationRound>("/rounds", {
+    ...(payload.requestKey ? { request_key: payload.requestKey } : {}),
+    project_id: projectId,
+    name: payload.name.trim(),
+    dataset_version_id: payload.datasetVersionId,
+    task_version_id: payload.taskVersionId,
+    cycle_id: payload.cycleId ?? null,
+    guideline_revision_id: null,
+    selection_set_version_id: payload.selectionSetVersionId,
+    feedback_set_version_id: payload.feedbackSetVersionId ?? null,
+    assistance_policy: payload.assistancePolicy,
+    reannotation_mode: "targeted_subset",
+    annotator_user_ids: openToAll ? [] : annotatorIds,
+    open_to_all_annotators: openToAll,
+    reason: payload.reason?.trim() || null,
+  });
+  if (round.status === "open") return round;
+  return post<AnnotationRound>(
+    `/rounds/${round.id}/transition?${projectQuery(projectId)}`,
+    { status: "open" },
+  );
+}
+
+export function evaluateProjectCertificates(
+  projectId: number,
+  payload: CertificateEvaluatePayload,
+): Promise<CertificateEvaluation> {
+  return post<CertificateEvaluation>(
+    `/projects/${projectId}/certificates/evaluate`,
+    payload,
+  );
+}
+
 export interface FeedbackScoringDraft {
   datasetVersionId: number;
   taskVersionId: number;
@@ -1286,7 +1396,7 @@ export interface FeedbackScoringDraft {
   modelVersionId: number;
 }
 
-function createFeedbackRun(
+export function createFeedbackRun(
   projectId: number,
   draft: FeedbackScoringDraft,
 ): Promise<FeedbackRun> {
@@ -1302,7 +1412,7 @@ function createFeedbackRun(
   });
 }
 
-function materializeFeedbackRun(
+export function materializeFeedbackRun(
   projectId: number,
   feedbackRunId: number,
 ): Promise<FeedbackRun> {
@@ -1366,7 +1476,11 @@ export function addRoundDecision(
     output: unknown;
     supersedesDecisionId: number | null;
     decisionKind: AnnotationDecision["decision_kind"];
+    reviewOrigin?: ReviewOrigin;
     isInitialCheckpoint: boolean;
+    activeReviewSeconds?: number;
+    evidenceMarkingSeconds?: number;
+    errorTags?: Record<string, unknown>;
     rationale: string;
     feedbackDecision?: {
       exposureId: number;
@@ -1380,7 +1494,19 @@ export function addRoundDecision(
     supersedes_decision_id: payload.supersedesDecisionId,
     output: payload.output,
     decision_kind: payload.decisionKind,
+    ...(payload.reviewOrigin !== undefined
+      ? { review_origin: payload.reviewOrigin }
+      : {}),
     is_initial_checkpoint: payload.isInitialCheckpoint,
+    ...(payload.activeReviewSeconds !== undefined
+      ? { active_review_seconds: payload.activeReviewSeconds }
+      : {}),
+    ...(payload.evidenceMarkingSeconds !== undefined
+      ? { evidence_marking_seconds: payload.evidenceMarkingSeconds }
+      : {}),
+    ...(payload.errorTags !== undefined && Object.keys(payload.errorTags).length > 0
+      ? { error_tags: payload.errorTags }
+      : {}),
     rationale: payload.rationale.trim() || null,
     ...(payload.feedbackDecision ? { feedback_decision: {
       exposure_id: payload.feedbackDecision.exposureId,
@@ -1616,6 +1742,38 @@ export function defaultTaskVersionPayload(
         "seq2seq_lm_sft_qlora",
       ],
     },
+    structured_record: {
+      output_schema: {
+        type: "array",
+        items: { type: "object" },
+      },
+      metrics: ["record_f1", "field_f1"],
+      trainers: [],
+    },
+    concept_linking: {
+      output_schema: {
+        type: "object",
+        required: ["concept_ids"],
+        properties: {
+          concept_ids: {
+            type: "array",
+            items: { type: "string" },
+          },
+          mapping_relation: {
+            type: "string",
+            enum: [
+              "exact",
+              "broader",
+              "narrower",
+              "unmapped_new_concept",
+              "ambiguous",
+            ],
+          },
+        },
+      },
+      metrics: ["accuracy", "top_k_recall"],
+      trainers: [],
+    },
   };
   const contract = contracts[taskKind];
   const inputSchema =
@@ -1637,11 +1795,48 @@ export function defaultTaskVersionPayload(
             required: ["prompt"],
             properties: { prompt: { type: "string", minLength: 1 } },
           }
-        : {
-            type: "object",
-            required: ["text"],
-            properties: { text: { type: "string", minLength: 1 } },
-          };
+        : taskKind === "concept_linking"
+          ? {
+              type: "object",
+              properties: {
+                text: { type: "string" },
+                mention: { type: "string" },
+                context: { type: "string" },
+                candidates: {
+                  type: "array",
+                  items: { type: "object" },
+                },
+              },
+              additionalProperties: true,
+            }
+          : taskKind === "structured_record"
+            ? {
+                type: "object",
+                properties: {
+                  text: { type: "string" },
+                  passage: { type: "string" },
+                  caption: { type: "string" },
+                  title: { type: "string" },
+                  table: { type: "object" },
+                  tables: {
+                    type: "array",
+                    items: { type: "object" },
+                  },
+                  headers: { type: "array" },
+                  rows: { type: "array" },
+                  footnotes: { type: ["array", "string"] },
+                  candidates: {
+                    type: "array",
+                    items: { type: "object" },
+                  },
+                },
+                additionalProperties: true,
+              }
+            : {
+                type: "object",
+                required: ["text"],
+                properties: { text: { type: "string", minLength: 1 } },
+              };
   return {
     project_id: projectId,
     task_definition_id: taskDefinitionId,

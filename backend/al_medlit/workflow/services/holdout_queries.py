@@ -107,6 +107,27 @@ def _has_value(db: Session, array, values):
     return select(1).select_from(entries).where(entries.c.value.in_(values)).exists()
 
 
+def _split_entry_is_protected(
+    db: Session,
+    split,
+    *,
+    entry_column,
+    entry_select,
+    include_literal_test: bool = False,
+):
+    safe_protected = _safe_json_array(db, split.protected_splits)
+    safe_check = _safe_json_array(db, split.pool_policy, "check_splits")
+    safe_reserve = _safe_json_array(db, split.pool_policy, "reserve_splits")
+    clauses = [
+        _has_value(db, safe_protected, entry_select),
+        _has_value(db, safe_check, entry_select),
+        _has_value(db, safe_reserve, entry_select),
+    ]
+    if include_literal_test:
+        clauses.insert(0, entry_column == "test")
+    return or_(*clauses)
+
+
 def _mapped_input_matches(db: Session, payload, field, values: list[Any]):
     if all(isinstance(value, str) for value in values):
         return _json_member(db, payload, field, text=True).in_(_array_values(db, values))
@@ -209,9 +230,13 @@ def historical_assignments(
         JSONType(),
     )
     safe_assignments = _safe_json_object(db, split.assignments)
-    safe_protected = _safe_json_array(db, split.protected_splits)
     entries = _json_entries(db, safe_assignments)
-    protected = _has_value(db, safe_protected, select(entries.c.value).correlate(entries, split))
+    protected = _split_entry_is_protected(
+        db,
+        split,
+        entry_column=entries.c.value,
+        entry_select=select(entries.c.value).correlate(entries, split),
+    )
     input_field = owner.preprocessing["input_field"].as_string() if training_only else literal(None)
     query = (
         db.query(
@@ -250,7 +275,9 @@ def historical_assignments(
         )
         if task_version_id is not None:
             query = query.filter(owner.task_version_id.in_(task_versions))
-        query = query.filter(entries.c.value.in_(("train", "validation", "test")))
+        query = query.filter(
+            entries.c.value.in_(("train", "validation", "test", "working", "check", "reserve"))
+        )
     elif task_version_id is not None:
         query = query.filter(or_(
             ~func.coalesce(prepared, False), ~owners.exists(), task_owners.exists(),
@@ -700,11 +727,13 @@ def workflow_protected_document_exists(db: Session, document_model):
     version = aliased(models.DatasetVersion)
     owner = aliased(models.TrainingDatasetVersion)
     safe_assignments = _safe_json_object(db, split.assignments)
-    safe_protected = _safe_json_array(db, split.protected_splits)
     entries = _json_entries(db, safe_assignments)
-    is_protected_split = or_(
-        entries.c.value == "test",
-        _has_value(db, safe_protected, select(entries.c.value).correlate(entries, split)),
+    is_protected_split = _split_entry_is_protected(
+        db,
+        split,
+        entry_column=entries.c.value,
+        entry_select=select(entries.c.value).correlate(entries, split),
+        include_literal_test=True,
     )
     trusted = (
         select(owner.id)

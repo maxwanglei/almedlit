@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy.orm import Session
 
 from al_medlit.annotation.models import AnnotationCorrection
@@ -6,10 +6,8 @@ from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import (
     assert_document_resource_access,
-    assert_project_member,
     get_member_accessible_project_resource,
     get_project_scoped_resource,
-    lock_project_member_for_mutation,
 )
 from al_medlit.co_learning.error_guideline_learning import service
 from al_medlit.co_learning.error_guideline_learning.models import (
@@ -29,6 +27,7 @@ from al_medlit.co_learning.error_guideline_learning.schemas import (
 )
 from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import ForbiddenError, NotFoundError
+from al_medlit.workflow import access
 from al_medlit.workspace.capability_dependencies import (
     enforce_capability,
 )
@@ -46,7 +45,13 @@ def _enforce_project_access_and_capability(
 ) -> None:
     # Co-learning surfaces aggregate correction-derived evidence across
     # annotators, so they are part of the manager/adjudication boundary.
-    assert_project_member(db, current_user, project_id, min_role="manager")
+    access.authorize_project_read(
+        db,
+        current_user,
+        project_id,
+        min_role="manager",
+        module=("learning", "guidelines"),
+    )
     enforce_capability(db, project_id=project_id, key="co_learning")
 
 
@@ -55,7 +60,13 @@ def _lock_project_access_and_capability(
     current_user: User,
     project_id: int,
 ) -> None:
-    lock_project_member_for_mutation(db, current_user, project_id, min_role="manager")
+    access.authorize_project_write(
+        db,
+        current_user,
+        project_id,
+        min_role="manager",
+        module=("learning", "guidelines"),
+    )
     enforce_capability(db, project_id=project_id, key="co_learning")
 
 
@@ -128,6 +139,13 @@ def draft_guideline_atom(
         detail="ErrorPattern not found",
     )
     _lock_project_access_and_capability(db, current_user, pattern.project_id)
+    get_project_scoped_resource(
+        db,
+        ErrorPattern,
+        pattern_id,
+        project_id=pattern.project_id,
+        detail="ErrorPattern not found",
+    )
     try:
         return service.draft_guideline_atom(
             db,
@@ -155,10 +173,11 @@ def list_guideline_atoms(
 @router.post("/guideline-atoms/{atom_id}/approve", response_model=GuidelineAtomRead)
 def approve_guideline_atom(
     atom_id: int,
-    payload: ApproveGuidelineAtomRequest,
+    payload: ApproveGuidelineAtomRequest | None = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    del payload  # Acting approver is always derived from authenticated JWT current_user.
     atom = get_member_accessible_project_resource(
         db,
         current_user,
@@ -167,6 +186,13 @@ def approve_guideline_atom(
         detail="GuidelineAtom not found",
     )
     _lock_project_access_and_capability(db, current_user, atom.project_id)
+    get_project_scoped_resource(
+        db,
+        GuidelineAtom,
+        atom_id,
+        project_id=atom.project_id,
+        detail="GuidelineAtom not found",
+    )
     try:
         return service.approve_guideline_atom(db, atom_id, current_user.username)
     except ValueError as exc:

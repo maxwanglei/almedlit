@@ -31,6 +31,7 @@ export type ProjectSectionId =
   | "inference"
   | "tasks"
   | "rounds"
+  | "learning"
   | "quality"
   | "activity"
   | "settings";
@@ -281,6 +282,7 @@ export function canAccessProjectSection(
     );
   }
   if (section === "inference") return canPerform(context, "inference:run");
+  if (section === "learning") return canPerform(context, "learning:score");
   if (section === "tasks" || section === "quality") {
     return (
       canPerform(context, "tasks:manage") &&

@@ -9,7 +9,9 @@ export type TaskKind =
   | "relation_extraction"
   | "ranking"
   | "generation"
-  | "instruction_tuning";
+  | "instruction_tuning"
+  | "structured_record"
+  | "concept_linking";
 
 export type AssistancePolicy =
   | "blind"
@@ -91,6 +93,24 @@ export interface LabelSetVersion extends VersionedResource {
   content_hash: string;
 }
 
+export type SplitAssignmentName =
+  | "pool"
+  | "train"
+  | "validation"
+  | "test"
+  | "working"
+  | "check"
+  | "reserve";
+
+export interface SplitMapPoolPolicy {
+  working_splits?: string[];
+  check_splits?: string[];
+  reserve_splits?: string[];
+  max_check_gate_uses?: number | null;
+  check_gate_uses_consumed?: number;
+  reserve_unsealed?: boolean;
+}
+
 export interface SplitMap extends VersionedResource {
   project_id: number;
   dataset_version_id: number;
@@ -98,9 +118,10 @@ export interface SplitMap extends VersionedResource {
   strategy: string;
   seed: number;
   group_key_field: string | null;
-  assignments: Record<string, "pool" | "train" | "validation" | "test">;
+  assignments: Record<string, SplitAssignmentName>;
   split_counts?: Record<string, number>;
   protected_splits: string[];
+  pool_policy?: SplitMapPoolPolicy;
   content_hash: string;
 }
 
@@ -184,6 +205,7 @@ export interface LearningCycle extends VersionedResource {
   name: string;
   sequence: number;
   goal?: string;
+  operating_mode?: string;
   parent_cycle_id?: number | null;
   status: string;
   current_stage: string;
@@ -194,6 +216,212 @@ export interface LearningCycle extends VersionedResource {
   output_training_dataset_version_id: number | null;
   output_model_version_id: number | null;
   metadata: Record<string, unknown>;
+}
+
+export interface SelectionRunCreatePayload {
+  project_id: number;
+  dataset_version_id: number;
+  task_version_id: number;
+  cycle_id?: number | null;
+  feedback_set_version_id?: number | null;
+  split_map_id?: number | null;
+  operating_mode?: string;
+  strategy: string;
+  parameters?: Record<string, unknown>;
+  eligibility_filter?: Record<string, unknown>;
+  seed?: number;
+}
+
+export interface SelectionRun extends VersionedResource {
+  project_id: number;
+  dataset_version_id: number;
+  task_version_id: number;
+  cycle_id?: number | null;
+  feedback_set_version_id?: number | null;
+  split_map_id?: number | null;
+  operating_mode?: string;
+  strategy: string;
+  parameters: Record<string, unknown>;
+  eligibility_filter: Record<string, unknown>;
+  seed: number;
+  status: string;
+  created_by_user_id?: number | null;
+}
+
+export interface SelectionSetItem {
+  dataset_item_id: number;
+  rank: number;
+  score?: number | null;
+  probability?: number | null;
+  reason?: Record<string, unknown>;
+}
+
+export interface SelectionSet extends VersionedResource {
+  project_id: number;
+  selection_run_id: number;
+  version_number: number;
+  items: SelectionSetItem[];
+  item_count: number;
+  content_hash: string;
+  created_by_user_id?: number | null;
+}
+
+export interface OperatingModeDescriptor {
+  key: string;
+  label: string;
+  description: string;
+  default_sampling_law: string;
+  default_epsilon_floor: number | null;
+  default_assistance_policy: AssistancePolicy;
+  lock_assistance_policy: boolean;
+  require_positive_propensity: boolean;
+  require_pool_governance: boolean;
+  enable_review_timers: boolean;
+  enable_error_tagging: boolean;
+}
+
+export interface PluginParameterProperty {
+  type?: string | string[];
+  enum?: string[];
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  description?: string;
+  title?: string;
+  items?: Record<string, unknown>;
+}
+
+export interface PluginDescriptor {
+  key: string;
+  kind: "signal_producer" | "utility" | "sampling_law" | "certificate";
+  label: string;
+  description: string;
+  compatible_task_kinds: string[];
+  parameter_schema: {
+    type?: string;
+    properties?: Record<string, PluginParameterProperty>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+  required_signals: string[];
+  supports_group_units: boolean;
+  certified_propensity: boolean;
+}
+
+export interface ErrorTypeSpec {
+  key: string;
+  label: string;
+  description: string;
+  is_omission: boolean;
+  default_field_role: string | null;
+}
+
+export interface ErrorTaxonomyPreset {
+  key: string;
+  label: string;
+  description: string;
+  compatible_task_kinds: string[];
+  error_types: ErrorTypeSpec[];
+  default_stages: Array<{ key: string; label: string }>;
+  non_pipeline_attributions: Array<{ key: string; label: string }>;
+}
+
+export interface AcquisitionDescriptors {
+  operating_modes: OperatingModeDescriptor[];
+  signal_producers: PluginDescriptor[];
+  acquisition_utilities: PluginDescriptor[];
+  sampling_laws: PluginDescriptor[];
+  certificate_evaluators: PluginDescriptor[];
+  error_taxonomy_presets: ErrorTaxonomyPreset[];
+}
+
+export interface CertificateEvaluatePayload {
+  round_ids?: number[];
+  cycle_id?: number | null;
+  split_map_id?: number | null;
+  unit_mode?: "item" | "group";
+  estimator?: "hajek" | "horvitz_thompson";
+  confidence_level?: number;
+  target_error_ceiling?: number | null;
+  prior_round_ids?: number[];
+  prior_feedback_set_version_id?: number | null;
+  current_feedback_set_version_id?: number | null;
+  max_expert_hours?: number | null;
+  max_repeat_error_rate?: number | null;
+  flip_rate_plateau_threshold?: number | null;
+}
+
+export interface IpwErrorCertificate {
+  certificate_kind: string;
+  unit_mode: string;
+  estimator: string;
+  point_estimate: number;
+  hajek_estimate: number;
+  horvitz_thompson_estimate: number;
+  upper_bound: number;
+  lower_bound: number;
+  confidence_level: number;
+  target_ceiling: number | null;
+  certified: boolean | null;
+  total_eligible_units: number;
+  reviewed_unit_count: number;
+  effective_sample_size: number;
+  opportunistic_excluded_count: number;
+  raw_error_count: number;
+  repeat_error_count: number;
+  repeat_error_rate: number;
+  errors_per_100_reviews: number;
+  total_expert_hours: number;
+  errors_per_expert_hour: number | null;
+}
+
+export interface BlastRadiusCertificate {
+  certificate_kind: string;
+  unit_mode: string;
+  point_estimate: number;
+  upper_bound: number;
+  confidence_level: number;
+  target_ceiling: number | null;
+  certified: boolean | null;
+  total_eligible_units: number;
+  unchanged_count: number;
+  changed_count: number;
+  unchanged_fraction: number;
+  changed_fraction: number;
+  unchanged_point_estimate: number;
+  unchanged_upper_bound: number;
+  changed_point_estimate: number;
+  changed_upper_bound: number;
+  reused_unchanged_review_count: number;
+  post_repair_changed_review_count: number;
+  estimated_labels_saved: number;
+  opportunistic_excluded_count: number;
+}
+
+export interface StoppingCriterionBadge {
+  criterion: string;
+  label: string;
+  configured: boolean;
+  threshold: number | null;
+  observed: number | null;
+  met: boolean;
+  status: string;
+}
+
+export interface StoppingCriteriaEvaluation {
+  certificate_kind: string;
+  should_stop: boolean;
+  quality_certified: boolean;
+  stop_reason: string | null;
+  criteria: Record<string, StoppingCriterionBadge>;
+  badges: StoppingCriterionBadge[];
+}
+
+export interface CertificateEvaluation {
+  project_id: number;
+  ipw_error_certificate: IpwErrorCertificate;
+  blast_radius_certificate: BlastRadiusCertificate | null;
+  stopping_criteria: StoppingCriteriaEvaluation;
 }
 
 export interface AnnotationRound extends VersionedResource {
@@ -276,13 +504,23 @@ export interface RoundWorkItemIdentity extends VersionedResource {
   selection_reason: Record<string, unknown>;
 }
 
+export type ReviewOrigin =
+  | "protocol_sampled"
+  | "opportunistic"
+  | "adjudication"
+  | "followup";
+
 export interface AnnotationDecision extends VersionedResource {
   project_id: number;
   round_item_id: number;
   supersedes_decision_id: number | null;
   output: unknown;
   decision_kind: "annotation" | "adjudication" | "correction";
+  review_origin?: ReviewOrigin;
   is_initial_checkpoint: boolean;
+  active_review_seconds?: number | null;
+  evidence_marking_seconds?: number | null;
+  error_tags?: Record<string, unknown>;
   rationale: string | null;
   annotator_user_id: number;
   content_hash: string;

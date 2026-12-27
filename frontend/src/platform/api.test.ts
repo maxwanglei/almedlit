@@ -13,6 +13,7 @@ import {
   createStoragePolicy,
   createTaskWithVersion,
   createTrainingOnlyProject,
+  defaultTaskVersionPayload,
   findWorkspaceModel,
   findWorkspaceTrainingRun,
   getRoundWorkContext,
@@ -1657,5 +1658,35 @@ describe("workspace fallback cursor pagination and collection scoping", () => {
     const filtered = await listWorkspaceTrainingContexts(5, [projectA, projectB], { projectId: 7, limit: 50 });
     expect(filtered.items.map((item) => item.project_id)).toEqual([7]);
     expect(filtered.next_cursor).toBeNull();
+  });
+
+  it("declares concept_linking and structured_record payload fields in input_schema.properties so round work-items preserve candidates and tables", () => {
+    const conceptPayload = defaultTaskVersionPayload(7, 11, "concept_linking");
+    const conceptInput = conceptPayload.input_schema as {
+      type: string;
+      required?: string[];
+      properties: Record<string, unknown>;
+      additionalProperties?: boolean;
+    };
+    expect(conceptInput.type).toBe("object");
+    expect(conceptInput.required).toBeUndefined();
+    expect(conceptInput.additionalProperties).toBe(true);
+    expect(Object.keys(conceptInput.properties)).toEqual(
+      expect.arrayContaining(["text", "mention", "context", "candidates"]),
+    );
+
+    const structuredPayload = defaultTaskVersionPayload(7, 11, "structured_record");
+    const structuredInput = structuredPayload.input_schema as {
+      type: string;
+      required?: string[];
+      properties: Record<string, unknown>;
+      additionalProperties?: boolean;
+    };
+    expect(structuredInput.type).toBe("object");
+    expect(structuredInput.required).toBeUndefined();
+    expect(structuredInput.additionalProperties).toBe(true);
+    expect(Object.keys(structuredInput.properties)).toEqual(
+      expect.arrayContaining(["text", "passage", "table", "tables", "candidates"]),
+    );
   });
 });

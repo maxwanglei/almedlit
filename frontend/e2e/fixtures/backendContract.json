@@ -413,7 +413,8 @@
             "doc_label",
             "sentence_label",
             "passage_label",
-            "evidence_block"
+            "evidence_block",
+            "table_cell"
           ],
           "title": "Annotation Type",
           "type": "string"
@@ -1264,7 +1265,8 @@
             "doc_label",
             "sentence_label",
             "passage_label",
-            "evidence_block"
+            "evidence_block",
+            "table_cell"
           ],
           "title": "Annotation Type",
           "type": "string"
@@ -1617,7 +1619,10 @@
               "pool",
               "train",
               "validation",
-              "test"
+              "test",
+              "working",
+              "check",
+              "reserve"
             ],
             "type": "string"
           },
@@ -1676,6 +1681,11 @@
           "minLength": 1,
           "title": "Name",
           "type": "string"
+        },
+        "pool_policy": {
+          "additionalProperties": true,
+          "title": "Pool Policy",
+          "type": "object"
         },
         "project_id": {
           "title": "Project Id",
@@ -1913,7 +1923,9 @@
             "relation_extraction",
             "ranking",
             "generation",
-            "instruction_tuning"
+            "instruction_tuning",
+            "structured_record",
+            "concept_linking"
           ],
           "title": "Task Kind",
           "type": "string"
@@ -2421,7 +2433,9 @@
                 "relation_extraction",
                 "ranking",
                 "generation",
-                "instruction_tuning"
+                "instruction_tuning",
+                "structured_record",
+                "concept_linking"
               ],
               "type": "string"
             },
@@ -2904,7 +2918,9 @@
             "relation_extraction",
             "ranking",
             "generation",
-            "instruction_tuning"
+            "instruction_tuning",
+            "structured_record",
+            "concept_linking"
           ],
           "title": "Task Kind",
           "type": "string"

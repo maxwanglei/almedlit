@@ -744,6 +744,8 @@ def update_annotation(
         "text_span": annotation.text_span,
         "head_annotation_id": annotation.head_annotation_id,
         "tail_annotation_id": annotation.tail_annotation_id,
+        "evidence": annotation.evidence,
+        "attributes": annotation.attributes,
         **updates,
     }
     _validate_annotation_values(

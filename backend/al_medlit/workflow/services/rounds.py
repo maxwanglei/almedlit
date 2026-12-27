@@ -18,6 +18,7 @@ from al_medlit.core.exceptions import (
 from al_medlit.corpus.models import Document
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
+from al_medlit.workflow.acquisition import operating_modes
 from al_medlit.workspace import service as workspace_service
 from al_medlit.workspace.models import WorkspaceMember
 
@@ -392,6 +393,7 @@ def create_annotation_round(
         if guideline.task_version_id != task.id:
             raise ValidationError("Guideline revision must use the annotation task version")
     selection_set = None
+    selection_run = None
     if data.selection_set_version_id is not None:
         selection_set = _scoped(
             db,
@@ -414,6 +416,19 @@ def create_annotation_round(
             raise ValidationError("Selection set must use the annotation task and dataset")
         if selection_run.cycle_id != data.cycle_id:
             raise ValidationError("Selection set must belong to the annotation round's exact cycle")
+
+    governing_mode_keys: list[str] = []
+    if cycle is not None and cycle.operating_mode:
+        governing_mode_keys.append(cycle.operating_mode)
+    if selection_run is not None and selection_run.operating_mode:
+        governing_mode_keys.append(selection_run.operating_mode)
+    for mode_key in governing_mode_keys:
+        mode = operating_modes.get(mode_key)
+        if mode.lock_assistance_policy and data.assistance_policy != mode.default_assistance_policy:
+            raise ValidationError(
+                f"Operating mode {mode.key!r} locks assistance_policy to "
+                f"{mode.default_assistance_policy!r}"
+            )
     if data.reannotation_mode == "targeted_subset" and selection_set is None:
         raise ValidationError("targeted_subset rounds require a selection_set_version_id")
     if data.feedback_set_version_id is not None:
@@ -782,6 +797,77 @@ def list_workspace_round_work_contexts(
         if len(contexts) == limit:
             break
     return contexts
+
+
+def build_round_work_item_identity(
+    db: Session,
+    annotation_round: models.AnnotationRound,
+    round_item: models.RoundItem,
+    *,
+    actor: User | None = None,
+) -> schemas.RoundWorkItemIdentityRead:
+    identity = schemas.RoundWorkItemIdentityRead.model_validate(round_item)
+    if (
+        annotation_round.assistance_policy == "blind"
+        and actor is not None
+        and not _actor_has_role(
+            db,
+            project_id=annotation_round.project_id,
+            actor=actor,
+            minimum_role="manager",
+        )
+    ):
+        return identity.model_copy(
+            update={
+                "selection_score": None,
+                "selection_reason": {"redacted": "blind_round"},
+            }
+        )
+    return identity
+
+
+def load_round_work(
+    db: Session,
+    project_id: int,
+    annotation_round_id: int,
+    actor: User,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[tuple[schemas.RoundWorkItemIdentityRead, models.DatasetItem]]:
+    annotation_round = _scoped(
+        db,
+        models.AnnotationRound,
+        annotation_round_id,
+        project_id,
+        "Annotation round",
+    )
+    raw_items = list_round_work_items(
+        db,
+        project_id,
+        annotation_round_id,
+        limit=limit,
+        offset=offset,
+    )
+    has_manager_bypass = _actor_has_role(
+        db,
+        project_id=project_id,
+        actor=actor,
+        minimum_role="manager",
+    )
+    redact_blind = annotation_round.assistance_policy == "blind" and not has_manager_bypass
+    results: list[tuple[schemas.RoundWorkItemIdentityRead, models.DatasetItem]] = []
+    for round_item, dataset_item in raw_items:
+        identity = schemas.RoundWorkItemIdentityRead.model_validate(round_item)
+        if redact_blind:
+            identity = identity.model_copy(
+                update={
+                    "selection_score": None,
+                    "selection_reason": {"redacted": "blind_round"},
+                }
+            )
+        results.append((identity, dataset_item))
+    return results
 
 
 def list_round_items(
@@ -1198,6 +1284,59 @@ def transition_annotation_round(
     return annotation_round
 
 
+def _should_upsert_egl_from_round_decision(
+    db: Session,
+    *,
+    annotation_round: models.AnnotationRound,
+    data: schemas.AnnotationDecisionCreate,
+    decision: models.RoundAnnotationDecision,
+) -> bool:
+    if decision.is_initial_checkpoint and not decision.error_tags and (
+        decision.decision_kind == "annotation"
+    ):
+        return False
+
+    from al_medlit.workflow import access
+    from al_medlit.workspace.capability_service import effective_capabilities_for_workspace
+
+    project = db.get(Project, annotation_round.project_id)
+    if project is None or project.workspace_id is None:
+        return False
+    ws_caps = effective_capabilities_for_workspace(db, project.workspace_id)
+    if "co_learning" not in ws_caps:
+        return False
+    eff_modules = access.effective_project_modules_for_capabilities(project, ws_caps)
+    if not ({"learning", "guidelines"} & eff_modules):
+        return False
+
+    if decision.error_tags:
+        return True
+    if decision.decision_kind in {"correction", "adjudication"}:
+        return True
+    if data.feedback_decision is not None and data.feedback_decision.decision in {
+        "modified",
+        "rejected",
+    }:
+        return True
+
+    mode_keys: list[str] = []
+    if annotation_round.cycle_id is not None:
+        cycle = db.get(models.LearningCycle, annotation_round.cycle_id)
+        if cycle is not None and cycle.operating_mode:
+            mode_keys.append(cycle.operating_mode)
+    if annotation_round.selection_set_version_id is not None:
+        sel_set = db.get(models.SelectionSetVersion, annotation_round.selection_set_version_id)
+        if sel_set is not None:
+            sel_run = db.get(models.SelectionRun, sel_set.selection_run_id)
+            if sel_run is not None and sel_run.operating_mode:
+                mode_keys.append(sel_run.operating_mode)
+
+    return any(
+        mode_key in operating_modes and operating_modes.get(mode_key).enable_error_tagging
+        for mode_key in mode_keys
+    )
+
+
 def create_annotation_decision(
     db: Session, data: schemas.AnnotationDecisionCreate, actor: User
 ) -> models.RoundAnnotationDecision:
@@ -1295,14 +1434,25 @@ def create_annotation_decision(
     )
     db.add(decision)
     try:
+        db.flush()
         if data.feedback_decision is not None:
-            db.flush()
             create_feedback_decision(db, schemas.FeedbackDecisionCreate(
                 project_id=data.project_id,
                 feedback_exposure_id=data.feedback_decision.exposure_id,
                 round_annotation_decision_id=decision.id,
                 decision=data.feedback_decision.decision,
             ), actor, commit=False)
+        if _should_upsert_egl_from_round_decision(
+            db,
+            annotation_round=annotation_round,
+            data=data,
+            decision=decision,
+        ):
+            from al_medlit.co_learning.error_guideline_learning.service import (
+                upsert_patterns_from_round_decision,
+            )
+
+            upsert_patterns_from_round_decision(db, decision, commit=False)
         _commit(db, "Could not add the annotation decision")
     except Exception:
         db.rollback()

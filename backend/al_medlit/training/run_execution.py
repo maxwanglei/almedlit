@@ -70,6 +70,7 @@ from al_medlit.training.trainers.contracts import (
 from al_medlit.workflow import models as workflow_models
 from al_medlit.workflow import schemas as workflow_schemas
 from al_medlit.workflow import service as workflow_service
+from al_medlit.workflow.acquisition.pool_governance import protected_pool_splits
 from al_medlit.workflow.services.holdouts import validate_source_split_assignments
 from al_medlit.workspace.dependencies import ROLE_RANK
 from al_medlit.workspace.models import WorkspaceMember
@@ -78,7 +79,7 @@ _TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
 _WORKER_HEARTBEAT_KEY = "worker_heartbeat_at"
 _WORKER_EXECUTION_KEY = "worker_execution_token"
 _TRAINING_SPLITS = {"train", "validation"}
-_NEVER_TRAIN_SPLITS = {"test", "pool"}
+_NEVER_TRAIN_SPLITS = {"test", "pool", "working", "check", "reserve"}
 _KNOWN_RETENTION_CLASSES = {"indefinite", "resume_14d", "candidate"}
 _SENSITIVE_KEY_FRAGMENTS = {
     "access_token",
@@ -599,13 +600,14 @@ def _training_input(
         .order_by(workflow_models.DatasetItem.stable_key)
         .all()
     }
+    effective_protected = protected_pool_splits(pinned.split_map)
     validate_source_split_assignments(
         db,
         pinned.dataset,
         item_by_key.values(),
         pinned.split_map.assignments,
         pinned.task.id,
-        protected_splits=pinned.split_map.protected_splits,
+        protected_splits=effective_protected,
     )
     target_field = _target_field(config)
     rows_by_split: dict[str, list[dict]] = {"train": [], "validation": []}
@@ -623,7 +625,7 @@ def _training_input(
             raise ValidationError(
                 f"Labeled item '{stable_key}' has no governed train/validation split"
             )
-        if split in set(pinned.split_map.protected_splits):
+        if split in effective_protected:
             raise ValidationError(
                 f"Protected split '{split}' cannot be used by a training run"
             )
@@ -697,7 +699,7 @@ def _protected_test_labels(
     db: Session,
     pinned: _PinnedRun,
 ) -> dict[str, Any]:
-    if "test" not in set(pinned.split_map.protected_splits):
+    if "test" not in protected_pool_splits(pinned.split_map):
         raise ValidationError("Test evaluation requires a protected test split")
     test_keys = sorted(
         stable_key

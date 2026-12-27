@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from al_medlit.core.exceptions import NotFoundError, ValidationError
 from al_medlit.project.models import Project
 from al_medlit.workflow import models
+from al_medlit.workflow.acquisition.pool_governance import protected_pool_splits
 
 from .common import _canonical_hash
 from .preparation import (
@@ -293,10 +294,10 @@ def source_split_constraints(
             if all(isinstance(field, str) and field in item.payload for field in fields.values()):
                 payload = {target: item.payload[field] for target, field in fields.items()}
                 tokens.add(f"input:{_canonical_hash(payload)}")
-        if record.assignment == "test" and record.protected:
+        if record.protected:
             protected_ids.update(ids)
             protected_tokens.update(tokens)
-        elif record.assignment in {"train", "validation"}:
+        elif record.assignment in {"train", "validation", "working"}:
             learning_ids.update(ids)
             learning_tokens.update(tokens)
 
@@ -355,7 +356,12 @@ def validate_source_split_assignments(
     protected = set(protected_splits)
     for stable_key, allowed in constraints.items():
         assignment = assignments.get(stable_key)
-        if assignment not in allowed or ("test" not in allowed and assignment in protected):
+        allowed_targets = (
+            (allowed | protected) if allowed == {"test"} else (allowed | {"working"})
+        )
+        if assignment not in allowed_targets or (
+            "test" not in allowed and assignment in protected
+        ):
             raise ValidationError(
                 "Split assignments must preserve protected test and prepared training "
                 f"boundaries for dataset item {stable_key!r}"
@@ -382,7 +388,7 @@ def protected_keys_for_dataset_version(
         models.SplitMap.project_id == dataset_version.project_id,
         models.SplitMap.dataset_version_id == dataset_version.id,
     ):
-        protected_splits = set(split_map.protected_splits)
+        protected_splits = protected_pool_splits(split_map)
         protected_keys.update(
             key
             for key, split_name in split_map.assignments.items()

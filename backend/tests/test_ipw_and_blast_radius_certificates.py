@@ -1,0 +1,1376 @@
+"""TDD tests for IPW Error Certificate, Blast-Radius Reuse Certificate & Stopping Criteria."""
+
+from __future__ import annotations
+
+import pytest
+from test_api_authorization import _headers_for, _make_user
+
+from al_medlit.core.exceptions import ValidationError
+from al_medlit.workflow.acquisition import (
+    CertificateEvaluatorPlugin,
+    SampledUnit,
+    SamplingBudget,
+    ScoredUnit,
+    certificate_evaluators,
+    sampling_laws,
+)
+from tests.test_workflow_ingestion_selection import (
+    _create_dataset,
+    _create_project,
+)
+
+
+def _manual_feedback_set(
+    client,
+    *,
+    project_id: int,
+    dataset_version_id: int,
+    task_version_id: int,
+    candidates: list[dict],
+) -> dict:
+    run_resp = client.post(
+        "/api/feedback-runs",
+        json={
+            "project_id": project_id,
+            "dataset_version_id": dataset_version_id,
+            "task_version_id": task_version_id,
+            "producer_type": "rule",
+        },
+    )
+    assert run_resp.status_code == 201, run_resp.text
+    set_resp = client.post(
+        "/api/feedback-runs/sets",
+        json={
+            "project_id": project_id,
+            "feedback_run_id": run_resp.json()["id"],
+            "candidates": candidates,
+        },
+    )
+    assert set_resp.status_code == 201, set_resp.text
+    return set_resp.json()
+
+
+def test_certificate_evaluators_are_registered_and_conform_to_protocol():
+    expected = {"ipw_error_certificate", "blast_radius_certificate", "stopping_criteria"}
+    assert expected <= set(certificate_evaluators.keys())
+    for key in expected:
+        plugin = certificate_evaluators.get(key)
+        assert isinstance(plugin, CertificateEvaluatorPlugin)
+        assert plugin.descriptor.key == key
+        assert plugin.descriptor.kind == "certificate"
+
+
+def test_ipw_error_certificate_rejects_deterministic_zero_prob_and_excludes_opportunistic():
+    ipw_cert = certificate_evaluators.get("ipw_error_certificate")
+
+    # 1. Reject deterministic_top_k SampledUnit
+    det_unit = SampledUnit(
+        unit=ScoredUnit(
+            unit_key="u-1",
+            dataset_item_ids=(1,),
+            utility=0.9,
+            predicted_minutes=1.0,
+            stratum=None,
+            reason={"sampling_law": "deterministic_top_k"},
+        ),
+        rank=1,
+        inclusion_probability=1.0,
+        ipw_weight=None,
+        sampling_metadata={"sampling_law": "deterministic_top_k"},
+    )
+    with pytest.raises(ValidationError, match="deterministic_top_k|propensity"):
+        ipw_cert.evaluate([det_unit], outcomes={"u-1": 1.0}, total_eligible_units=10)
+
+    # 2. Reject zero / negative inclusion probability
+    zero_prob_unit = SampledUnit(
+        unit=ScoredUnit(
+            unit_key="u-1",
+            dataset_item_ids=(1,),
+            utility=0.9,
+            predicted_minutes=1.0,
+            stratum=None,
+            reason={},
+        ),
+        rank=1,
+        inclusion_probability=0.0,
+        ipw_weight=None,
+        sampling_metadata={"sampling_law": "poisson_pps"},
+    )
+    with pytest.raises(ValidationError, match="probability|propensity"):
+        ipw_cert.evaluate([zero_prob_unit], outcomes={"u-1": 0.0}, total_eligible_units=10)
+
+    # 3. Opportunistic reviews strictly excluded from IPW estimation, counted separately
+    valid_sampled = [
+        SampledUnit(
+            unit=ScoredUnit(
+                unit_key=f"p-{i}",
+                dataset_item_ids=(i,),
+                utility=0.5,
+                predicted_minutes=1.0,
+                stratum=None,
+                reason={},
+            ),
+            rank=i,
+            inclusion_probability=0.25,
+            ipw_weight=4.0,
+            sampling_metadata={"sampling_law": "poisson_pps", "epsilon_floor": 0.25},
+        )
+        for i in range(1, 5)
+    ]
+    opp_sampled = [
+        SampledUnit(
+            unit=ScoredUnit(
+                unit_key=f"opp-{i}",
+                dataset_item_ids=(100 + i,),
+                utility=0.9,
+                predicted_minutes=1.0,
+                stratum=None,
+                reason={},
+            ),
+            rank=4 + i,
+            inclusion_probability=0.0,
+            ipw_weight=None,
+            sampling_metadata={
+                "sampling_law": "deterministic_top_k",
+                "review_origin": "opportunistic",
+            },
+        )
+        for i in range(1, 4)
+    ]
+    outcomes = {
+        "p-1": 0.0,
+        "p-2": 0.0,
+        "p-3": 0.0,
+        "p-4": 0.0,
+        # All 3 opportunistic reviews had errors -> must NOT contaminate point_estimate!
+        "opp-1": 1.0,
+        "opp-2": 1.0,
+        "opp-3": 1.0,
+    }
+    res = ipw_cert.evaluate(
+        valid_sampled + opp_sampled,
+        outcomes=outcomes,
+        total_eligible_units=16,
+        parameters={"confidence_level": 0.95, "target_ceiling": 0.5},
+    )
+    assert res["opportunistic_excluded_count"] == 3
+    assert res["reviewed_unit_count"] == 4
+    assert res["point_estimate"] == pytest.approx(0.0)
+    assert 0.0 < res["upper_bound"] <= 1.0
+
+
+def test_ipw_error_certificate_census_collapse_and_monte_carlo_coverage():
+    ipw_cert = certificate_evaluators.get("ipw_error_certificate")
+    pps = sampling_laws.get("poisson_pps")
+
+    # 1. Full census (n = N, p_u = 1.0): uncertainty is zero -> upper_bound == point_estimate
+    census_units = [
+        SampledUnit(
+            unit=ScoredUnit(
+                unit_key=f"c-{i}",
+                dataset_item_ids=(i,),
+                utility=0.5,
+                predicted_minutes=1.0,
+                stratum=None,
+                reason={},
+            ),
+            rank=i,
+            inclusion_probability=1.0,
+            ipw_weight=1.0,
+            sampling_metadata={"sampling_law": "poisson_pps", "epsilon_floor": 1.0},
+        )
+        for i in range(1, 11)
+    ]
+    census_outcomes = {f"c-{i}": (1.0 if i <= 2 else 0.0) for i in range(1, 11)}
+    census_res = ipw_cert.evaluate(
+        census_units,
+        outcomes=census_outcomes,
+        total_eligible_units=10,
+        parameters={
+            "confidence_level": 0.95,
+            "target_ceiling": 0.25,
+            "repeat_error_units": ["c-1"],
+            "review_seconds_by_unit": {f"c-{i}": 180.0 for i in range(1, 11)},  # 0.5 hr total
+        },
+    )
+    assert census_res["point_estimate"] == pytest.approx(0.20)
+    assert census_res["upper_bound"] == pytest.approx(0.20)
+    assert census_res["certified"] is True
+    assert census_res["repeat_error_rate"] == pytest.approx(0.10)
+    assert census_res["errors_per_100_reviews"] == pytest.approx(20.0)
+    assert census_res["total_expert_hours"] == pytest.approx(0.5)
+    assert census_res["errors_per_expert_hour"] == pytest.approx(4.0)
+
+    # 2. Seeded Monte Carlo empirical coverage check across 160 skewed PPS draws (N=120, n=36)
+    population = [
+        ScoredUnit(
+            unit_key=f"item-{idx}",
+            dataset_item_ids=(idx + 1,),
+            utility=(0.95 if idx < 24 else 0.05 + (idx % 5) * 0.02),
+            predicted_minutes=1.0,
+            stratum=None,
+            reason={},
+        )
+        for idx in range(120)
+    ]
+    # True error rate: 10 high-utility errors + 2 low-utility tail errors = 12 / 120 = 0.10
+    true_outcomes = {
+        f"item-{idx}": (1.0 if (idx < 10 or idx in {70, 105}) else 0.0)
+        for idx in range(120)
+    }
+    true_rate = sum(true_outcomes.values()) / len(population)
+    assert true_rate == pytest.approx(0.10)
+
+    covered = 0
+    hajek_estimates = []
+    trials = 160
+    for trial_seed in range(1, trials + 1):
+        draw = pps.sample(
+            population,
+            budget=SamplingBudget(budget_mode="count", max_units=36),
+            seed=10_000 + trial_seed,
+            epsilon_floor=0.10,
+        )
+        cert = ipw_cert.evaluate(
+            draw,
+            outcomes={s.unit.unit_key: true_outcomes[s.unit.unit_key] for s in draw},
+            total_eligible_units=len(population),
+            parameters={"confidence_level": 0.95, "epsilon_floor": 0.10},
+        )
+        hajek_estimates.append(cert["hajek_estimate"])
+        if cert["upper_bound"] + 1e-12 >= true_rate:
+            covered += 1
+
+    empirical_coverage = covered / trials
+    mean_hajek = sum(hajek_estimates) / trials
+    assert empirical_coverage >= 0.95
+    assert abs(mean_hajek - true_rate) < 0.025
+
+
+def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(client, db):
+    from al_medlit.workspace import service as workspace_service
+
+    project = _create_project(client, "blast-radius-and-stopping-e2e")
+    pid = project["id"]
+    ws_id = project["workspace_id"]
+
+    annotator = _make_user(db, "cert-annotator")
+    trainer = _make_user(db, "cert-trainer")
+    manager = _make_user(db, "cert-manager")
+    workspace_service.add_member(db, ws_id, annotator.id, role="annotator")
+    workspace_service.add_member(db, ws_id, trainer.id, role="trainer")
+    workspace_service.add_member(db, ws_id, manager.id, role="manager")
+    db.commit()
+
+    annotator_headers = _headers_for(annotator)
+    trainer_headers = _headers_for(trainer)
+    manager_headers = _headers_for(manager)
+
+    td = client.post(
+        "/api/tasks",
+        json={"project_id": pid, "key": "audit-cls", "name": "Audit Cls"},
+        headers=manager_headers,
+    ).json()
+    tv = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": pid,
+            "task_definition_id": td["id"],
+            "task_kind": "classification",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "string", "enum": ["pos", "neg"]},
+        },
+        headers=manager_headers,
+    ).json()
+
+    # 20 working items across 10 groups of 2 + 2 reserve items (N_items = 20, N_groups = 10)
+    raw_items = [
+        {
+            "stable_key": f"w_{i:02d}",
+            "group_key": f"grp_{i // 2:02d}",
+            "payload": {"text": f"Passage {i}"},
+        }
+        for i in range(20)
+    ] + [
+        {
+            "stable_key": "res_01",
+            "group_key": "grp_res",
+            "payload": {"text": "Reserve 1"},
+        },
+        {
+            "stable_key": "res_02",
+            "group_key": "grp_res",
+            "payload": {"text": "Reserve 2"},
+        },
+    ]
+    ds = _create_dataset(client, pid, "Audit Corpus", "upload")
+    dv = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": pid,
+            "dataset_id": ds["id"],
+            "source_revision": "v1",
+            "source_format": "jsonl",
+            "items": raw_items,
+        },
+        headers=manager_headers,
+    ).json()
+    items = {
+        row["stable_key"]: row
+        for row in client.get(
+            "/api/datasets/items",
+            params={"project_id": pid, "dataset_version_id": dv["id"]},
+            headers=manager_headers,
+        ).json()
+    }
+    assignments = {f"w_{i:02d}": "working" for i in range(20)}
+    assignments["res_01"] = "reserve"
+    assignments["res_02"] = "reserve"
+    split_map = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "name": "audit-3pool",
+            "strategy": "explicit",
+            "assignments": assignments,
+            "protected_splits": [],
+            "pool_policy": {
+                "working_splits": ["working"],
+                "check_splits": [],
+                "reserve_splits": ["reserve"],
+            },
+        },
+        headers=manager_headers,
+    ).json()
+
+    # Prior FeedbackSet v_t: all predicted "neg"
+    prior_fb = _manual_feedback_set(
+        client,
+        project_id=pid,
+        dataset_version_id=dv["id"],
+        task_version_id=tv["id"],
+        candidates=[
+            {"dataset_item_id": items[k]["id"], "output": "neg", "score": 0.8}
+            for k in items
+        ],
+    )
+
+    # Round 1: Certified audit sampling 16 of 20 working items (4 groups / 8 items or 16 items)
+    r1_sel_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "feedback_set_version_id": prior_fb["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "certified_audit",
+            "strategy": "uncertainty",
+            "parameters": {"limit": 16, "epsilon_floor": 0.5},
+            "seed": 11,
+        },
+        headers=manager_headers,
+    ).json()
+    r1_sel_set = client.post(
+        f"/api/projects/{pid}/selection-runs/{r1_sel_run['id']}/materialize",
+        headers=manager_headers,
+    ).json()
+    r1 = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Certified Audit Round 1",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": r1_sel_set["id"],
+            "feedback_set_version_id": prior_fb["id"],
+            "assistance_policy": "immediate_suggestions",
+            "annotator_user_ids": [annotator.id],
+        },
+        headers=manager_headers,
+    ).json()
+    client.post(
+        f"/api/rounds/{r1['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+        headers=manager_headers,
+    )
+    r1_round_items = client.get(
+        f"/api/rounds/{r1['id']}/items",
+        params={"project_id": pid},
+        headers=manager_headers,
+    ).json()
+
+    # Suppose ONLY w_18 and w_19 had errors under v_t; w_00..w_15 are completely clean ("neg")!
+    error_item_ids = {items["w_18"]["id"], items["w_19"]["id"]}
+    for ri in r1_round_items:
+        is_err = ri["dataset_item_id"] in error_item_ids
+        dec = client.post(
+            "/api/rounds/decisions",
+            json={
+                "project_id": pid,
+                "round_item_id": ri["id"],
+                "output": "pos" if is_err else "neg",
+                "decision_kind": "correction" if is_err else "annotation",
+                "review_origin": "protocol_sampled",
+                "active_review_seconds": 60.0,
+            },
+            headers=annotator_headers,
+        )
+        assert dec.status_code == 201, dec.text
+
+    # Pipeline repair produces Current FeedbackSet v_{t+1}:
+    # ONLY 4 of 20 working items (w_16..w_19, 20% blast radius!) changed output from "neg" -> "pos";
+    # 16 of 20 working items (w_00..w_15, 80% unchanged!) have v_{t+1}(x) == v_t(x) == "neg"!
+    changed_keys = {"w_16", "w_17", "w_18", "w_19"}
+    current_fb = _manual_feedback_set(
+        client,
+        project_id=pid,
+        dataset_version_id=dv["id"],
+        task_version_id=tv["id"],
+        candidates=[
+            {
+                "dataset_item_id": items[k]["id"],
+                "output": "pos" if k in changed_keys else "neg",
+                "score": 0.85,
+            }
+            for k in items
+        ],
+    )
+
+    # Submit & close Round 1, then sample all 4 changed Delta items in Round 2
+    r2_sel_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "feedback_set_version_id": current_fb["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "certified_audit",
+            "strategy": "all",
+            "eligibility_filter": {"include_stable_keys": sorted(changed_keys)},
+            "parameters": {"epsilon_floor": 0.5},
+            "seed": 22,
+        },
+        headers=manager_headers,
+    ).json()
+    # Create manual certified SelectionSet on all 4 Delta items (census of Delta: p_u = 1.0!)
+    # First close Round 1 so none of changed_keys are reserved in an open round
+    r1_decisions = client.get(
+        f"/api/rounds/{r1['id']}/decisions",
+        params={"project_id": pid},
+        headers=annotator_headers,
+    ).json()
+    client.post(
+        "/api/rounds/submissions",
+        json={
+            "project_id": pid,
+            "annotation_round_id": r1["id"],
+            "decision_ids": [d["id"] for d in r1_decisions],
+        },
+        headers=annotator_headers,
+    )
+    client.post(
+        f"/api/rounds/{r1['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "closed"},
+        headers=manager_headers,
+    )
+
+    r2_sel_set = client.post(
+        "/api/selection-runs/sets",
+        json={
+            "project_id": pid,
+            "selection_run_id": r2_sel_run["id"],
+            "items": [
+                {
+                    "dataset_item_id": items[k]["id"],
+                    "rank": idx,
+                    "score": 1.0,
+                    "probability": 1.0,
+                    "reason": {"sampling_law": "poisson_pps", "ipw_weight": 1.0},
+                }
+                for idx, k in enumerate(sorted(changed_keys), start=1)
+            ],
+        },
+        headers=manager_headers,
+    )
+    assert r2_sel_set.status_code == 201, r2_sel_set.text
+
+    r2 = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Post-Repair Blast-Radius Round 2",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": r2_sel_set.json()["id"],
+            "feedback_set_version_id": current_fb["id"],
+            "assistance_policy": "immediate_suggestions",
+            "annotator_user_ids": [annotator.id],
+        },
+        headers=manager_headers,
+    ).json()
+    client.post(
+        f"/api/rounds/{r2['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+        headers=manager_headers,
+    )
+    for ri in client.get(
+        f"/api/rounds/{r2['id']}/items",
+        params={"project_id": pid},
+        headers=manager_headers,
+    ).json():
+        # Post-repair predictions ("pos") on all 4 changed items are now 100% correct!
+        dec = client.post(
+            "/api/rounds/decisions",
+            json={
+                "project_id": pid,
+                "round_item_id": ri["id"],
+                "output": "pos",
+                "review_origin": "protocol_sampled",
+                "active_review_seconds": 45.0,
+            },
+            headers=annotator_headers,
+        )
+        assert dec.status_code == 201, dec.text
+
+    # Authorization guard: annotator receives 403 on POST /projects/{pid}/certificates/evaluate
+    eval_url = f"/api/projects/{pid}/certificates/evaluate"
+    assert (
+        client.post(
+            eval_url,
+            json={"round_ids": [r1["id"]]},
+            headers=annotator_headers,
+        ).status_code
+        == 403
+    )
+
+    # Trainer succeeds! Evaluate IPW + Blast-Radius + Stopping Criteria
+    eval_resp = client.post(
+        eval_url,
+        json={
+            "round_ids": [r2["id"]],
+            "prior_round_ids": [r1["id"]],
+            "split_map_id": split_map["id"],
+            "prior_feedback_set_version_id": prior_fb["id"],
+            "current_feedback_set_version_id": current_fb["id"],
+            "confidence_level": 0.95,
+            "target_error_ceiling": 0.45,
+            "max_repeat_error_rate": 0.05,
+            "flip_rate_plateau_threshold": 0.25,
+            "max_expert_hours": 10.0,
+        },
+        headers=trainer_headers,
+    )
+    assert eval_resp.status_code == 200, eval_resp.text
+    body = eval_resp.json()
+
+    blast = body["blast_radius_certificate"]
+    assert blast is not None
+    assert blast["unchanged_count"] == 16
+    assert blast["changed_count"] == 4
+    assert blast["total_eligible_units"] == 20
+    assert blast["unchanged_fraction"] == pytest.approx(0.80)
+    assert blast["changed_fraction"] == pytest.approx(0.20)
+    assert blast["estimated_labels_saved"] > 0
+    assert blast["upper_bound"] == pytest.approx(
+        0.80 * blast["unchanged_upper_bound"] + 0.20 * blast["changed_upper_bound"]
+    )
+    # Census on Delta (4 of 4 reviewed, 0 errors) -> changed_upper_bound == 0.0!
+    assert blast["changed_upper_bound"] == pytest.approx(0.0)
+
+    stop = body["stopping_criteria"]
+    assert stop["should_stop"] is True
+    assert stop["criteria"]["target_error_ceiling"]["status"] == "met"
+    assert stop["criteria"]["max_repeat_error_rate"]["status"] == "met"
+    assert stop["criteria"]["flip_rate_plateau_threshold"]["status"] == "met"
+    assert stop["criteria"]["max_expert_hours"]["status"] == "within_budget"
+
+    # Also test group-level IPW certificate via API AND budget-exhausted stopping
+    grp_resp = client.post(
+        eval_url,
+        json={
+            "round_ids": [r1["id"]],
+            "split_map_id": split_map["id"],
+            "unit_mode": "group",
+            "target_error_ceiling": 0.001,  # impossible ceiling
+            "max_expert_hours": 0.01,  # 16 * 60s = 0.267h >= 0.01h -> budget exhausted!
+        },
+        headers=trainer_headers,
+    )
+    assert grp_resp.status_code == 200, grp_resp.text
+    grp_body = grp_resp.json()
+    assert grp_body["ipw_error_certificate"]["unit_mode"] == "group"
+    assert grp_body["ipw_error_certificate"]["total_eligible_units"] == 10
+    assert grp_body["stopping_criteria"]["should_stop"] is True
+    assert grp_body["stopping_criteria"]["criteria"]["target_error_ceiling"]["status"] == "unmet"
+    assert grp_body["stopping_criteria"]["criteria"]["max_expert_hours"]["status"] == "exhausted"
+
+    # Also verify deterministic_top_k round is rejected with 422 by /certificates/evaluate!
+    det_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "feedback_set_version_id": current_fb["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "rapid_exploration",
+            "strategy": "uncertainty",
+            "parameters": {"limit": 2, "sampling_law": "deterministic_top_k"},
+        },
+        headers=manager_headers,
+    ).json()
+    # Close r2 first so items are eligible
+    r2_decs = client.get(
+        f"/api/rounds/{r2['id']}/decisions",
+        params={"project_id": pid},
+        headers=annotator_headers,
+    ).json()
+    client.post(
+        "/api/rounds/submissions",
+        json={
+            "project_id": pid,
+            "annotation_round_id": r2["id"],
+            "decision_ids": [d["id"] for d in r2_decs],
+        },
+        headers=annotator_headers,
+    )
+    client.post(
+        f"/api/rounds/{r2['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "closed"},
+        headers=manager_headers,
+    )
+    det_set = client.post(
+        f"/api/projects/{pid}/selection-runs/{det_run['id']}/materialize",
+        headers=manager_headers,
+    ).json()
+    det_round = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Deterministic Uncertifiable Round",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": det_set["id"],
+            "feedback_set_version_id": current_fb["id"],
+            "assistance_policy": "immediate_suggestions",
+            "annotator_user_ids": [annotator.id],
+        },
+        headers=manager_headers,
+    ).json()
+    client.post(
+        f"/api/rounds/{det_round['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+        headers=manager_headers,
+    )
+    det_ri = client.get(
+        f"/api/rounds/{det_round['id']}/items",
+        params={"project_id": pid},
+        headers=manager_headers,
+    ).json()[0]
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": det_ri["id"],
+            "output": "neg",
+        },
+        headers=annotator_headers,
+    )
+    det_eval = client.post(
+        eval_url,
+        json={"round_ids": [det_round["id"]], "split_map_id": split_map["id"]},
+        headers=trainer_headers,
+    )
+    assert det_eval.status_code == 422, det_eval.text
+
+    # Cross-project round_ids and feedback_set_version_ids return uniform 404
+    other_project = _create_project(client, "foreign-cert-project")
+    foreign_round_resp = client.post(
+        eval_url,
+        json={"round_ids": [999999]},
+        headers=trainer_headers,
+    )
+    assert foreign_round_resp.status_code == 404
+    other_eval_url = f"/api/projects/{other_project['id']}/certificates/evaluate"
+    cross_resp = client.post(
+        other_eval_url,
+        json={"round_ids": [r1["id"]]},
+    )
+    missing_resp = client.post(
+        other_eval_url,
+        json={"round_ids": [999999]},
+    )
+    assert cross_resp.status_code == 404
+    assert missing_resp.status_code == 404
+    assert cross_resp.json() == missing_resp.json()
+
+
+def test_ipw_certificate_rejects_missing_unknown_or_item_forged_sampling_law(client):
+    ipw_cert = certificate_evaluators.get("ipw_error_certificate")
+
+    # 1. Missing sampling_law in both sampling_metadata and unit.reason -> ValidationError
+    missing_law_unit = SampledUnit(
+        unit=ScoredUnit(
+            unit_key="u-missing-law",
+            dataset_item_ids=(1,),
+            utility=0.8,
+            predicted_minutes=1.0,
+            stratum=None,
+            reason={},
+        ),
+        rank=1,
+        inclusion_probability=0.5,
+        ipw_weight=2.0,
+        sampling_metadata={},
+    )
+    with pytest.raises(ValidationError, match="sampling_law|certified"):
+        ipw_cert.evaluate(
+            [missing_law_unit],
+            outcomes={"u-missing-law": 0.0},
+            total_eligible_units=4,
+        )
+
+    # 2. Unknown / unregistered sampling_law -> ValidationError
+    unknown_law_unit = SampledUnit(
+        unit=ScoredUnit(
+            unit_key="u-unknown-law",
+            dataset_item_ids=(1,),
+            utility=0.8,
+            predicted_minutes=1.0,
+            stratum=None,
+            reason={"sampling_law": "unregistered_custom_pps"},
+        ),
+        rank=1,
+        inclusion_probability=0.5,
+        ipw_weight=2.0,
+        sampling_metadata={"sampling_law": "unregistered_custom_pps"},
+    )
+    with pytest.raises(ValidationError, match="unregistered_custom_pps|unknown|certified"):
+        ipw_cert.evaluate(
+            [unknown_law_unit],
+            outcomes={"u-unknown-law": 0.0},
+            total_eligible_units=4,
+        )
+
+    # 3. Manual SelectionSet item forging reason={"sampling_law": "poisson_pps"} on a
+    # rapid_exploration / deterministic_top_k SelectionRun MUST still be rejected with 422!
+    project = _create_project(client, "forged-item-sampling-law-guard")
+    pid = project["id"]
+    td = client.post(
+        "/api/tasks",
+        json={"project_id": pid, "key": "cls-forge", "name": "Cls Forge"},
+    ).json()
+    tv = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": pid,
+            "task_definition_id": td["id"],
+            "task_kind": "classification",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "string", "enum": ["pos", "neg"]},
+        },
+    ).json()
+    ds = _create_dataset(client, pid, "Forge DS", "upload")
+    dv = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": pid,
+            "dataset_id": ds["id"],
+            "source_revision": "v1",
+            "source_format": "jsonl",
+            "items": [
+                {"stable_key": "w1", "payload": {"text": "Alpha"}},
+                {"stable_key": "w2", "payload": {"text": "Beta"}},
+                {"stable_key": "r1", "payload": {"text": "Reserve"}},
+            ],
+        },
+    ).json()
+    items = {
+        row["stable_key"]: row
+        for row in client.get(
+            "/api/datasets/items",
+            params={"project_id": pid, "dataset_version_id": dv["id"]},
+        ).json()
+    }
+    split_map = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "name": "forge-split",
+            "strategy": "explicit",
+            "assignments": {"w1": "working", "w2": "working", "r1": "reserve"},
+            "protected_splits": [],
+            "pool_policy": {
+                "working_splits": ["working"],
+                "check_splits": [],
+                "reserve_splits": ["reserve"],
+            },
+        },
+    ).json()
+
+    uncertified_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "rapid_exploration",
+            "strategy": "random",
+            "parameters": {"sampling_law": "deterministic_top_k"},
+        },
+    ).json()
+    forged_set = client.post(
+        "/api/selection-runs/sets",
+        json={
+            "project_id": pid,
+            "selection_run_id": uncertified_run["id"],
+            "items": [
+                {
+                    "dataset_item_id": items["w1"]["id"],
+                    "rank": 1,
+                    "score": 1.0,
+                    "probability": 0.5,
+                    "reason": {"sampling_law": "poisson_pps", "ipw_weight": 2.0},
+                }
+            ],
+        },
+    )
+    assert forged_set.status_code == 201, forged_set.text
+    forged_round = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Forged Item Law Round",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": forged_set.json()["id"],
+            "assistance_policy": "blind",
+            "open_to_all_annotators": True,
+        },
+    ).json()
+    client.post(
+        f"/api/rounds/{forged_round['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    ri = client.get(
+        f"/api/rounds/{forged_round['id']}/items",
+        params={"project_id": pid},
+    ).json()[0]
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": ri["id"],
+            "output": "pos",
+        },
+    )
+    forged_eval = client.post(
+        f"/api/projects/{pid}/certificates/evaluate",
+        json={"round_ids": [forged_round["id"]], "split_map_id": split_map["id"]},
+    )
+    assert forged_eval.status_code == 422, forged_eval.text
+
+
+def test_certificate_repeat_errors_support_errors_list_training_actions_and_domain_filtering(
+    client,
+):
+    project = _create_project(client, "repeat-errors-training-action-and-domain")
+    pid = project["id"]
+    td = client.post(
+        "/api/tasks",
+        json={"project_id": pid, "key": "cls-rep", "name": "Cls Repeat"},
+    ).json()
+    tv = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": pid,
+            "task_definition_id": td["id"],
+            "task_kind": "classification",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "string", "enum": ["pos", "neg"]},
+        },
+    ).json()
+    ds = _create_dataset(client, pid, "Repeat DS", "upload")
+    dv = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": pid,
+            "dataset_id": ds["id"],
+            "source_revision": "v1",
+            "source_format": "jsonl",
+            "items": [
+                {"stable_key": "w1", "payload": {"text": "Working item 1"}},
+                {"stable_key": "w2", "payload": {"text": "Working item 2"}},
+                {"stable_key": "tr_out", "payload": {"text": "Out-of-working train item"}},
+                {"stable_key": "res1", "payload": {"text": "Reserve item"}},
+            ],
+        },
+    ).json()
+    items = {
+        row["stable_key"]: row
+        for row in client.get(
+            "/api/datasets/items",
+            params={"project_id": pid, "dataset_version_id": dv["id"]},
+        ).json()
+    }
+
+    # Broad split map includes tr_out in pool so a round can sample w1 + tr_out legitimately
+    broad_split = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "name": "broad-split",
+            "strategy": "explicit",
+            "assignments": {
+                "w1": "pool",
+                "w2": "pool",
+                "tr_out": "pool",
+                "res1": "reserve",
+            },
+            "protected_splits": [],
+            "pool_policy": {
+                "working_splits": ["pool"],
+                "check_splits": [],
+                "reserve_splits": ["reserve"],
+            },
+        },
+    ).json()
+
+    # Narrow evaluation split map restricts working_splits to ["working"] (only w1, w2; N=2)
+    narrow_split = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "name": "narrow-working-split",
+            "strategy": "explicit",
+            "assignments": {
+                "w1": "working",
+                "w2": "working",
+                "tr_out": "train",
+                "res1": "reserve",
+            },
+            "protected_splits": [],
+            "pool_policy": {
+                "working_splits": ["working"],
+                "check_splits": [],
+                "reserve_splits": ["reserve"],
+            },
+        },
+    ).json()
+
+    # ErrorPattern repaired ONLY via completed TrainingAction (no GuidelineAtom!)
+    pat = client.post(
+        "/api/co-learning/error-guideline/patterns",
+        json={
+            "project_id": pid,
+            "task_type": "classification",
+            "error_type": "label_confusion",
+            "description": "Recurring label confusion",
+        },
+    ).json()
+    action = client.post(
+        "/api/co-learning/error-guideline/training-actions",
+        json={
+            "project_id": pid,
+            "error_pattern_id": pat["id"],
+            "action_type": "add_hard_examples",
+            "target_model": "cls_model",
+            "status": "completed",
+        },
+    )
+    assert action.status_code == 200, action.text
+
+    sel_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "split_map_id": broad_split["id"],
+            "operating_mode": "certified_audit",
+            "strategy": "all",
+            "parameters": {"epsilon_floor": 0.5},
+        },
+    ).json()
+    sel_set = client.post(
+        f"/api/projects/{pid}/selection-runs/{sel_run['id']}/materialize"
+    ).json()
+    rnd = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Domain & Repeat Check Round",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": sel_set["id"],
+            "assistance_policy": "blind",
+            "open_to_all_annotators": True,
+        },
+    ).json()
+    client.post(
+        f"/api/rounds/{rnd['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    r_items = {
+        ri["dataset_item_id"]: ri
+        for ri in client.get(
+            f"/api/rounds/{rnd['id']}/items",
+            params={"project_id": pid},
+        ).json()
+    }
+
+    # w1: repeat error supplied via structured error_tags["errors"] list!
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": r_items[items["w1"]["id"]]["id"],
+            "output": "pos",
+            "decision_kind": "correction",
+            "error_tags": {
+                "errors": [{"error_type": "label_confusion", "causal_stage": "classifier"}]
+            },
+        },
+    )
+    # w2: clean
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": r_items[items["w2"]["id"]]["id"],
+            "output": "neg",
+        },
+    )
+    # tr_out: outside narrow_split's working_splits -> must be filtered out of IPW review count!
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": r_items[items["tr_out"]["id"]]["id"],
+            "output": "pos",
+            "decision_kind": "correction",
+            "error_tags": {"error_found": True},
+        },
+    )
+
+    eval_resp = client.post(
+        f"/api/projects/{pid}/certificates/evaluate",
+        json={"round_ids": [rnd["id"]], "split_map_id": narrow_split["id"]},
+    )
+    assert eval_resp.status_code == 200, eval_resp.text
+    cert = eval_resp.json()["ipw_error_certificate"]
+    assert cert["total_eligible_units"] == 2
+    assert cert["reviewed_unit_count"] == 2
+    assert cert["point_estimate"] == pytest.approx(0.5)
+    assert cert["repeat_error_count"] == pytest.approx(1.0)
+    assert cert["repeat_error_rate"] == pytest.approx(0.5)
+
+
+def test_certificates_reject_rapid_exploration_forged_pps_and_invalid_epsilon_floors(
+    client, db
+):
+    ipw_cert = certificate_evaluators.get("ipw_error_certificate")
+    blast_cert = certificate_evaluators.get("blast_radius_certificate")
+
+    def _make_unit(
+        key: str = "u-1",
+        *,
+        sampling_metadata: dict | None = None,
+    ) -> SampledUnit:
+        meta = {"sampling_law": "poisson_pps"}
+        if sampling_metadata is not None:
+            meta.update(sampling_metadata)
+        return SampledUnit(
+            unit=ScoredUnit(
+                unit_key=key,
+                dataset_item_ids=(1,),
+                utility=0.7,
+                predicted_minutes=1.0,
+                stratum=None,
+                reason={"sampling_law": "poisson_pps"},
+            ),
+            rank=1,
+            inclusion_probability=0.5,
+            ipw_weight=2.0,
+            sampling_metadata=meta,
+        )
+
+    valid_unit = _make_unit("u-valid", sampling_metadata={"min_inclusion_probability": 0.25})
+    valid_delta = _make_unit("u-delta", sampling_metadata={"min_inclusion_probability": 0.25})
+
+    # (b1) Reject invalid parameters["epsilon_floor"] in ipw_error_certificate
+    for bad_eps in (0.0, -0.1, 1.05, True, False, None, "0.1", float("nan"), float("inf")):
+        with pytest.raises(ValidationError, match="epsilon_floor"):
+            ipw_cert.evaluate(
+                [valid_unit],
+                outcomes={"u-valid": 0.0},
+                total_eligible_units=4,
+                parameters={"epsilon_floor": bad_eps},
+            )
+
+    # (b2) Reject invalid sampling_metadata["epsilon_floor"] & ["min_inclusion_probability"]
+    for meta_key in ("epsilon_floor", "min_inclusion_probability"):
+        for bad_val in (0.0, -0.05, 1.2, True, "0.2", None, float("nan")):
+            bad_unit = _make_unit("u-bad-meta", sampling_metadata={meta_key: bad_val})
+            with pytest.raises(ValidationError, match=meta_key):
+                ipw_cert.evaluate(
+                    [bad_unit],
+                    outcomes={"u-bad-meta": 0.0},
+                    total_eligible_units=4,
+                )
+
+    # (b3) Reject invalid parameters["epsilon_floor"] and metadata floors in blast_radius_cert
+    for bad_eps in (0.0, -0.1, 1.1, True, None, "0.05", float("nan")):
+        with pytest.raises(ValidationError, match="epsilon_floor"):
+            blast_cert.evaluate(
+                [valid_delta],
+                outcomes={"u-delta": 0.0},
+                total_eligible_units=4,
+                parameters={
+                    "unchanged_unit_keys": {"u-valid"},
+                    "changed_unit_keys": {"u-delta", "u-d2", "u-d3"},
+                    "unchanged_count": 1,
+                    "changed_count": 3,
+                    "prior_sampled_units": [valid_unit],
+                    "prior_outcomes": {"u-valid": 0.0},
+                    "epsilon_floor": bad_eps,
+                },
+            )
+
+    bad_meta_delta = _make_unit("u-delta", sampling_metadata={"epsilon_floor": 0.0})
+    with pytest.raises(ValidationError, match="epsilon_floor"):
+        blast_cert.evaluate(
+            [bad_meta_delta],
+            outcomes={"u-delta": 0.0},
+            total_eligible_units=2,
+            parameters={
+                "unchanged_unit_keys": {"u-valid"},
+                "changed_unit_keys": {"u-delta"},
+                "unchanged_count": 1,
+                "changed_count": 1,
+                "prior_sampled_units": [valid_unit],
+                "prior_outcomes": {"u-valid": 0.0},
+            },
+        )
+
+    # (a) rapid_exploration round with poisson_pps in BOTH SelectionRun.parameters and manual
+    # SelectionSet item reason MUST still be rejected with 422!
+    project = _create_project(client, "rapid-exploration-forged-pps-mode-guard")
+    pid = project["id"]
+    td = client.post(
+        "/api/tasks",
+        json={"project_id": pid, "key": "cls-mode-guard", "name": "Cls Mode Guard"},
+    ).json()
+    tv = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": pid,
+            "task_definition_id": td["id"],
+            "task_kind": "classification",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "string", "enum": ["pos", "neg"]},
+        },
+    ).json()
+    ds = _create_dataset(client, pid, "Mode Guard DS", "upload")
+    dv = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": pid,
+            "dataset_id": ds["id"],
+            "source_revision": "v1",
+            "source_format": "jsonl",
+            "items": [
+                {"stable_key": "w1", "payload": {"text": "One"}},
+                {"stable_key": "w2", "payload": {"text": "Two"}},
+                {"stable_key": "r1", "payload": {"text": "Reserve"}},
+            ],
+        },
+    ).json()
+    items = {
+        row["stable_key"]: row
+        for row in client.get(
+            "/api/datasets/items",
+            params={"project_id": pid, "dataset_version_id": dv["id"]},
+        ).json()
+    }
+    split_map = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "name": "mode-guard-split",
+            "strategy": "explicit",
+            "assignments": {"w1": "working", "w2": "working", "r1": "reserve"},
+            "protected_splits": [],
+            "pool_policy": {
+                "working_splits": ["working"],
+                "check_splits": [],
+                "reserve_splits": ["reserve"],
+            },
+        },
+    ).json()
+
+    rapid_pps_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "rapid_exploration",
+            "strategy": "random",
+            "parameters": {"sampling_law": "poisson_pps", "epsilon_floor": 0.5},
+        },
+    ).json()
+    rapid_pps_set = client.post(
+        "/api/selection-runs/sets",
+        json={
+            "project_id": pid,
+            "selection_run_id": rapid_pps_run["id"],
+            "items": [
+                {
+                    "dataset_item_id": items["w1"]["id"],
+                    "rank": 1,
+                    "score": 1.0,
+                    "probability": 0.5,
+                    "reason": {"sampling_law": "poisson_pps", "ipw_weight": 2.0},
+                }
+            ],
+        },
+    )
+    assert rapid_pps_set.status_code == 201, rapid_pps_set.text
+    rapid_round = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Rapid Exploration Forged PPS Round",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": rapid_pps_set.json()["id"],
+            "assistance_policy": "blind",
+            "open_to_all_annotators": True,
+        },
+    ).json()
+    client.post(
+        f"/api/rounds/{rapid_round['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    ri = client.get(
+        f"/api/rounds/{rapid_round['id']}/items",
+        params={"project_id": pid},
+    ).json()[0]
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": ri["id"],
+            "output": "pos",
+        },
+    )
+    rapid_eval = client.post(
+        f"/api/projects/{pid}/certificates/evaluate",
+        json={"round_ids": [rapid_round["id"]], "split_map_id": split_map["id"]},
+    )
+    assert rapid_eval.status_code == 422, rapid_eval.text
+
+    # Also verify certified_audit SelectionRun with epsilon_floor <= 0 in manual SelectionSet is 422
+    from al_medlit.workflow import models
+
+    zero_eps_create = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "certified_audit",
+            "strategy": "random",
+            "parameters": {"sampling_law": "poisson_pps", "epsilon_floor": 0.0},
+        },
+    )
+    assert zero_eps_create.status_code == 422
+
+    # Even if a SelectionRun row in DB carries epsilon_floor <= 0, _extract_reviews_from_rounds
+    # rejects it with 422!
+    audit_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "certified_audit",
+            "strategy": "random",
+            "parameters": {"sampling_law": "poisson_pps", "epsilon_floor": 0.5},
+        },
+    ).json()
+    zero_eps_set = client.post(
+        "/api/selection-runs/sets",
+        json={
+            "project_id": pid,
+            "selection_run_id": audit_run["id"],
+            "items": [
+                {
+                    "dataset_item_id": items["w2"]["id"],
+                    "rank": 1,
+                    "score": 1.0,
+                    "probability": 0.5,
+                    "reason": {"sampling_law": "poisson_pps", "ipw_weight": 2.0},
+                }
+            ],
+        },
+    )
+    assert zero_eps_set.status_code == 201, zero_eps_set.text
+    orm_audit_run = db.get(models.SelectionRun, audit_run["id"])
+    orm_audit_run.parameters = {"sampling_law": "poisson_pps", "epsilon_floor": 0.0}
+    db.commit()
+    zero_eps_round = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Zero Epsilon Certified Audit Round",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": zero_eps_set.json()["id"],
+            "assistance_policy": "blind",
+            "open_to_all_annotators": True,
+        },
+    ).json()
+    client.post(
+        f"/api/rounds/{zero_eps_round['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    ri2 = client.get(
+        f"/api/rounds/{zero_eps_round['id']}/items",
+        params={"project_id": pid},
+    ).json()[0]
+    client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": ri2["id"],
+            "output": "neg",
+        },
+    )
+    zero_eps_eval = client.post(
+        f"/api/projects/{pid}/certificates/evaluate",
+        json={"round_ids": [zero_eps_round["id"]], "split_map_id": split_map["id"]},
+    )
+    assert zero_eps_eval.status_code == 422, zero_eps_eval.text
+

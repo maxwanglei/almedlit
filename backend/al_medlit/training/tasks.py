@@ -102,16 +102,18 @@ def reconcile_training_runs_task() -> list[int]:
     reject_on_worker_lost=True,
 )
 def execute_feedback_scoring_task(feedback_run_id: int) -> int:
+    from al_medlit.core.database import register_models
     from al_medlit.workflow.services.feedback_scoring import (
         execute_feedback_scoring_run,
     )
 
+    register_models()
     db = SessionLocal()
     try:
         with _feedback_scoring_heartbeat(feedback_run_id):
             run = execute_feedback_scoring_run(
                 db,
-                get_object_storage(),
+                None,
                 feedback_run_id=feedback_run_id,
             )
         return run.id
@@ -121,10 +123,12 @@ def execute_feedback_scoring_task(feedback_run_id: int) -> int:
 
 @app.task(name="al_medlit.workflow.reconcile_feedback_scoring")
 def reconcile_feedback_scoring_task() -> dict[str, list[int]]:
+    from al_medlit.core.database import register_models
     from al_medlit.workflow.services.feedback_scoring import (
         reconcile_feedback_scoring_runs,
     )
 
+    register_models()
     db = SessionLocal()
     try:
         result = reconcile_feedback_scoring_runs(db)

@@ -41,6 +41,7 @@ describe("OverviewScreen", () => {
   it("shows the staged research loop and deep-links model development", async () => {
     const onOpenTraining = vi.fn();
     const onOpenModels = vi.fn();
+    const onOpenLearning = vi.fn();
     const data: PlatformProjectData = {
       ...EMPTY_PLATFORM_PROJECT_DATA,
       projectModules: {
@@ -83,6 +84,7 @@ describe("OverviewScreen", () => {
         onOpenData={vi.fn()}
         onOpenTraining={onOpenTraining}
         onOpenModels={onOpenModels}
+        onOpenLearning={onOpenLearning}
       />,
     );
 
@@ -108,11 +110,20 @@ describe("OverviewScreen", () => {
       screen.getByRole("article", { name: "HPC and LLM serving roadmap" }),
     ).toBeTruthy();
     expect(screen.getByText("Predictions capability available")).toBeTruthy();
-    expect(screen.queryByText("Active learning capability available")).toBeNull();
-    expect(screen.getAllByText("Planned for a future release")).toHaveLength(2);
+    expect(screen.getByText("Active learning capability available")).toBeTruthy();
+    expect(screen.getAllByText("Planned for a future release")).toHaveLength(1);
     expect(screen.getAllByText("Not available in this workspace")).toHaveLength(
       1,
     );
+    const activeLearningCard = within(
+      screen.getByRole("article", { name: "Active learning readiness" }),
+    );
+    const openLearningLink = activeLearningCard.getByRole("link", {
+      name: /Open active learning/,
+    });
+    expect(openLearningLink.getAttribute("href")).toBe("/projects/1/learning");
+    openLearningLink.click();
+    expect(onOpenLearning).toHaveBeenCalledTimes(1);
     const roadmap = screen.getByLabelText(
       "Research loop capability roadmap",
     );

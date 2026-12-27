@@ -1,19 +1,38 @@
 """HTTP routes for the canonical learning workflow."""
 
-from fastapi import APIRouter, Depends, Query, status
+from dataclasses import asdict
+
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
+from al_medlit.co_learning.error_guideline_learning.error_schema import (
+    error_taxonomy_presets,
+)
+from al_medlit.core.config import settings
 from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import ServiceUnavailableError
-from al_medlit.training.tasks import enqueue_feedback_scoring
+from al_medlit.core.storage import get_object_storage
+from al_medlit.training.tasks import (
+    enqueue_feedback_scoring as _default_enqueue_feedback_scoring,
+)
 from al_medlit.workflow import schemas, service
+from al_medlit.workflow.acquisition import (
+    acquisition_utilities,
+    certificate_evaluators,
+    evaluate_project_certificates,
+    operating_modes,
+    sampling_laws,
+    signal_producers,
+)
 
 from .shared import (
     _read,
     _write,
 )
+
+enqueue_feedback_scoring = _default_enqueue_feedback_scoring
 
 router = APIRouter(tags=["workflow"])
 
@@ -229,6 +248,7 @@ def materialize_feedback_run(
     feedback_run_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
     _write(
         db,
@@ -245,18 +265,43 @@ def materialize_feedback_run(
     )
     if dispatch.should_enqueue:
         run_id = dispatch.run.id
-        try:
-            enqueue_feedback_scoring(run_id)
-        except Exception as exc:
-            if service.handle_feedback_scoring_dispatch_failure(
-                db,
-                run_id,
-                failure_code="broker_dispatch_failed",
-                failure_reason=str(exc)[:4000] or "Feedback scoring dispatch failed",
+        if (
+            settings.celery_task_always_eager
+            and enqueue_feedback_scoring is _default_enqueue_feedback_scoring
+        ):
+            storage = None
+            if (
+                request is not None
+                and get_object_storage in request.app.dependency_overrides
+                and service.feedback_run_needs_object_storage(dispatch.run)
             ):
-                raise ServiceUnavailableError(
-                    "Feedback scoring worker queue is unavailable. Please retry."
-                ) from exc
+                storage = request.app.dependency_overrides[get_object_storage]()
+            try:
+                service.execute_feedback_scoring_run(
+                    db,
+                    storage,
+                    feedback_run_id=run_id,
+                )
+            except Exception as exc:
+                service.handle_feedback_scoring_dispatch_failure(
+                    db,
+                    run_id,
+                    failure_code=type(exc).__name__[:80],
+                    failure_reason=str(exc)[:4000] or "Feedback scoring execution failed",
+                )
+        else:
+            try:
+                enqueue_feedback_scoring(run_id)
+            except Exception as exc:
+                if service.handle_feedback_scoring_dispatch_failure(
+                    db,
+                    run_id,
+                    failure_code="broker_dispatch_failed",
+                    failure_reason=str(exc)[:4000] or "Feedback scoring dispatch failed",
+                ):
+                    raise ServiceUnavailableError(
+                        "Feedback scoring worker queue is unavailable. Please retry."
+                    ) from exc
         db.expire_all()
     return service.get_feedback_run(
         db,
@@ -320,3 +365,51 @@ def list_feedback_candidates(
         module="learning",
     )
     return service.list_feedback_candidates(db, project_id, feedback_set_version_id)
+
+
+@router.get(
+    "/acquisition/descriptors",
+    response_model=schemas.AcquisitionDescriptorsRead,
+)
+def get_acquisition_descriptors(
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    return {
+        "operating_modes": [asdict(d) for d in operating_modes.list_descriptors()],
+        "signal_producers": [asdict(d) for d in signal_producers.list_descriptors()],
+        "acquisition_utilities": [asdict(d) for d in acquisition_utilities.list_descriptors()],
+        "sampling_laws": [asdict(d) for d in sampling_laws.list_descriptors()],
+        "certificate_evaluators": [asdict(d) for d in certificate_evaluators.list_descriptors()],
+        "error_taxonomy_presets": [p.to_dict() for p in error_taxonomy_presets.list()],
+    }
+
+
+@router.post(
+    "/projects/{project_id}/certificates/evaluate",
+    response_model=schemas.CertificateEvaluateRead,
+)
+def evaluate_certificates(
+    project_id: int,
+    payload: schemas.CertificateEvaluateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _read(db, current_user, project_id, min_role="trainer", module="learning")
+    return evaluate_project_certificates(
+        db,
+        project_id=project_id,
+        round_ids=payload.round_ids,
+        cycle_id=payload.cycle_id,
+        split_map_id=payload.split_map_id,
+        unit_mode=payload.unit_mode,
+        estimator=payload.estimator,
+        confidence_level=payload.confidence_level,
+        target_error_ceiling=payload.target_error_ceiling,
+        prior_round_ids=payload.prior_round_ids,
+        prior_feedback_set_version_id=payload.prior_feedback_set_version_id,
+        current_feedback_set_version_id=payload.current_feedback_set_version_id,
+        max_expert_hours=payload.max_expert_hours,
+        max_repeat_error_rate=payload.max_repeat_error_rate,
+        flip_rate_plateau_threshold=payload.flip_rate_plateau_threshold,
+    )

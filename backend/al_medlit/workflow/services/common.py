@@ -56,6 +56,14 @@ _SENSITIVE_TRAINING_CONFIG_FRAGMENTS = {
     "secret",
     "storage_key",
 }
+_STRUCTURED_RECORD_FIELD_ROLES = {"value", "condition", "identifier"}
+_CONCEPT_MAPPING_RELATIONS = {
+    "exact",
+    "broader",
+    "narrower",
+    "unmapped_new_concept",
+    "ambiguous",
+}
 
 
 def _normalized_sha256(value: str) -> str:
@@ -98,6 +106,13 @@ def _task_output_hash(task: models.TaskVersion, output: Any) -> str:
         and isinstance(output.get("entities"), list)
     ):
         output = {**output, "entities": sorted(output["entities"], key=_canonical_hash)}
+    elif getattr(task, "task_kind", None) == "concept_linking" and isinstance(output, dict):
+        normalized = dict(output)
+        normalized.setdefault("mapping_relation", "exact")
+        raw_ids = normalized.get("concept_ids")
+        if isinstance(raw_ids, list) and all(isinstance(item, str) for item in raw_ids):
+            normalized["concept_ids"] = sorted(raw_ids)
+        output = normalized
     return _canonical_hash(output)
 
 
@@ -144,6 +159,282 @@ def _validate_schema_instance(
     )
 
 
+def _validate_structured_record_anchors(anchors: Any, *, label: str) -> None:
+    if not isinstance(anchors, list):
+        raise ValidationError(f"{label} anchors must be a list of anchor objects")
+    for anchor in anchors:
+        if not isinstance(anchor, dict):
+            raise ValidationError(f"{label} anchors entries must each be an object")
+        kind = anchor.get("kind")
+        locator = anchor.get("locator")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValidationError(f"{label} anchor kind must be a non-empty string")
+        if not isinstance(locator, dict):
+            raise ValidationError(f"{label} anchor locator must be an object")
+
+
+def _parse_structured_record_fields_spec(
+    schema: dict,
+    *,
+    label: str,
+) -> tuple[set[str], dict[str, tuple[bool, bool]]]:
+    raw_fields = schema.get("fields")
+    if raw_fields is None:
+        return set(), {}
+
+    entries: list[tuple[Any, Any]] = []
+    if isinstance(raw_fields, dict):
+        entries = list(raw_fields.items())
+    elif isinstance(raw_fields, list):
+        for item in raw_fields:
+            if not isinstance(item, dict):
+                raise ValidationError(f"{label} fields spec entries must be objects")
+            entries.append((item.get("name", item.get("key")), item))
+    else:
+        raise ValidationError(f"{label} fields spec must be a list or mapping")
+
+    declared_names: set[str] = set()
+    requirements: dict[str, tuple[bool, bool]] = {}
+    for raw_name, spec in entries:
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValidationError(f"{label} field spec requires a non-empty field name")
+        if not isinstance(spec, dict):
+            raise ValidationError(f"{label} field spec for {raw_name!r} must be an object")
+        role = spec.get("role")
+        if role is not None and (
+            not isinstance(role, str) or role not in _STRUCTURED_RECORD_FIELD_ROLES
+        ):
+            raise ValidationError(
+                f"{label} field {raw_name!r} role must be one of "
+                f"{sorted(_STRUCTURED_RECORD_FIELD_ROLES)}"
+            )
+        required = spec.get("required", False)
+        if not isinstance(required, bool):
+            raise ValidationError(f"{label} field {raw_name!r} required flag must be boolean")
+        nullable = bool(spec.get("nullable", False))
+        declared_names.add(raw_name)
+        requirements[raw_name] = (required, nullable)
+    return declared_names, requirements
+
+
+def _without_undeclared_anchors(
+    payload: dict[str, Any],
+    *,
+    schema_obj: dict[str, Any],
+    declared_names: set[str],
+) -> dict[str, Any]:
+    if "anchors" not in payload or "anchors" in declared_names:
+        return payload
+    props = schema_obj.get("properties")
+    if isinstance(props, dict) and "anchors" in props:
+        return payload
+    req = schema_obj.get("required")
+    if isinstance(req, list) and "anchors" in req:
+        return payload
+    return {key: val for key, val in payload.items() if key != "anchors"}
+
+
+def _prepare_array_records_for_schema(
+    records: list[Any],
+    *,
+    schema: dict[str, Any],
+    declared_names: set[str],
+    label: str,
+) -> list[Any]:
+    item_schema = schema.get("items") if isinstance(schema.get("items"), dict) else {}
+    prepared: list[Any] = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValidationError(f"{label} records must each be a dictionary")
+        if "anchors" in record:
+            _validate_structured_record_anchors(record["anchors"], label=label)
+        prepared.append(
+            _without_undeclared_anchors(
+                record,
+                schema_obj=item_schema,
+                declared_names=declared_names,
+            )
+        )
+    return prepared
+
+
+def _validate_structured_record_output(
+    task: models.TaskVersion,
+    value: Any,
+    *,
+    label: str,
+) -> None:
+    schema = task.output_schema if isinstance(task.output_schema, dict) else {}
+    declared_names, field_requirements = _parse_structured_record_fields_spec(
+        schema,
+        label=label,
+    )
+    schema_type = schema.get("type")
+    requires_array = schema_type == "array"
+    allows_array = requires_array or (
+        isinstance(schema_type, list) and "array" in schema_type
+    )
+    schema_properties = (
+        schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    )
+    schema_required = schema.get("required") if isinstance(schema.get("required"), list) else []
+
+    validate_each_record_against_schema = False
+    if requires_array:
+        if not isinstance(value, list):
+            raise ValidationError(f"{label} must be a list of structured record objects")
+        sanitized = _prepare_array_records_for_schema(
+            value,
+            schema=schema,
+            declared_names=declared_names,
+            label=label,
+        )
+        _validate_schema_instance(schema, sanitized, label=label, contract_label="task output")
+        records = value
+    elif allows_array and isinstance(value, list):
+        sanitized = _prepare_array_records_for_schema(
+            value,
+            schema=schema,
+            declared_names=declared_names,
+            label=label,
+        )
+        _validate_schema_instance(schema, sanitized, label=label, contract_label="task output")
+        records = value
+    else:
+        if not isinstance(value, dict):
+            raise ValidationError(f"{label} must be a structured record object")
+        if "anchors" in value:
+            _validate_structured_record_anchors(value["anchors"], label=label)
+        if "records" in value and "records" not in declared_names:
+            raw_records = value["records"]
+            if not isinstance(raw_records, list):
+                raise ValidationError(f"{label} records must be a list of record objects")
+            records = raw_records
+            if "records" in schema_properties or "records" in schema_required:
+                _validate_schema_instance(
+                    schema,
+                    _without_undeclared_anchors(
+                        value,
+                        schema_obj=schema,
+                        declared_names=declared_names,
+                    ),
+                    label=label,
+                    contract_label="task output",
+                )
+            else:
+                validate_each_record_against_schema = True
+        else:
+            records = [value]
+            if "fields" in schema_properties or "fields" in schema_required:
+                _validate_schema_instance(
+                    schema,
+                    _without_undeclared_anchors(
+                        value,
+                        schema_obj=schema,
+                        declared_names=declared_names,
+                    ),
+                    label=label,
+                    contract_label="task output",
+                )
+            else:
+                validate_each_record_against_schema = True
+
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValidationError(f"{label} records must each be a dictionary")
+        if "anchors" in record:
+            _validate_structured_record_anchors(record["anchors"], label=label)
+        if "fields" in record and "fields" not in declared_names:
+            if not isinstance(record["fields"], dict):
+                raise ValidationError(f"{label} record fields must be a dictionary")
+            field_values = record["fields"]
+        else:
+            field_values = record
+
+        if not requires_array and validate_each_record_against_schema:
+            _validate_schema_instance(
+                schema,
+                _without_undeclared_anchors(
+                    field_values,
+                    schema_obj=schema,
+                    declared_names=declared_names,
+                ),
+                label=label,
+                contract_label="task output",
+            )
+
+        for field_name, (is_required, nullable) in field_requirements.items():
+            if not is_required:
+                continue
+            if field_name not in field_values or (
+                field_values[field_name] is None and not nullable
+            ):
+                raise ValidationError(
+                    f"{label} is missing required structured_record field {field_name!r}"
+                )
+
+
+def _validate_concept_linking_output(
+    task: models.TaskVersion,
+    value: Any,
+    *,
+    label: str,
+) -> None:
+    _validate_schema_instance(
+        task.output_schema,
+        value,
+        label=label,
+        contract_label="task output",
+    )
+    if not isinstance(value, dict):
+        raise ValidationError(f"{label} must be a concept_linking object")
+
+    concept_ids = value.get("concept_ids")
+    if (
+        "concept_ids" not in value
+        or not isinstance(concept_ids, list)
+        or any(not isinstance(cid, str) or not cid.strip() for cid in concept_ids)
+    ):
+        raise ValidationError(
+            f"{label} requires concept_ids as a list of non-empty concept identifier strings"
+        )
+
+    if "mapping_relation" in value:
+        mapping_relation = value["mapping_relation"]
+        if (
+            not isinstance(mapping_relation, str)
+            or mapping_relation not in _CONCEPT_MAPPING_RELATIONS
+        ):
+            raise ValidationError(
+                f"{label} mapping_relation must be one of "
+                f"{sorted(_CONCEPT_MAPPING_RELATIONS)}"
+            )
+    else:
+        mapping_relation = "exact"
+
+    if mapping_relation in {"exact", "broader", "narrower"} and not concept_ids:
+        raise ValidationError(
+            f"{label} requires non-empty concept_ids when mapping_relation is "
+            f"{mapping_relation!r}"
+        )
+    if mapping_relation == "unmapped_new_concept" and concept_ids:
+        raise ValidationError(
+            f"{label} requires empty concept_ids when mapping_relation is "
+            "'unmapped_new_concept'"
+        )
+
+    if "selected_candidates" in value:
+        selected_candidates = value["selected_candidates"]
+        if not isinstance(selected_candidates, list) or any(
+            not isinstance(entry, dict) for entry in selected_candidates
+        ):
+            raise ValidationError(
+                f"{label} selected_candidates must be a list of candidate objects"
+            )
+    if "rationale" in value and not isinstance(value["rationale"], str):
+        raise ValidationError(f"{label} rationale must be a string")
+
+
 def _validate_task_input(
     task: models.TaskVersion,
     value: Any,
@@ -164,6 +455,13 @@ def _validate_task_output(
     *,
     label: str,
 ) -> None:
+    task_kind = getattr(task, "task_kind", None)
+    if task_kind == "structured_record":
+        _validate_structured_record_output(task, value, label=label)
+        return
+    if task_kind == "concept_linking":
+        _validate_concept_linking_output(task, value, label=label)
+        return
     _validate_schema_instance(
         task.output_schema,
         value,

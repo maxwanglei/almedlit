@@ -209,8 +209,13 @@ def list_round_work_items(
     if dataset.source_format == "project_corpus":
         fields.update({"document_id", "title", "external_id"})
     result = []
-    for round_item, dataset_item in service.list_round_work_items(
-        db, project_id, round_id, limit=limit, offset=offset,
+    for round_item, dataset_item in service.load_round_work(
+        db,
+        project_id,
+        round_id,
+        current_user,
+        limit=limit,
+        offset=offset,
     ):
         payload = {key: value for key, value in dataset_item.payload.items() if key in fields}
         result.append({

@@ -4,7 +4,9 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Eye,
+  Highlighter,
   Save,
   Send,
   X,
@@ -29,6 +31,16 @@ import type {
   RoundWorkRound,
   TaskVersion,
 } from "./types";
+import {
+  ConceptLinkingEditor,
+  ErrorQuickTags,
+  extractCandidateConcepts,
+  formatStructuredEditorValue,
+  hasStructuredFields,
+  parseConceptLinkingOutput,
+  parseStructuredRecordOutput,
+  StructuredRecordEditor,
+} from "./WorkbenchStructuredEditors";
 
 interface RoundWorkbenchProps {
   round: RoundWorkRound;
@@ -124,10 +136,17 @@ function editorValue(task: TaskVersion, output: unknown): string {
   ) {
     return String((output as Record<string, unknown>).completion);
   }
+  if (task.task_kind === "structured_record") {
+    return formatStructuredEditorValue(task, output);
+  }
   return JSON.stringify(output, null, 2);
 }
 
-function parsedOutput(task: TaskVersion, value: string): unknown {
+function parsedOutput(
+  task: TaskVersion,
+  value: string,
+  itemPayload?: Record<string, unknown> | null,
+): unknown {
   if (task.task_kind === "regression") {
     const number = Number(value);
     if (!value.trim() || !Number.isFinite(number)) throw new Error("Enter a valid numeric value.");
@@ -143,6 +162,12 @@ function parsedOutput(task: TaskVersion, value: string): unknown {
   if (["generation", "instruction_tuning"].includes(task.task_kind)) {
     return task.output_schema.type === "object" ? { completion: value } : value;
   }
+  if (task.task_kind === "structured_record") {
+    return parseStructuredRecordOutput(task, value);
+  }
+  if (task.task_kind === "concept_linking") {
+    return parseConceptLinkingOutput(value, extractCandidateConcepts(itemPayload));
+  }
   try {
     return JSON.parse(value);
   } catch {
@@ -153,16 +178,40 @@ function parsedOutput(task: TaskVersion, value: string): unknown {
 function AnnotationEditor({
   task,
   value,
+  payload,
   disabled,
   error,
   onChange,
 }: {
   task: TaskVersion;
   value: string;
+  payload?: Record<string, unknown> | null;
   disabled: boolean;
   error: string | null;
   onChange: (value: string) => void;
 }): React.ReactElement {
+  if (task.task_kind === "structured_record" && hasStructuredFields(task)) {
+    return (
+      <StructuredRecordEditor
+        task={task}
+        value={value}
+        disabled={disabled}
+        error={error}
+        onChange={onChange}
+      />
+    );
+  }
+  if (task.task_kind === "concept_linking") {
+    return (
+      <ConceptLinkingEditor
+        value={value}
+        payload={payload}
+        disabled={disabled}
+        error={error}
+        onChange={onChange}
+      />
+    );
+  }
   const values = enumValues(task);
   if (task.task_kind === "classification" && values.length) {
     return (
@@ -289,6 +338,21 @@ export default function RoundWorkbench({
     useState<Record<number, FeedbackReveal>>({});
   const [feedbackDisposition, setFeedbackDisposition] =
     useState<FeedbackDisposition | "">("");
+  const [selectedErrorTypes, setSelectedErrorTypes] = useState<string[]>([]);
+  const [selectedAttribution, setSelectedAttribution] = useState<string | null>(null);
+  const [markingEvidence, setMarkingEvidence] = useState(false);
+  const [timerDisplaySeconds, setTimerDisplaySeconds] = useState(0);
+  const timerRef = useRef<{
+    activeMs: number;
+    evidenceMs: number;
+    markingEvidence: boolean;
+    lastTickAt: number | null;
+  }>({
+    activeMs: 0,
+    evidenceMs: 0,
+    markingEvidence: false,
+    lastTickAt: null,
+  });
   const [labelSourceKind, setLabelSourceKind] =
     useState<"human" | "adjudicated">("human");
   const [labelSourceTouched, setLabelSourceTouched] = useState(false);
@@ -542,9 +606,95 @@ export default function RoundWorkbench({
     setEditorText(editorValue(task, currentDecision?.output));
     setRationale(currentDecision?.rationale ?? "");
     setFeedbackDisposition("");
+    const existingTags =
+      currentDecision?.error_tags &&
+      typeof currentDecision.error_tags === "object" &&
+      !Array.isArray(currentDecision.error_tags)
+        ? currentDecision.error_tags
+        : null;
+    setSelectedErrorTypes(
+      existingTags && Array.isArray(existingTags.error_types)
+        ? existingTags.error_types.filter(
+            (item): item is string => typeof item === "string",
+          )
+        : [],
+    );
+    setSelectedAttribution(
+      existingTags && typeof existingTags.causal_stage === "string"
+        ? existingTags.causal_stage
+        : null,
+    );
     setFieldError(null);
     setError(null);
   }, [currentDecision, currentEditorKey, currentRoundItem?.id, task]);
+
+  const flushTimerSegment = useCallback((): void => {
+    const state = timerRef.current;
+    if (state.lastTickAt !== null) {
+      const delta = Math.max(0, Date.now() - state.lastTickAt);
+      if (state.markingEvidence) {
+        state.evidenceMs += delta;
+      } else {
+        state.activeMs += delta;
+      }
+      state.lastTickAt =
+        typeof document !== "undefined" && document.hidden ? null : Date.now();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (round.status !== "open" || !currentRoundItem) {
+      timerRef.current = {
+        activeMs: 0,
+        evidenceMs: 0,
+        markingEvidence: false,
+        lastTickAt: null,
+      };
+      setMarkingEvidence(false);
+      setTimerDisplaySeconds(0);
+      return;
+    }
+    const startVisible = typeof document === "undefined" || !document.hidden;
+    timerRef.current = {
+      activeMs: 0,
+      evidenceMs: 0,
+      markingEvidence: false,
+      lastTickAt: startVisible ? Date.now() : null,
+    };
+    setMarkingEvidence(false);
+    setTimerDisplaySeconds(0);
+
+    const handleVisibilityChange = (): void => {
+      if (document.hidden) {
+        flushTimerSegment();
+        timerRef.current.lastTickAt = null;
+      } else if (timerRef.current.lastTickAt === null) {
+        timerRef.current.lastTickAt = Date.now();
+      }
+    };
+
+    const interval = window.setInterval(() => {
+      flushTimerSegment();
+      const totalSec = Math.floor(
+        (timerRef.current.activeMs + timerRef.current.evidenceMs) / 1000,
+      );
+      setTimerDisplaySeconds(totalSec);
+    }, 1000);
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [contextIdentity, currentRoundItem, flushTimerSegment, round.status]);
+
+  function toggleEvidenceMarking(): void {
+    if (round.status !== "open" || !currentRoundItem) return;
+    flushTimerSegment();
+    const next = !timerRef.current.markingEvidence;
+    timerRef.current.markingEvidence = next;
+    setMarkingEvidence(next);
+  }
 
   const revealFeedback = useCallback(async (): Promise<void> => {
     if (!currentRoundItem || !round.feedback_available || round.status !== "open") return;
@@ -615,7 +765,7 @@ export default function RoundWorkbench({
     if (!canWriteDecision || !task || !currentRoundItem || currentUserId === null || busy) return;
     let output: unknown;
     try {
-      output = parsedOutput(task, editorText);
+      output = parsedOutput(task, editorText, currentDatasetItem?.payload);
     } catch (caught) {
       setFieldError({ field: "annotation", message: caught instanceof Error ? caught.message : "Invalid annotation." });
       return;
@@ -624,6 +774,29 @@ export default function RoundWorkbench({
       setFieldError({ field: "feedback", message: "Record how the feedback affected this decision." });
       return;
     }
+    const isOpenRound = round.status === "open";
+    let activeReviewSeconds: number | undefined;
+    let evidenceMarkingSeconds: number | undefined;
+    if (isOpenRound) {
+      flushTimerSegment();
+      activeReviewSeconds = Math.round(timerRef.current.activeMs / 10) / 100;
+      evidenceMarkingSeconds = Math.round(timerRef.current.evidenceMs / 10) / 100;
+    }
+    const allowErrorTags =
+      round.assistance_policy !== "blind" &&
+      (feedbackDisposition === "modified" ||
+        feedbackDisposition === "rejected" ||
+        decisionKind === "correction");
+    const errorTags: Record<string, unknown> = {};
+    if (allowErrorTags) {
+      if (selectedErrorTypes.length > 0) {
+        errorTags.error_types = selectedErrorTypes;
+      }
+      if (selectedAttribution) {
+        errorTags.causal_stage = selectedAttribution;
+      }
+    }
+
     const expectedContext = contextIdentity;
     const expectedGen = contextGenerationRef.current;
     const token = startOp(expectedContext, expectedGen);
@@ -640,6 +813,9 @@ export default function RoundWorkbench({
           !currentDecision &&
           round.assistance_policy === "reveal_after_first_pass" &&
           !currentFeedback,
+        ...(activeReviewSeconds !== undefined ? { activeReviewSeconds } : {}),
+        ...(evidenceMarkingSeconds !== undefined ? { evidenceMarkingSeconds } : {}),
+        ...(Object.keys(errorTags).length > 0 ? { errorTags } : {}),
         rationale,
         ...(currentFeedback && feedbackDisposition ? { feedbackDecision: {
           exposureId: currentFeedback.exposure.id,
@@ -647,6 +823,17 @@ export default function RoundWorkbench({
         } } : {}),
       });
       if (!isCurrentContext(expectedContext, expectedGen)) return;
+      if (isOpenRound) {
+        const visible = typeof document === "undefined" || !document.hidden;
+        timerRef.current = {
+          activeMs: 0,
+          evidenceMs: 0,
+          markingEvidence: false,
+          lastTickAt: visible ? Date.now() : null,
+        };
+        setMarkingEvidence(false);
+        setTimerDisplaySeconds(0);
+      }
       setWorkEntry((current) =>
         current && current.context === expectedContext
           ? {
@@ -818,6 +1005,8 @@ export default function RoundWorkbench({
     setEditorText(savedEditorText);
     setRationale(savedRationale);
     setFeedbackDisposition("");
+    setSelectedErrorTypes([]);
+    setSelectedAttribution(null);
     setFieldError(null);
     if (next.kind === "close") {
       onClose();
@@ -868,6 +1057,22 @@ export default function RoundWorkbench({
                 </span>
               ) : null}
             </span>
+            {round.status === "open" ? (
+              <span className="platform-workbench-timer">
+                <Clock size={14} aria-hidden="true" />
+                <span>Review {timerDisplaySeconds}s</span>
+                <button
+                  type="button"
+                  className="platform-text-action"
+                  aria-pressed={markingEvidence}
+                  disabled={busy || !canWriteDecision}
+                  onClick={toggleEvidenceMarking}
+                >
+                  <Highlighter size={14} aria-hidden="true" />
+                  Marking evidence passage
+                </button>
+              </span>
+            ) : null}
           </div>
 
           <div className="platform-workbench-layout">
@@ -922,6 +1127,7 @@ export default function RoundWorkbench({
               <AnnotationEditor
                 task={task}
                 value={editorText}
+                payload={currentDatasetItem.payload}
                 disabled={busy || !canWriteDecision}
                 error={fieldError?.field === "annotation" ? fieldError.message : null}
                 onChange={(value) => { setSyncedEditorKey(currentEditorKey); setEditorText(value); setFieldError(null); }}
@@ -982,6 +1188,27 @@ export default function RoundWorkbench({
                     </NativeSelect>
                     {fieldError?.field === "feedback" ? <span id="round-feedback-error" className="platform-dialog-error" role="alert">{fieldError.message}</span> : null}
                   </label>
+                  {round.assistance_policy !== "blind" &&
+                  (feedbackDisposition === "modified" || feedbackDisposition === "rejected") ? (
+                    <ErrorQuickTags
+                      task={task}
+                      selectedErrorTypes={selectedErrorTypes}
+                      selectedAttribution={selectedAttribution}
+                      disabled={busy || !canWriteDecision}
+                      onToggleErrorType={(key) => {
+                        setSyncedEditorKey(currentEditorKey);
+                        setSelectedErrorTypes((current) =>
+                          current.includes(key)
+                            ? current.filter((item) => item !== key)
+                            : [...current, key],
+                        );
+                      }}
+                      onSelectAttribution={(key) => {
+                        setSyncedEditorKey(currentEditorKey);
+                        setSelectedAttribution(key);
+                      }}
+                    />
+                  ) : null}
                 </div>
               ) : null}
 

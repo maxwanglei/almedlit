@@ -1,7 +1,8 @@
 import json
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_DOCUMENT_TITLE_LENGTH = 2_000
 MAX_DOCUMENT_TEXT_LENGTH = 2_000_000
@@ -73,6 +74,21 @@ class StructureVersionRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class TableSectionLocator(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    table_id: str = Field(min_length=1)
+    headers: list[Any] = Field(default_factory=list)
+    rows: list[list[Any] | dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("table_id")
+    @classmethod
+    def require_non_blank_table_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("table_id must be a non-empty string")
+        return value
+
+
 class DocumentSectionRead(BaseModel):
     id: int
     ordinal: int
@@ -84,6 +100,12 @@ class DocumentSectionRead(BaseModel):
     locator: dict = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def validate_table_locator(self) -> "DocumentSectionRead":
+        if self.kind == "table":
+            TableSectionLocator.model_validate(self.locator)
+        return self
 
 
 class DocumentParagraphRead(BaseModel):

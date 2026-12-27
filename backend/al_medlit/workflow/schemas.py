@@ -1,10 +1,18 @@
 """API contracts for the canonical learning workflow."""
 
+import math
 import secrets
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from al_medlit.core.exceptions import ValidationError as CoreValidationError
+from al_medlit.workflow.acquisition import (
+    acquisition_utilities,
+    operating_modes,
+    validate_pool_policy,
+)
 
 TaskKind = Literal[
     "regression",
@@ -16,6 +24,8 @@ TaskKind = Literal[
     "ranking",
     "generation",
     "instruction_tuning",
+    "structured_record",
+    "concept_linking",
 ]
 AssistancePolicy = Literal[
     "blind",
@@ -243,8 +253,20 @@ class SplitMapCreate(InputModel):
     strategy: str = Field(min_length=1, max_length=60)
     seed: int = 42
     group_key_field: str | None = Field(default=None, max_length=255)
-    assignments: dict[str, Literal["pool", "train", "validation", "test"]]
+    assignments: dict[
+        str,
+        Literal["pool", "train", "validation", "test", "working", "check", "reserve"],
+    ]
     protected_splits: list[str] = Field(default_factory=lambda: ["test"])
+    pool_policy: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("pool_policy")
+    @classmethod
+    def check_pool_policy(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return validate_pool_policy(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
 
 
 class SplitMapRead(SplitMapCreate, ReadModel):
@@ -385,9 +407,19 @@ class LearningCycleCreate(InputModel):
         "guideline_pilot",
         "error_remediation",
     ] = "reannotate"
+    operating_mode: str = "rapid_exploration"
     baseline_model_version_id: int | None = None
     feedback_sources: list[LearningFeedbackSource] = Field(default_factory=list)
     metadata: dict = Field(default_factory=dict)
+
+    @field_validator("operating_mode")
+    @classmethod
+    def check_operating_mode(cls, value: str) -> str:
+        try:
+            operating_modes.get(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return value
 
     @model_validator(mode="after")
     def validate_feedback_source(self):
@@ -404,6 +436,7 @@ class LearningCycleRead(ReadModel):
     name: str
     sequence: int
     goal: str
+    operating_mode: str = "rapid_exploration"
     status: str
     current_stage: str
     task_version_id: int
@@ -440,21 +473,43 @@ class SelectionRunCreate(InputModel):
     cycle_id: int | None = None
     feedback_set_version_id: int | None = None
     split_map_id: int | None = None
-    strategy: Literal[
-        "all",
-        "random",
-        "uncertainty",
-        "diversity",
-        "disagreement",
-        "error_based",
-        "hybrid_uncertainty_diversity",
-    ]
+    operating_mode: str = "rapid_exploration"
+    strategy: str = Field(min_length=1, max_length=60)
     parameters: dict = Field(default_factory=dict)
     eligibility_filter: dict = Field(default_factory=dict)
     seed: int = Field(default_factory=lambda: secrets.randbits(31))
 
+    @field_validator("operating_mode")
+    @classmethod
+    def check_operating_mode(cls, value: str) -> str:
+        try:
+            operating_modes.get(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return value
 
-class SelectionRunRead(SelectionRunCreate, ReadModel):
+    @field_validator("strategy")
+    @classmethod
+    def check_strategy(cls, value: str) -> str:
+        try:
+            acquisition_utilities.get(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return value
+
+
+class SelectionRunRead(ReadModel):
+    project_id: int
+    dataset_version_id: int
+    task_version_id: int
+    cycle_id: int | None = None
+    feedback_set_version_id: int | None = None
+    split_map_id: int | None = None
+    operating_mode: str = "rapid_exploration"
+    strategy: str
+    parameters: dict = Field(default_factory=dict)
+    eligibility_filter: dict = Field(default_factory=dict)
+    seed: int
     status: str
     created_by_user_id: int | None
 
@@ -705,8 +760,45 @@ class AnnotationDecisionData(InputModel):
     supersedes_decision_id: int | None = None
     output: Any
     decision_kind: Literal["annotation", "adjudication", "correction"] = "annotation"
+    review_origin: Literal[
+        "protocol_sampled",
+        "opportunistic",
+        "adjudication",
+        "followup",
+    ] = "protocol_sampled"
     is_initial_checkpoint: bool = False
+    active_review_seconds: float | None = None
+    evidence_marking_seconds: float | None = None
+    error_tags: dict[str, Any] = Field(default_factory=dict)
     rationale: str | None = None
+
+    @field_validator("active_review_seconds", "evidence_marking_seconds", mode="before")
+    @classmethod
+    def validate_non_negative_finite_seconds(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("Review duration seconds must be a finite non-negative number")
+        parsed = float(value)
+        if not math.isfinite(parsed) or parsed < 0.0:
+            raise ValueError("Review duration seconds must be a finite non-negative number")
+        return parsed
+
+    @field_validator("error_tags")
+    @classmethod
+    def validate_finite_error_tags(cls, value: dict[str, Any]) -> dict[str, Any]:
+        def _check_finite(obj: Any) -> None:
+            if isinstance(obj, float) and not math.isfinite(obj):
+                raise ValueError("error_tags cannot contain NaN or Infinity")
+            if isinstance(obj, dict):
+                for nested in obj.values():
+                    _check_finite(nested)
+            elif isinstance(obj, list):
+                for nested in obj:
+                    _check_finite(nested)
+
+        _check_finite(value)
+        return value
 
 
 class AnnotationDecisionCreate(AnnotationDecisionData):
@@ -1185,3 +1277,35 @@ class GuidelineImpactRead(GuidelineImpactCreate, ReadModel):
 
 class GuidelineImpactComplete(InputModel):
     minimum_agreement: float = Field(default=0.8, ge=0, le=1)
+
+
+class AcquisitionDescriptorsRead(InputModel):
+    operating_modes: list[dict[str, Any]]
+    signal_producers: list[dict[str, Any]]
+    acquisition_utilities: list[dict[str, Any]]
+    sampling_laws: list[dict[str, Any]]
+    certificate_evaluators: list[dict[str, Any]]
+    error_taxonomy_presets: list[dict[str, Any]]
+
+
+class CertificateEvaluateRequest(InputModel):
+    round_ids: list[int] = Field(default_factory=list)
+    cycle_id: int | None = None
+    split_map_id: int | None = None
+    unit_mode: Literal["item", "group"] = "item"
+    estimator: Literal["hajek", "horvitz_thompson"] = "hajek"
+    confidence_level: float = Field(default=0.95, gt=0.0, lt=1.0)
+    target_error_ceiling: float | None = Field(default=None, ge=0.0, le=1.0)
+    prior_round_ids: list[int] = Field(default_factory=list)
+    prior_feedback_set_version_id: int | None = None
+    current_feedback_set_version_id: int | None = None
+    max_expert_hours: float | None = Field(default=None, gt=0.0)
+    max_repeat_error_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    flip_rate_plateau_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CertificateEvaluateRead(InputModel):
+    project_id: int
+    ipw_error_certificate: dict[str, Any]
+    blast_radius_certificate: dict[str, Any] | None = None
+    stopping_criteria: dict[str, Any]

@@ -10,8 +10,10 @@ NONE_LABEL = "__none__"
 MULTI_LABEL_PREFIX = "__multi_label__:"
 
 type SpanKey = tuple[int, int | None, int | None]
-type RelationKey = tuple[str, SpanKey, SpanKey]
-type ItemKey = SpanKey | RelationKey
+type TableCellKey = tuple[int, str, str, int, int]
+type AnchorKey = SpanKey | TableCellKey
+type RelationKey = tuple[str, AnchorKey, AnchorKey]
+type ItemKey = AnchorKey | RelationKey
 
 
 def _rating_label(labels: set[str]) -> str:
@@ -20,28 +22,74 @@ def _rating_label(labels: set[str]) -> str:
     return f"{MULTI_LABEL_PREFIX}{'|'.join(sorted(labels))}"
 
 
+def _is_non_bool_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_valid_span(start: object, end: object) -> bool:
+    return (
+        _is_non_bool_int(start)
+        and _is_non_bool_int(end)
+        and int(start) >= 0
+        and int(end) > int(start)
+    )
+
+
+def _anchor_key(annotation, *, require_comparable_endpoint: bool = False) -> AnchorKey:
+    if getattr(annotation, "annotation_type", None) == "table_cell":
+        attributes = getattr(annotation, "attributes", None)
+        locator = attributes.get("cell_locator") if isinstance(attributes, dict) else None
+        if isinstance(locator, dict):
+            table_id = locator.get("table_id")
+            row_index = locator.get("row_index")
+            col_index = locator.get("col_index")
+            if (
+                isinstance(table_id, str)
+                and bool(table_id.strip())
+                and _is_non_bool_int(row_index)
+                and int(row_index) >= 0
+                and _is_non_bool_int(col_index)
+                and int(col_index) >= 0
+            ):
+                return (
+                    annotation.document_id,
+                    "table_cell",
+                    table_id.strip(),
+                    int(row_index),
+                    int(col_index),
+                )
+        start = getattr(annotation, "start_offset", None)
+        end = getattr(annotation, "end_offset", None)
+        if _has_valid_span(start, end):
+            return (annotation.document_id, int(start), int(end))
+        raise ValueError(
+            "IAA requires each table_cell or relation endpoint to have a valid "
+            "cell_locator or span in the same document"
+        )
+
+    start = getattr(annotation, "start_offset", None)
+    end = getattr(annotation, "end_offset", None)
+    if require_comparable_endpoint and not _has_valid_span(start, end):
+        raise ValueError(
+            "IAA requires each relation endpoint to have a valid span in the same document"
+        )
+    return (annotation.document_id, start, end)
+
+
 def _item_key(annotation) -> ItemKey:
     if getattr(annotation, "annotation_type", None) != "relation":
-        return (annotation.document_id, annotation.start_offset, annotation.end_offset)
+        return _anchor_key(annotation)
 
-    endpoints = []
+    endpoints: list[AnchorKey] = []
     for side in ("head", "tail"):
         endpoint = getattr(annotation, side, None)
         if endpoint is None:
             raise ValueError("IAA requires each relation endpoint to have a valid span")
-        start = endpoint.start_offset
-        end = endpoint.end_offset
-        if (
-            endpoint.document_id != annotation.document_id
-            or start is None
-            or end is None
-            or start < 0
-            or end <= start
-        ):
+        if endpoint.document_id != annotation.document_id:
             raise ValueError(
                 "IAA requires each relation endpoint to have a valid span in the same document"
             )
-        endpoints.append((endpoint.document_id, start, end))
+        endpoints.append(_anchor_key(endpoint, require_comparable_endpoint=True))
     return ("relation", endpoints[0], endpoints[1])
 
 

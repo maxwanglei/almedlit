@@ -25,6 +25,7 @@ import DataScreen from "./DataScreen";
 import EvidenceSetupPanel from "./EvidenceSetupPanel";
 import SourceDatasetSetup from "./SourceDatasetSetup";
 import InferenceScreen from "./InferenceScreen";
+import LearningScreen from "./LearningScreen";
 import {
   parseProjectPlatformRoute,
   PROJECT_ROUTE_REGISTRY,
@@ -247,6 +248,18 @@ export default function ProjectPlatform({
         </>
       );
       break;
+    case "learning":
+      content = (
+        <LearningScreen
+          projectId={project.id}
+          data={data}
+          currentUserId={currentUserId}
+          canManageRounds={canManageAnnotation && effectiveModules.has("annotate")}
+          onOpenRound={onOpenRound}
+          onRefresh={onRefresh}
+        />
+      );
+      break;
     case "quality":
       content = (
         <QualityScreen
@@ -291,6 +304,7 @@ export default function ProjectPlatform({
           onContinueAnnotation={canPerform(access, "annotation:work") && effectiveModules.has("annotate") ? onOpenRound : undefined}
           onSetupAnnotation={canManageAnnotation && effectiveModules.has("data") && effectiveModules.has("annotate") ? () => onNavigate(`/projects/${project.id}/data?tab=source`) : undefined}
           onOpenInference={canInfer ? () => navigateTab("inference") : undefined}
+          onOpenLearning={canAccessProjectSection(access, "learning") && effectiveModules.has("learning") ? () => navigateTab("learning") : undefined}
           onCreateTraining={canPerform(access, "training:launch") && effectiveModules.has("train") ? () => onNavigate(`/training/data?projectId=${project.id}&flow=prepare`) : undefined}
           onTrainModel={canPerform(access, "training:launch") && effectiveModules.has("train") ? (versionId) => onNavigate(`/training/new?projectId=${project.id}&trainingDatasetVersionId=${versionId}`) : undefined}
           onOpenTraining={canPerform(access, "training:read") ? () =>
