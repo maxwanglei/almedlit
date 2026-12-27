@@ -62,20 +62,70 @@ Thumbs.db
 #Temporary documents
 docs/
 
-# Local-only scratch notes and IDE settings
-CLAUDE.md
-AGENTS.md
-GEMINI.md
+# AI agent workspaces and rules at any depth
+.agent/
+.agents/
+.ai/
+.ai-agent/
+.ai-agents/
+.aider*
+.augment/
+.claude/
+.cline/
+.clinerules
+.codex/
+.continue/
+.copilot/
+.cursor/
+.cursorrules
+.gemini/
+.junie/
+.kiro/
+.opencode/
+.qwen/
+.roo/
+.roorules*
+.superpowers/
+.windsurf/
+.windsurfrules
+ai-agent/
+ai-agents/
+**/.github/agents/
+**/.github/chatmodes/
+**/.github/copilot/
+**/.github/instructions/
+**/.github/prompts/
+**/.github/skills/
 
+# AI agent instructions and local overrides at any depth
+AGENT.md
+AGENTS.md
+AGENTS.*.md
+CLAUDE.md
+CLAUDE.*.md
+CODEX.md
+GEMINI.md
+GEMINI.*.md
+SKILL.md
+agent.md
+agents.md
+claude.md
+codex.md
+copilot-instructions.md
+gemini.md
+*.agent.md
+*.chatmode.md
+*.instructions.md
+*.prompt.md
+
+# Local-only scratch notes and IDE settings
 frontend/node_modules/
 frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
 frontend/e2e/**/*.png
 design_handoff_annotation_workspace/
-.claude/
 design_handoff_manager_console/
-.agents/
 PROJECT.md
 .devcontainer/
 .azure/
