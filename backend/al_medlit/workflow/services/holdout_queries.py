@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -107,6 +108,27 @@ def _has_value(db: Session, array, values):
     return select(1).select_from(entries).where(entries.c.value.in_(values)).exists()
 
 
+def _split_entry_is_protected(
+    db: Session,
+    split,
+    *,
+    entry_column,
+    entry_select,
+    include_literal_test: bool = False,
+):
+    safe_protected = _safe_json_array(db, split.protected_splits)
+    safe_check = _safe_json_array(db, split.pool_policy, "check_splits")
+    safe_reserve = _safe_json_array(db, split.pool_policy, "reserve_splits")
+    clauses = [
+        _has_value(db, safe_protected, entry_select),
+        _has_value(db, safe_check, entry_select),
+        _has_value(db, safe_reserve, entry_select),
+    ]
+    if include_literal_test:
+        clauses.insert(0, entry_column == "test")
+    return or_(*clauses)
+
+
 def _mapped_input_matches(db: Session, payload, field, values: list[Any]):
     if all(isinstance(value, str) for value in values):
         return _json_member(db, payload, field, text=True).in_(_array_values(db, values))
@@ -152,6 +174,21 @@ class HistoricalAssignment:
     input_field: str
 
 
+def _normalize_mapped_inputs(
+    mapped_inputs: tuple[str, list[Any]] | Sequence[tuple[str, list[Any]]] | None,
+) -> list[tuple[str, list[Any]]]:
+    if not mapped_inputs:
+        return []
+    if (
+        isinstance(mapped_inputs, tuple)
+        and len(mapped_inputs) == 2
+        and isinstance(mapped_inputs[0], str)
+    ):
+        target, values = mapped_inputs
+        return [(target, values)] if target and values else []
+    return [(target, values) for target, values in mapped_inputs if target and values]
+
+
 def historical_assignments(
     db: Session,
     project_id: int,
@@ -161,7 +198,7 @@ def historical_assignments(
     training_only: bool = False,
     identity_ids: set[int] | None = None,
     identity_tokens: set[str] | None = None,
-    mapped_inputs: tuple[str, list[Any]] | None = None,
+    mapped_inputs: tuple[str, list[Any]] | Sequence[tuple[str, list[Any]]] | None = None,
 ):
     """Project only each matched item's provenance; ownership remains server-verified.
 
@@ -169,12 +206,13 @@ def historical_assignments(
     with their usual Python identity rules. This keeps article matching portable
     without transferring every historical payload and per-version provenance map.
     """
+    normalized_mapped_inputs = _normalize_mapped_inputs(mapped_inputs)
     if (
         identity_ids is not None
         and identity_tokens is not None
         and not identity_ids
         and not identity_tokens
-        and (mapped_inputs is None or not mapped_inputs[1])
+        and not normalized_mapped_inputs
     ):
         return
 
@@ -209,9 +247,13 @@ def historical_assignments(
         JSONType(),
     )
     safe_assignments = _safe_json_object(db, split.assignments)
-    safe_protected = _safe_json_array(db, split.protected_splits)
     entries = _json_entries(db, safe_assignments)
-    protected = _has_value(db, safe_protected, select(entries.c.value).correlate(entries, split))
+    protected = _split_entry_is_protected(
+        db,
+        split,
+        entry_column=entries.c.value,
+        entry_select=select(entries.c.value).correlate(entries, split),
+    )
     input_field = owner.preprocessing["input_field"].as_string() if training_only else literal(None)
     query = (
         db.query(
@@ -250,7 +292,9 @@ def historical_assignments(
         )
         if task_version_id is not None:
             query = query.filter(owner.task_version_id.in_(task_versions))
-        query = query.filter(entries.c.value.in_(("train", "validation", "test")))
+        query = query.filter(
+            entries.c.value.in_(("train", "validation", "test", "working", "check", "reserve"))
+        )
     elif task_version_id is not None:
         query = query.filter(or_(
             ~func.coalesce(prepared, False), ~owners.exists(), task_owners.exists(),
@@ -359,8 +403,7 @@ def historical_assignments(
                 .correlate(item, version)
                 .exists()
             )
-        if mapped_inputs is not None and mapped_inputs[1]:
-            target, values = mapped_inputs
+        for target, values in normalized_mapped_inputs:
             # Legacy snapshots can retain the old input field alongside labels.
             # Checking both admits extra candidates; the Python check stays exact.
             predicates.extend(
@@ -700,11 +743,13 @@ def workflow_protected_document_exists(db: Session, document_model):
     version = aliased(models.DatasetVersion)
     owner = aliased(models.TrainingDatasetVersion)
     safe_assignments = _safe_json_object(db, split.assignments)
-    safe_protected = _safe_json_array(db, split.protected_splits)
     entries = _json_entries(db, safe_assignments)
-    is_protected_split = or_(
-        entries.c.value == "test",
-        _has_value(db, safe_protected, select(entries.c.value).correlate(entries, split)),
+    is_protected_split = _split_entry_is_protected(
+        db,
+        split,
+        entry_column=entries.c.value,
+        entry_select=select(entries.c.value).correlate(entries, split),
+        include_literal_test=True,
     )
     trusted = (
         select(owner.id)

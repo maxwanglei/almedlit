@@ -9,6 +9,7 @@ export type ProjectPlatformTab =
   | "inference"
   | "tasks"
   | "rounds"
+  | "learning"
   | "quality"
   | "activity"
   | "settings";
@@ -88,6 +89,16 @@ export const PROJECT_ROUTE_REGISTRY = [
     releaseState: "released",
   },
   {
+    id: "learning",
+    label: "Active learning",
+    title: "Active learning",
+    level: "project",
+    requiredRoles: PROJECT_ROLES,
+    requiredCapability: "active_learning",
+    backendModule: "learning",
+    releaseState: "released",
+  },
+  {
     id: "quality",
     label: "Quality & review",
     title: "Quality & review",
@@ -130,16 +141,7 @@ export const PROJECT_ROUTE_ALIASES = {
   documents: { tab: "data", kind: "legacy", notice: null },
   export: { tab: "data", kind: "legacy", notice: null },
   progress: { tab: "activity", kind: "legacy", notice: null },
-  learning: {
-    tab: "overview",
-    kind: "planned",
-    notice: "Active learning is planned. See the research loop roadmap on Project overview.",
-  },
-  loop: {
-    tab: "overview",
-    kind: "planned",
-    notice: "Active learning is planned. See the research loop roadmap on Project overview.",
-  },
+  loop: { tab: "learning", kind: "legacy", notice: null },
   guidelines: {
     tab: "overview",
     kind: "planned",
@@ -209,6 +211,7 @@ export function projectSupportsSection(
     (PROJECT_MODULE_DEPENDENCIES[module] ?? []).every((dependency) => available.has(dependency)),
   ));
   if (tab === "inference") return effective.has("data") && effective.has("models");
+  if (tab === "learning" && !effectiveCapabilities.includes("active_learning")) return false;
   const module = projectRouteDefinition(tab).backendModule;
   return module === null || effective.has(module);
 }

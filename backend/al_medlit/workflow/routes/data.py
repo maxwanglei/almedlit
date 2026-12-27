@@ -1,6 +1,6 @@
 """HTTP routes for the canonical learning workflow."""
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Path, Query, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.orm import Session
@@ -11,9 +11,10 @@ from al_medlit.auth.tenancy import assert_project_member, has_assignment_bypass
 from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.core.storage import ObjectStorage, get_object_storage
-from al_medlit.workflow import schemas, service
+from al_medlit.workflow import models, schemas, service
 
 from .shared import (
+    PG_INT64_MAX,
     _read,
     _write,
 )
@@ -21,6 +22,28 @@ from .shared import (
 router = APIRouter(tags=["workflow"])
 
 
+def _slice_page(items: list, *, limit: int | None, offset: int) -> list:
+    if limit is not None:
+        return items[offset : offset + limit]
+    if offset:
+        return items[offset:]
+    return items
+
+
+def _label_set_response(
+    db: Session,
+    current_user: User,
+    project_id: int,
+    label_set: models.LabelSetVersion,
+):
+    """Members without assignment bypass never receive protected holdout labels."""
+    member = assert_project_member(db, current_user, project_id)
+    if has_assignment_bypass(current_user, member):
+        return label_set
+    dataset_version = db.get(models.DatasetVersion, label_set.dataset_version_id)
+    if dataset_version is None:
+        return label_set
+    return service.redact_label_set(db, dataset_version, label_set)
 
 
 @router.post(
@@ -39,7 +62,9 @@ def create_task(
 
 @router.get("/tasks", response_model=list[schemas.TaskDefinitionRead])
 def list_tasks(
-    project_id: int = Query(...),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -50,7 +75,7 @@ def list_tasks(
         min_role="trainer",
         module="data",
     )
-    return service.list_task_definitions(db, project_id)
+    return _slice_page(service.list_task_definitions(db, project_id), limit=limit, offset=offset)
 
 
 @router.post(
@@ -69,8 +94,10 @@ def create_task_version(
 
 @router.get("/tasks/versions", response_model=list[schemas.TaskVersionRead])
 def list_task_versions(
-    project_id: int = Query(...),
-    task_definition_id: int | None = Query(None),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    task_definition_id: int | None = Query(None, ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -81,7 +108,11 @@ def list_task_versions(
         min_role="trainer",
         module="data",
     )
-    return service.list_task_versions(db, project_id, task_definition_id)
+    return _slice_page(
+        service.list_task_versions(db, project_id, task_definition_id),
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post(
@@ -106,7 +137,9 @@ def create_dataset(
 
 @router.get("/datasets", response_model=list[schemas.DatasetRead])
 def list_datasets(
-    project_id: int = Query(...),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -117,7 +150,7 @@ def list_datasets(
         min_role="trainer",
         module="data",
     )
-    return service.list_datasets(db, project_id)
+    return service.list_datasets(db, project_id, limit=limit, offset=offset)
 
 
 @router.post(
@@ -146,8 +179,8 @@ def create_dataset_version(
     status_code=status.HTTP_201_CREATED,
 )
 def upload_dataset_version(
-    project_id: int,
-    dataset_id: int,
+    project_id: int = Path(..., ge=1, le=PG_INT64_MAX),
+    dataset_id: int = Path(..., ge=1, le=PG_INT64_MAX),
     file: UploadFile = File(...),
     source_format: str = Form(
         default="auto",
@@ -187,8 +220,8 @@ def upload_dataset_version(
     status_code=status.HTTP_201_CREATED,
 )
 def materialize_project_corpus_snapshot(
-    project_id: int,
-    dataset_id: int,
+    project_id: int = Path(..., ge=1, le=PG_INT64_MAX),
+    dataset_id: int = Path(..., ge=1, le=PG_INT64_MAX),
     payload: schemas.ProjectCorpusSnapshotCreate | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -215,9 +248,9 @@ def materialize_project_corpus_snapshot(
     status_code=status.HTTP_201_CREATED,
 )
 def register_public_dataset_version(
-    project_id: int,
-    dataset_id: int,
     payload: schemas.PublicRegistryDatasetVersionCreate,
+    project_id: int = Path(..., ge=1, le=PG_INT64_MAX),
+    dataset_id: int = Path(..., ge=1, le=PG_INT64_MAX),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -243,8 +276,8 @@ def register_public_dataset_version(
     status_code=status.HTTP_201_CREATED,
 )
 def materialize_public_dataset_snapshot(
-    project_id: int,
-    dataset_id: int,
+    project_id: int = Path(..., ge=1, le=PG_INT64_MAX),
+    dataset_id: int = Path(..., ge=1, le=PG_INT64_MAX),
     file: UploadFile = File(...),
     registry_dataset_id: str = Form(..., min_length=1, max_length=255),
     exact_revision: str = Form(..., min_length=40, max_length=40),
@@ -300,8 +333,10 @@ def materialize_public_dataset_snapshot(
 
 @router.get("/datasets/versions", response_model=list[schemas.DatasetVersionRead])
 def list_dataset_versions(
-    project_id: int = Query(...),
-    dataset_id: int = Query(...),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    dataset_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -318,13 +353,15 @@ def list_dataset_versions(
         project_id,
         dataset_id,
         include_protected=has_assignment_bypass(current_user, member),
+        limit=limit,
+        offset=offset,
     )
 
 
 @router.get("/datasets/items", response_model=list[schemas.DatasetItemRead])
 def list_dataset_items(
-    project_id: int = Query(...),
-    dataset_version_id: int = Query(...),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    dataset_version_id: int = Query(..., ge=1, le=PG_INT64_MAX),
     limit: int = Query(default=500, ge=1, le=2000),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
@@ -368,12 +405,13 @@ def create_label_set(
     )
     if payload.source_kind == "imported":
         raise ValidationError("Imported labels must be extracted from an immutable dataset field")
-    return service.create_label_set_version(
+    label_set = service.create_label_set_version(
         db,
         payload,
         current_user,
         storage=storage,
     )
+    return _label_set_response(db, current_user, payload.project_id, label_set)
 
 
 @router.post(
@@ -394,18 +432,21 @@ def create_imported_label_set(
         min_role="trainer",
         module="data",
     )
-    return service.create_imported_label_set_from_field(
+    label_set = service.create_imported_label_set_from_field(
         db,
         payload,
         current_user,
         storage=storage,
     )
+    return _label_set_response(db, current_user, payload.project_id, label_set)
 
 
 @router.get("/datasets/label-sets", response_model=list[schemas.LabelSetVersionRead])
 def list_label_sets(
-    project_id: int = Query(...),
-    dataset_version_id: int = Query(...),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    dataset_version_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -417,11 +458,15 @@ def list_label_sets(
         module="data",
     )
     member = assert_project_member(db, current_user, project_id)
-    return service.list_label_set_versions(
-        db,
-        project_id,
-        dataset_version_id,
-        include_protected=has_assignment_bypass(current_user, member),
+    return _slice_page(
+        service.list_label_set_versions(
+            db,
+            project_id,
+            dataset_version_id,
+            include_protected=has_assignment_bypass(current_user, member),
+        ),
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -438,13 +483,14 @@ def create_round_label_set(
     storage: ObjectStorage = Depends(get_object_storage),
 ):
     _write(db, current_user, payload.project_id, module="annotate")
-    return service.create_round_label_set(
+    label_set = service.create_round_label_set(
         db,
         round_id,
         payload,
         current_user,
         storage=storage,
     )
+    return _label_set_response(db, current_user, payload.project_id, label_set)
 
 
 @router.post(
@@ -469,8 +515,10 @@ def create_split_map(
 
 @router.get("/datasets/split-maps", response_model=list[schemas.SplitMapRead])
 def list_split_maps(
-    project_id: int = Query(...),
-    dataset_version_id: int | None = Query(None),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    dataset_version_id: int | None = Query(None, ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -482,11 +530,15 @@ def list_split_maps(
         module="data",
     )
     member = assert_project_member(db, current_user, project_id)
-    return service.list_split_maps(
-        db,
-        project_id,
-        dataset_version_id,
-        include_protected=has_assignment_bypass(current_user, member),
+    return _slice_page(
+        service.list_split_maps(
+            db,
+            project_id,
+            dataset_version_id,
+            include_protected=has_assignment_bypass(current_user, member),
+        ),
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -541,7 +593,9 @@ def compose_training_dataset(
     response_model=list[schemas.TrainingDatasetVersionRead],
 )
 def list_training_datasets(
-    project_id: int = Query(...),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -552,7 +606,11 @@ def list_training_datasets(
         min_role="trainer",
         module="data",
     )
-    return service.list_training_dataset_versions(db, project_id)
+    return _slice_page(
+        service.list_training_dataset_versions(db, project_id),
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(
@@ -560,8 +618,8 @@ def list_training_datasets(
     response_model=schemas.ComposedTrainingLabelsRead,
 )
 def get_composed_training_labels(
-    training_dataset_version_id: int,
-    project_id: int = Query(...),
+    training_dataset_version_id: int = Path(..., ge=1, le=PG_INT64_MAX),
+    project_id: int = Query(..., ge=1, le=PG_INT64_MAX),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

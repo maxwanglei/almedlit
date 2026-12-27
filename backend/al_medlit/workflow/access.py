@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Literal
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import (
@@ -165,6 +165,32 @@ def enforce_project_module(
             "None of the required project modules are enabled or available: "
             + ", ".join(requested)
         )
+
+
+def project_ids_without_module(db: Session, user: User, module: str) -> list[int]:
+    """List the projects ``user`` belongs to where ``module`` is not available.
+
+    Lists that span projects exclude these. Superusers see every project.
+    """
+
+    query = db.query(Project).options(load_only(Project.workspace_id, Project.settings))
+    if not user.is_superuser:
+        query = query.join(
+            WorkspaceMember,
+            WorkspaceMember.workspace_id == Project.workspace_id,
+        ).filter(WorkspaceMember.user_id == user.id)
+    capabilities: dict[int, set[str]] = {}
+    unavailable = []
+    for project in query:
+        if project.workspace_id not in capabilities:
+            capabilities[project.workspace_id] = effective_capabilities_for_workspace(
+                db, project.workspace_id
+            )
+        if module not in effective_project_modules_for_capabilities(
+            project, capabilities[project.workspace_id]
+        ):
+            unavailable.append(project.id)
+    return unavailable
 
 
 def authorize_project_read(

@@ -10,9 +10,11 @@ import {
   createDatasetWithVersion,
   createExecutionEnvironment,
   createRound,
+  createRoundFromSelectionSet,
   createStoragePolicy,
   createTaskWithVersion,
   createTrainingOnlyProject,
+  defaultTaskVersionPayload,
   findWorkspaceModel,
   findWorkspaceTrainingRun,
   getRoundWorkContext,
@@ -1281,6 +1283,49 @@ describe("platform API orchestration", () => {
     expect(mocks.request).toHaveBeenCalledOnce();
   });
 
+  it("createRoundFromSelectionSet sends request_key, notifies onCreated before transition, and refuses terminal replays", async () => {
+    const onCreated = vi.fn();
+    mocks.request.mockImplementation(async (path: string) => {
+      if (path === "/rounds") return { id: 81, status: "draft" };
+      if (path === "/rounds/81/transition?project_id=7") {
+        throw new Error("Transition failed");
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    await expect(
+      createRoundFromSelectionSet(7, {
+        name: "Selection round",
+        datasetVersionId: 22,
+        taskVersionId: 31,
+        selectionSetVersionId: 501,
+        assistancePolicy: "blind",
+        requestKey: "selection-set-7-501",
+        onCreated,
+      }),
+    ).rejects.toThrow("Transition failed");
+
+    expect(bodyOf(mocks.request.mock.calls[0])).toMatchObject({
+      request_key: "selection-set-7-501",
+      selection_set_version_id: 501,
+    });
+    expect(onCreated).toHaveBeenCalledWith({ id: 81, status: "draft" });
+
+    mocks.request.mockReset();
+    mocks.request.mockResolvedValueOnce({ id: 81, status: "cancelled" });
+    await expect(
+      createRoundFromSelectionSet(7, {
+        name: "Selection round",
+        datasetVersionId: 22,
+        taskVersionId: 31,
+        selectionSetVersionId: 501,
+        assistancePolicy: "blind",
+        requestKey: "selection-set-7-501",
+      }),
+    ).rejects.toThrow(/closed or cancelled/i);
+    expect(mocks.request).toHaveBeenCalledOnce();
+  });
+
   it("validates configuration and pins recipe, model, runtime, and storage at launch", async () => {
     const descriptor: TrainingRecipeDescriptor = {
       schema_version: "training-recipe-descriptor-v1",
@@ -1657,5 +1702,35 @@ describe("workspace fallback cursor pagination and collection scoping", () => {
     const filtered = await listWorkspaceTrainingContexts(5, [projectA, projectB], { projectId: 7, limit: 50 });
     expect(filtered.items.map((item) => item.project_id)).toEqual([7]);
     expect(filtered.next_cursor).toBeNull();
+  });
+
+  it("declares concept_linking and structured_record payload fields in input_schema.properties so round work-items preserve candidates and tables", () => {
+    const conceptPayload = defaultTaskVersionPayload(7, 11, "concept_linking");
+    const conceptInput = conceptPayload.input_schema as {
+      type: string;
+      required?: string[];
+      properties: Record<string, unknown>;
+      additionalProperties?: boolean;
+    };
+    expect(conceptInput.type).toBe("object");
+    expect(conceptInput.required).toBeUndefined();
+    expect(conceptInput.additionalProperties).toBe(true);
+    expect(Object.keys(conceptInput.properties)).toEqual(
+      expect.arrayContaining(["text", "mention", "context", "candidates"]),
+    );
+
+    const structuredPayload = defaultTaskVersionPayload(7, 11, "structured_record");
+    const structuredInput = structuredPayload.input_schema as {
+      type: string;
+      required?: string[];
+      properties: Record<string, unknown>;
+      additionalProperties?: boolean;
+    };
+    expect(structuredInput.type).toBe("object");
+    expect(structuredInput.required).toBeUndefined();
+    expect(structuredInput.additionalProperties).toBe(true);
+    expect(Object.keys(structuredInput.properties)).toEqual(
+      expect.arrayContaining(["text", "passage", "table", "tables", "candidates"]),
+    );
   });
 });

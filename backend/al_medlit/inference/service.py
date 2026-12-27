@@ -1,4 +1,5 @@
 import gzip
+import logging
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from io import BytesIO
@@ -22,6 +23,7 @@ from al_medlit.corpus.models import Document, DocumentSentence
 from al_medlit.evidence import service as evidence_service
 from al_medlit.evidence.models import EvidenceTargetVersion
 from al_medlit.evidence.schemas import EvidenceBlockPayloadV1
+from al_medlit.guideline import service as guideline_service
 from al_medlit.inference.decoder import DecoderResult
 from al_medlit.inference.models import (
     EvidenceCandidatePrediction,
@@ -79,6 +81,7 @@ OPEN_RUN_STATUSES = {"queued", "submitted", "running"}
 TERMINAL_RUN_STATUSES = {"succeeded", "failed", "cancelled"}
 DEFAULT_CANDIDATE_PAGE_SIZE = 100
 MAX_CANDIDATE_PAGE_SIZE = 500
+logger = logging.getLogger(__name__)
 
 
 def create_inference_compute_profile(
@@ -850,6 +853,39 @@ def store_inference_diagnostics(
         raise
 
 
+def _load_inference_run(db: Session, run_id: int) -> InferenceRun:
+    """Load fresh run state without acquiring a row lock."""
+    run = (
+        db.query(InferenceRun)
+        .filter(InferenceRun.id == run_id)
+        .populate_existing()
+        .one_or_none()
+    )
+    if run is None:
+        raise NotFoundError("Inference run not found")
+    return run
+
+
+def _best_effort_cancel_remote_job(
+    backend: ComputeBackend,
+    *,
+    run_id: int,
+    external_job_id: str,
+) -> None:
+    cancel = getattr(backend, "cancel", None)
+    if not callable(cancel):
+        return
+    try:
+        cancel(external_job_id)
+    except (ComputeBackendError, ObjectStorageError) as exc:
+        logger.warning(
+            "Best-effort remote cancel failed for inference run %s (%s): %s",
+            run_id,
+            external_job_id,
+            exc,
+        )
+
+
 def submit_inference_run(
     db: Session,
     *,
@@ -857,16 +893,37 @@ def submit_inference_run(
     bundle: JobBundle,
     backend: ComputeBackend,
 ) -> InferenceRun:
-    run = lock_inference_run(db, run_id)
+    run = _load_inference_run(db, run_id)
     if run.external_job_id is not None:
         return run
     if run.status != "queued":
         raise ConflictError(f"Inference run cannot be submitted from status '{run.status}'")
+    db.rollback()
     try:
         submission = backend.submit(bundle)
     except (ComputeBackendError, ObjectStorageError) as exc:
-        db.rollback()
         raise ConflictError(str(exc)) from exc
+
+    run = lock_inference_run(db, run_id)
+    if run.external_job_id is not None:
+        existing_job_id = run.external_job_id
+        db.rollback()
+        if submission.external_job_id != existing_job_id:
+            _best_effort_cancel_remote_job(
+                backend,
+                run_id=run_id,
+                external_job_id=submission.external_job_id,
+            )
+        return _load_inference_run(db, run_id)
+    if run.status != "queued":
+        db.rollback()
+        _best_effort_cancel_remote_job(
+            backend,
+            run_id=run_id,
+            external_job_id=submission.external_job_id,
+        )
+        return _load_inference_run(db, run_id)
+
     run.external_job_id = submission.external_job_id
     run.status = submission.status
     now = datetime.now(UTC)
@@ -886,14 +943,20 @@ def reconcile_inference_run(
     run_id: int,
     backend: ComputeBackend,
 ) -> InferenceRun:
-    run = lock_inference_run(db, run_id)
+    run = _load_inference_run(db, run_id)
     if run.external_job_id is None or run.status not in OPEN_RUN_STATUSES:
         return run
+    external_job_id = run.external_job_id
+    db.rollback()
     try:
-        state = backend.poll(run.external_job_id)
+        state = backend.poll(external_job_id)
     except (ComputeBackendError, ObjectStorageError) as exc:
-        db.rollback()
         raise ConflictError(str(exc)) from exc
+
+    run = lock_inference_run(db, run_id)
+    if run.external_job_id != external_job_id or run.status not in OPEN_RUN_STATUSES:
+        db.rollback()
+        return _load_inference_run(db, run_id)
     _apply_run_state(run, state)
     if run.status == "succeeded" and run.compute_profile.backend == "ssh_slurm":
         run.status = "running"
@@ -910,21 +973,44 @@ def cancel_inference_run(
     *,
     backend: ComputeBackend | None = None,
 ) -> InferenceRun:
-    run = lock_inference_run(db, run_id)
+    cancelled_job_id: str | None = None
+    remote_state: JobState | None = None
+
+    run = _load_inference_run(db, run_id)
     if run.status not in OPEN_RUN_STATUSES:
         return run
-    if run.external_job_id is None:
-        state = JobState(status="cancelled", raw_state="CANCELLED_BEFORE_SUBMIT")
-    elif run.compute_profile.backend == "local":
-        # Local runs execute in process; the claim's job id names no backend job.
-        state = JobState(status="cancelled", raw_state="CANCELLED_LOCAL_RUN")
-    else:
+    if run.external_job_id is not None and run.compute_profile.backend != "local":
+        cancelled_job_id = run.external_job_id
         selected_backend = backend or build_compute_backend(run.compute_profile)
+        db.rollback()
         try:
-            state = selected_backend.cancel(run.external_job_id)
+            remote_state = selected_backend.cancel(cancelled_job_id)
         except (ComputeBackendError, ObjectStorageError) as exc:
-            db.rollback()
             raise ConflictError(str(exc)) from exc
+
+    while True:
+        run = lock_inference_run(db, run_id)
+        if run.status not in OPEN_RUN_STATUSES:
+            db.rollback()
+            return _load_inference_run(db, run_id)
+        if run.external_job_id is None:
+            state = JobState(status="cancelled", raw_state="CANCELLED_BEFORE_SUBMIT")
+            break
+        if run.compute_profile.backend == "local":
+            # Local runs execute in process; the claim's job id names no backend job.
+            state = JobState(status="cancelled", raw_state="CANCELLED_LOCAL_RUN")
+            break
+        if remote_state is not None and run.external_job_id == cancelled_job_id:
+            state = remote_state
+            break
+        cancelled_job_id = run.external_job_id
+        selected_backend = backend or build_compute_backend(run.compute_profile)
+        db.rollback()
+        try:
+            remote_state = selected_backend.cancel(cancelled_job_id)
+        except (ComputeBackendError, ObjectStorageError) as exc:
+            raise ConflictError(str(exc)) from exc
+
     _apply_run_state(run, state)
     db.commit()
     db.refresh(run)
@@ -1256,7 +1342,7 @@ def review_prediction(
             if required_assignment_id is not None
             else True
         )
-        .order_by(TaskAssignment.id.desc())
+        .order_by((TaskAssignment.status == "withdrawn").asc(), TaskAssignment.id.desc())
         .populate_existing()
         .with_for_update(of=TaskAssignment)
         .first()
@@ -1289,6 +1375,35 @@ def review_prediction(
     if existing_review.first() is not None:
         raise ConflictError("You already reviewed this evidence prediction")
 
+    if assignment is not None:
+        resolved_guideline_version_id = assignment.guideline_version_id
+    else:
+        scoped_assignment = (
+            db.query(TaskAssignment)
+            .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
+            .filter(
+                TaskAssignment.project_id == prediction.project_id,
+                TaskAssignment.document_id == prediction.document_id,
+                TaskAssignment.assignee_user_id == actor.id,
+                TaskAssignment.target_version_id == prediction.target_version_id,
+                TaskAssignment.structure_version_id == prediction.structure_version_id,
+                TaskAssignment.status != "withdrawn",
+                ProjectTask.project_id == prediction.project_id,
+                ProjectTask.annotation_type == "evidence_block",
+            )
+            .order_by(TaskAssignment.id.desc())
+            .first()
+        )
+        if scoped_assignment is not None:
+            resolved_guideline_version_id = scoped_assignment.guideline_version_id
+        else:
+            active_guideline = guideline_service.get_active_guideline(
+                db, prediction.project_id
+            )
+            resolved_guideline_version_id = (
+                active_guideline.id if active_guideline is not None else None
+            )
+
     resulting_annotation: Annotation | None = None
     selected_boundaries = None
     if data.action in {"accept", "modify"}:
@@ -1313,9 +1428,7 @@ def review_prediction(
                 "document_id": prediction.document_id,
                 "annotator_user_id": actor.id,
                 "annotator_id": actor.username,
-                "guideline_version_id": (
-                    assignment.guideline_version_id if assignment is not None else None
-                ),
+                "guideline_version_id": resolved_guideline_version_id,
                 "evidence": {
                     "prediction_id": prediction.id,
                     "inference_run_id": prediction.run_id,
@@ -1339,7 +1452,7 @@ def review_prediction(
     review = EvidencePredictionReview(
         prediction_id=prediction.id,
         assignment_id=assignment.id if assignment is not None else None,
-        guideline_version_id=(assignment.guideline_version_id if assignment is not None else None),
+        guideline_version_id=resolved_guideline_version_id,
         reviewer_user_id=actor.id,
         action=data.action,
         revision=revision,

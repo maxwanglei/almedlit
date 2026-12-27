@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from sqlalchemy import func
+from sqlalchemy import String, func, literal
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -42,6 +42,7 @@ from al_medlit.evidence.schemas import (
 from al_medlit.guideline.models import GuidelineVersion
 from al_medlit.project.models import Project, ProjectTask, TaskAssignment
 from al_medlit.project.schemas import EvidenceBlockTaskSettingsV1
+from al_medlit.workflow.services.holdout_queries import json_positive_int_str_member
 from al_medlit.workspace.models import Workspace
 
 MUTABLE_ASSIGNMENT_STATUSES = ("assigned", "in_progress", "blocked")
@@ -562,6 +563,33 @@ def _record_revision(
     )
 
 
+def _validate_strict_evidence_labels(
+    db: Session,
+    *,
+    project_id: int,
+    task: ProjectTask,
+    labels: list[str] | tuple[str, ...] | None,
+) -> None:
+    project = db.get(Project, project_id)
+    if project is None or project.annotation_validation_mode != "strict":
+        return
+    if not task.enabled:
+        raise ValidationError(
+            f"Annotation type 'evidence_block' is not enabled for project {project.id}"
+        )
+    allowed_labels = {
+        label_def.get("name")
+        for label_def in (task.labels or [])
+        if isinstance(label_def, dict)
+    }
+    for block_label in labels or ():
+        if block_label not in allowed_labels:
+            raise ValidationError(
+                f"Label '{block_label}' is not enabled for evidence_block task "
+                f"in project {project.id}"
+            )
+
+
 def _validate_block_policy(
     db: Session,
     *,
@@ -584,6 +612,12 @@ def _validate_block_policy(
         target_version_id=payload.target_version_id,
     )
     task = _required_evidence_task(db, project_id, target.task_id)
+    _validate_strict_evidence_labels(
+        db,
+        project_id=project_id,
+        task=task,
+        labels=payload.labels,
+    )
     settings = _task_settings(task)
     if not settings.multi_paragraph_allowed and start.paragraph_id != end.paragraph_id:
         raise AnnotationValidationError("Evidence blocks may not cross paragraphs")
@@ -1357,6 +1391,7 @@ def mark_reviewed(
     reviewer_user_id: int,
     data: EvidenceReviewIntervalRequest,
     required_assignment_id: int | None = None,
+    include_protected_predictions: bool = False,
 ) -> dict:
     _lock_evidence_scope(db, data.target_version_id)
     assignment = _lock_actor_assignment_if_present(
@@ -1376,21 +1411,27 @@ def mark_reviewed(
         EvidenceCandidatePrediction,
         EvidencePredictionReview,
     )
+    from al_medlit.inference.service import protected_holdout_document_ids
 
-    intersecting_predictions = (
-        db.query(EvidenceCandidatePrediction.id)
-        .filter(
-            EvidenceCandidatePrediction.project_id == project_id,
-            EvidenceCandidatePrediction.document_id == document_id,
-            EvidenceCandidatePrediction.structure_version_id
-            == data.structure_version_id,
-            EvidenceCandidatePrediction.target_version_id == data.target_version_id,
-            EvidenceCandidatePrediction.start_sentence_ordinal <= end.ordinal,
-            EvidenceCandidatePrediction.end_sentence_ordinal >= start.ordinal,
+    if not include_protected_predictions and protected_holdout_document_ids(
+        db, project_id, [document_id]
+    ):
+        prediction_ids: list[int] = []
+    else:
+        intersecting_predictions = (
+            db.query(EvidenceCandidatePrediction.id)
+            .filter(
+                EvidenceCandidatePrediction.project_id == project_id,
+                EvidenceCandidatePrediction.document_id == document_id,
+                EvidenceCandidatePrediction.structure_version_id
+                == data.structure_version_id,
+                EvidenceCandidatePrediction.target_version_id == data.target_version_id,
+                EvidenceCandidatePrediction.start_sentence_ordinal <= end.ordinal,
+                EvidenceCandidatePrediction.end_sentence_ordinal >= start.ordinal,
+            )
+            .all()
         )
-        .all()
-    )
-    prediction_ids = [prediction_id for (prediction_id,) in intersecting_predictions]
+        prediction_ids = [prediction_id for (prediction_id,) in intersecting_predictions]
     if prediction_ids:
         review_query = db.query(EvidencePredictionReview.prediction_id).filter(
             EvidencePredictionReview.prediction_id.in_(prediction_ids),
@@ -2412,14 +2453,53 @@ def list_commands(
                 ),
             )
         )
-    rows = query.order_by(
-        EvidenceBlockRevision.created_at.desc(), EvidenceBlockRevision.id.desc()
-    ).all()
+    if guideline_version_id is not None:
+        guideline_expr = func.coalesce(
+            json_positive_int_str_member(
+                db, EvidenceBlockRevision.after, "guideline_version_id"
+            ),
+            json_positive_int_str_member(
+                db, EvidenceBlockRevision.before, "guideline_version_id"
+            ),
+        )
+        query = query.filter(
+            guideline_expr == literal(str(guideline_version_id), type_=String())
+        )
+
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 500)
+    latest_created_at = func.max(EvidenceBlockRevision.created_at)
+    latest_id = func.max(EvidenceBlockRevision.id)
+    page_keys = [
+        key
+        for (key,) in (
+            query.with_entities(EvidenceBlockRevision.command_group_key)
+            .group_by(EvidenceBlockRevision.command_group_key)
+            .order_by(latest_created_at.desc(), latest_id.desc())
+            .offset(safe_offset)
+            .limit(safe_limit)
+            .all()
+        )
+    ]
+    if not page_keys:
+        return []
+
+    rows = (
+        db.query(EvidenceBlockRevision)
+        .filter(EvidenceBlockRevision.command_group_key.in_(page_keys))
+        .order_by(
+            EvidenceBlockRevision.created_at.desc(), EvidenceBlockRevision.id.desc()
+        )
+        .all()
+    )
     command_groups: dict[str, list[EvidenceBlockRevision]] = {}
     for row in rows:
         command_groups.setdefault(row.command_group_key, []).append(row)
     summaries = []
-    for group_rows in command_groups.values():
+    for key in page_keys:
+        group_rows = command_groups.get(key)
+        if not group_rows:
+            continue
         guideline_id = command_guideline_version_id(group_rows)
         if (
             guideline_version_id is not None
@@ -2441,9 +2521,7 @@ def list_commands(
                 "created_at": row.created_at,
             }
         )
-    safe_offset = max(offset, 0)
-    safe_limit = min(max(limit, 1), 500)
-    return summaries[safe_offset : safe_offset + safe_limit]
+    return summaries
 
 
 def _apply_block_state(db: Session, state: dict) -> Annotation:

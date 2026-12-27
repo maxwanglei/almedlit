@@ -1,5 +1,6 @@
 """Domain operations for the canonical learning workflow."""
 
+import math
 import re
 from datetime import UTC, datetime
 
@@ -14,6 +15,15 @@ from al_medlit.core.exceptions import (
 )
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
+from al_medlit.workflow.acquisition import (
+    acquisition_utilities,
+    operating_modes,
+    protected_pool_splits,
+    sampling_laws,
+)
+from al_medlit.workflow.acquisition.producers import (
+    resolve_materializable_signal_producer,
+)
 from al_medlit.workspace.models import WorkspaceMember
 
 from .common import (
@@ -119,12 +129,14 @@ def create_learning_cycle(
         )
         if baseline.task_version_id != task.id:
             raise ValidationError("Baseline model must use the cycle task version")
+    operating_modes.get(data.operating_mode)
     cycle = models.LearningCycle(
         project_id=data.project_id,
         parent_cycle_id=data.parent_cycle_id,
         name=data.name,
         sequence=_next_sequence(db, models.LearningCycle, data.project_id),
         goal=data.goal,
+        operating_mode=data.operating_mode,
         task_version_id=task.id,
         source_dataset_version_id=dataset.id,
         baseline_model_version_id=data.baseline_model_version_id,
@@ -321,6 +333,8 @@ def create_feedback_run(
         )
         if model_version.task_version_id != task.id:
             raise ValidationError("Feedback model must use the feedback task version")
+    if "producer_plugin" in (data.configuration or {}):
+        resolve_materializable_signal_producer(data.configuration.get("producer_plugin"))
     run = models.FeedbackRun(**data.model_dump(), created_by_user_id=actor.id)
     db.add(run)
     _commit(db, "Could not create the feedback run")
@@ -368,7 +382,9 @@ def create_feedback_set(
         raise ConflictError("Registered-model feedback runs cannot accept manual results")
     if run.status != "planned":
         raise ConflictError("Only planned feedback runs can accept manual results")
-    if "server_scoring" in (run.configuration or {}):
+    if "server_scoring" in (run.configuration or {}) or "producer_plugin" in (
+        run.configuration or {}
+    ):
         raise ConflictError("A server-materialized feedback run cannot be rewritten manually")
     task_version = _scoped(
         db,
@@ -470,10 +486,20 @@ def create_selection_run(
         "Dataset version",
     )
     task = _scoped(db, models.TaskVersion, data.task_version_id, data.project_id, "Task version")
+    effective_mode_key = data.operating_mode
     if data.cycle_id is not None:
         cycle = _scoped(db, models.LearningCycle, data.cycle_id, data.project_id, "Learning cycle")
         if cycle.source_dataset_version_id != dataset.id or cycle.task_version_id != task.id:
             raise ValidationError("Selection run must match its learning cycle task and dataset")
+        if "operating_mode" not in data.model_fields_set:
+            effective_mode_key = cycle.operating_mode
+        elif data.operating_mode != cycle.operating_mode:
+            raise ValidationError(
+                "Selection run operating_mode must match its learning cycle operating_mode"
+            )
+    mode = operating_modes.get(effective_mode_key)
+    acquisition_utilities.get(data.strategy)
+
     if data.feedback_set_version_id is not None:
         feedback_set = _scoped(
             db,
@@ -489,7 +515,46 @@ def create_selection_run(
     split_map = _scoped(db, models.SplitMap, data.split_map_id, data.project_id, "Split map")
     if split_map.dataset_version_id != dataset.id:
         raise ValidationError("Selection split map must use the selected dataset")
-    run = models.SelectionRun(**data.model_dump(), created_by_user_id=actor.id)
+
+    params = data.parameters or {}
+    sampling_law_key = params.get("sampling_law", mode.default_sampling_law)
+    if not isinstance(sampling_law_key, str) or not sampling_law_key:
+        raise ValidationError("Selection sampling_law must be a non-empty string")
+    law = sampling_laws.get(sampling_law_key)
+    epsilon_floor = params.get("epsilon_floor", mode.default_epsilon_floor)
+    if epsilon_floor is not None:
+        if (
+            isinstance(epsilon_floor, bool)
+            or not isinstance(epsilon_floor, int | float)
+            or not math.isfinite(float(epsilon_floor))
+            or float(epsilon_floor) <= 0.0
+            or float(epsilon_floor) > 1.0
+        ):
+            raise ValidationError("Selection epsilon_floor must be a finite number in (0, 1]")
+
+    if mode.require_positive_propensity:
+        if sampling_law_key == "deterministic_top_k" or not law.descriptor.certified_propensity:
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires a certified positive-propensity "
+                f"sampling law, got {sampling_law_key!r}"
+            )
+        if epsilon_floor is None or float(epsilon_floor) <= 0.0:
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires a positive epsilon_floor > 0"
+            )
+
+    if mode.require_pool_governance:
+        governed_splits = protected_pool_splits(split_map)
+        assigned_splits = set((split_map.assignments or {}).values())
+        if not governed_splits or (assigned_splits and not (assigned_splits & governed_splits)):
+            raise ValidationError(
+                f"Operating mode {mode.key!r} requires SplitMap pool governance with "
+                "non-empty check_splits, reserve_splits, or protected_splits"
+            )
+
+    payload = data.model_dump()
+    payload["operating_mode"] = effective_mode_key
+    run = models.SelectionRun(**payload, created_by_user_id=actor.id)
     db.add(run)
     _commit(db, "Could not create the selection run")
     db.refresh(run)

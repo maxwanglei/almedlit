@@ -21,7 +21,20 @@ import type {
   TaskDraft,
 } from "./api";
 import type { PlatformDialogKind } from "./ProjectPlatform";
-import type { PlatformProjectData } from "./types";
+import type { PlatformProjectData, TaskDefinition, TaskVersion } from "./types";
+
+function formatTaskVersionLabel(
+  task: TaskVersion,
+  taskDefinitions: TaskDefinition[],
+): string {
+  const kindLabel = formatTaskKind(task.task_kind, task.annotation_ui?.preset);
+  const definitionName = taskDefinitions
+    .find((definition) => definition.id === task.task_definition_id)
+    ?.name.trim();
+  return definitionName
+    ? `${definitionName} · v${task.version_number} · ${kindLabel}`
+    : `${kindLabel} · v${task.version_number}`;
+}
 
 interface PlatformDialogProps {
   kind: Exclude<PlatformDialogKind, null>;
@@ -123,6 +136,7 @@ export default function PlatformDialog({
       ) : null}
       {kind === "round" ? (
         <RoundForm
+          key={initialFeedbackSetVersionId ?? "default"}
           data={data}
           busy={busy}
           defaultDatasetVersion={defaultDatasetVersion}
@@ -343,6 +357,8 @@ function TaskForm({
           <option value="ranking">Ranking</option>
           <option value="generation">Generation</option>
           <option value="instruction_tuning">Instruction tuning</option>
+          <option value="structured_record">Structured record</option>
+          <option value="concept_linking">Concept linking</option>
         </NativeSelect>
       </label>
       <label><span>Description</span><NativeTextarea rows={3} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
@@ -482,7 +498,7 @@ function FeedbackScoringForm({
             <option value={0}>Select a task</option>
             {classificationTasks.map((task) => (
               <option key={task.id} value={task.id}>
-                Classification · v{task.version_number}
+                {formatTaskVersionLabel(task, data.taskDefinitions)}
               </option>
             ))}
           </NativeSelect>
@@ -876,7 +892,7 @@ function ResourceSelectors({
       <label>
         <span>Task version</span>
         <NativeSelect required disabled={disabled} value={taskVersionId} onChange={(event) => onTaskChange(Number(event.target.value))}>
-          {data.taskVersions.map((task) => <option key={task.id} value={task.id}>{formatTaskKind(task.task_kind, task.annotation_ui?.preset)} · v{task.version_number}</option>)}
+          {data.taskVersions.map((task) => <option key={task.id} value={task.id}>{formatTaskVersionLabel(task, data.taskDefinitions)}</option>)}
         </NativeSelect>
       </label>
       <label>

@@ -46,7 +46,6 @@ def test_simultaneous_failures_share_threshold_for_known_and_unknown_names(
     second_started = threading.Event()
     second_finished = threading.Event()
     results = {}
-    backend_pids = {}
     record = service.record_login_failure
 
     def pause_first_audit(db, name):
@@ -61,7 +60,6 @@ def test_simultaneous_failures_share_threshold_for_known_and_unknown_names(
         try:
             with postgres_session_factory() as db:
                 _set_transaction_timeouts(db)
-                backend_pids[name] = db.execute(text("SELECT pg_backend_pid()")).scalar_one()
                 if name == "second-login":
                     second_started.set()
                 try:
@@ -89,10 +87,15 @@ def test_simultaneous_failures_share_threshold_for_known_and_unknown_names(
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline and not second_finished.is_set():
             with postgres_session_factory() as observer:
-                blockers = observer.execute(
-                    text("SELECT pg_blocking_pids(:pid)"), {"pid": backend_pids["second-login"]}
+                waiting = observer.execute(
+                    text(
+                        "SELECT count(*) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND NOT granted "
+                        "AND database = (SELECT oid FROM pg_database "
+                        "WHERE datname = current_database())"
+                    )
                 ).scalar_one()
-            if blockers:
+            if waiting:
                 observed_blocking = True
                 break
             time.sleep(0.02)
@@ -104,3 +107,53 @@ def test_simultaneous_failures_share_threshold_for_known_and_unknown_names(
     assert not first.is_alive() and not second.is_alive(), results
     assert observed_blocking, "Second login did not wait on the first transaction"
     assert results == {"first-login": 401, "second-login": 429}
+
+
+def test_password_hashing_neither_blocks_the_same_name_nor_holds_a_connection(
+    postgres_session_factory,
+    monkeypatch,
+):
+    username = f"login-hashing-{uuid4().hex}"
+    with postgres_session_factory() as db:
+        _make_user(db, username, password="correct-password")
+        db.commit()
+    hashing = threading.Event()
+    release_hash = threading.Event()
+    verify = service.verify_password_and_update
+    results = {}
+    slow_session = {}
+
+    def pause_wrong_password(password, password_hash):
+        if password == "incorrect":
+            hashing.set()
+            assert release_hash.wait(10), "Slow password hash was never released"
+        return verify(password, password_hash)
+
+    monkeypatch.setattr(service, "verify_password_and_update", pause_wrong_password)
+
+    def attempt(name, password):
+        try:
+            with postgres_session_factory() as db:
+                if name == "slow-attacker":
+                    slow_session["db"] = db
+                _set_transaction_timeouts(db)
+                results[name] = service.authenticate_login(db, username, password).username
+                db.commit()
+        except Exception as exc:
+            results[name] = type(exc)
+
+    slow = threading.Thread(target=attempt, args=("slow-attacker", "incorrect"), daemon=True)
+    owner = threading.Thread(target=attempt, args=("owner", "correct-password"), daemon=True)
+    slow.start()
+    try:
+        assert hashing.wait(10), results
+        assert not slow_session["db"].in_transaction()
+        owner.start()
+        owner.join(timeout=5)
+        assert results == {"owner": username}
+    finally:
+        release_hash.set()
+        slow.join(timeout=10)
+        if owner.ident is not None:
+            owner.join(timeout=10)
+    assert results == {"owner": username, "slow-attacker": UnauthorizedError}

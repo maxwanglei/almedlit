@@ -89,6 +89,9 @@ def create_feedback_exposure(
         data.project_id,
         "Feedback candidate",
     )
+    if candidate.output_is_placeholder:
+        # Placeholders are never shown as suggestions; treat them as absent.
+        raise NotFoundError("Feedback candidate not found")
     if annotation_round.status != "open":
         raise ConflictError("Feedback may only be exposed in an open annotation round")
     if (
@@ -198,7 +201,8 @@ def reveal_round_feedback(
         )
         .one_or_none()
     )
-    if candidate is None:
+    if candidate is None or candidate.output_is_placeholder:
+        # A placeholder is never shown as a suggestion: the item has no prediction.
         raise NotFoundError("Pinned feedback candidate not found for this round item")
     if annotation_round.assistance_policy == "reveal_after_first_pass":
         initial = (
@@ -482,14 +486,14 @@ def _dataset_item_is_in_protected_group(
     db: Session,
     dataset_item: models.DatasetItem,
 ) -> bool:
-    from .holdouts import protected_dataset_item_ids
+    from .holdouts import protected_keys_for_dataset_version
 
-    task_ids = [task_id for (task_id,) in db.query(models.TaskVersion.id).filter(
-        models.TaskVersion.project_id == dataset_item.project_id
-    ).all()]
-    return any(
-        dataset_item.id in protected_dataset_item_ids(db, [dataset_item], task_id)
-        for task_id in task_ids
+    dataset_version = db.get(models.DatasetVersion, dataset_item.dataset_version_id)
+    if dataset_version is None:
+        return False
+    return dataset_item.stable_key in protected_keys_for_dataset_version(
+        db,
+        dataset_version,
     )
 
 

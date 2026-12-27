@@ -1,6 +1,7 @@
 """Domain operations for the canonical learning workflow."""
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -102,6 +103,42 @@ def _validate_task_trainer_contract(
     return trusted
 
 
+def parse_evaluation_plan_splits(
+    evaluation_plan: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    if evaluation_plan is None:
+        return ()
+    if not isinstance(evaluation_plan, Mapping):
+        raise ValidationError("Evaluation plan must be an object")
+
+    def _validate_split_list(raw: Any, field_name: str) -> tuple[str, ...]:
+        if not isinstance(raw, (list, tuple)) or any(
+            not isinstance(split, str) or not split.strip() for split in raw
+        ):
+            raise ValidationError(
+                f"Evaluation plan {field_name} must be a list of split names"
+            )
+        normalized = tuple(dict.fromkeys(split.strip() for split in raw))
+        unsupported = sorted(set(normalized) - {"validation", "test"})
+        if unsupported:
+            raise ValidationError(
+                "Evaluation plan contains unsupported splits: "
+                + ", ".join(unsupported)
+            )
+        return normalized
+
+    selected: tuple[str, ...] | None = None
+    if "splits" in evaluation_plan:
+        selected = _validate_split_list(evaluation_plan["splits"], "splits")
+    if "protected_splits" in evaluation_plan:
+        protected = _validate_split_list(
+            evaluation_plan["protected_splits"], "protected_splits"
+        )
+        if selected is None:
+            selected = protected
+    return selected or ()
+
+
 def create_training_run_with_status(
     db: Session, data: schemas.TrainingRunCreate, actor: User
 ) -> tuple[models.TrainingRun, bool]:
@@ -167,9 +204,7 @@ def create_training_run_with_status(
         data.project_id,
         "Training recipe",
     )
-    if "test" in data.evaluation_plan.get(
-        "splits", data.evaluation_plan.get("protected_splits", []),
-    ):
+    if "test" in parse_evaluation_plan_splits(data.evaluation_plan):
         from al_medlit.training.evaluators import evaluator_plugins
 
         if evaluator_plugins.find_for_recipe(recipe_definition.key) is None:

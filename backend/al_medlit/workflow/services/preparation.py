@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,9 +15,11 @@ from al_medlit.core.exceptions import ConflictError, ValidationError
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
 from al_medlit.workflow import preparation_schemas as api
+from al_medlit.workflow.acquisition.pool_governance import protected_pool_splits
 
 from .common import (
     _canonical_hash,
+    _chunked,
     _scoped,
     _task_output_hash,
     _validate_task_input,
@@ -500,9 +503,10 @@ def _inherit_parent(db: Session, parent, examples: list[_Example], issues: list)
             by_origin[origin["dataset_item_id"]] = example
             by_logical_origin[(origin["dataset_id"], origin["stable_key"])] = example
     parent_labels = None
+    parent_protected_splits = protected_pool_splits(split)
     for item in previous:
         assignment = split.assignments.get(item.stable_key)
-        protected = assignment in set(split.protected_splits)
+        protected = assignment in parent_protected_splits
         example = current.get(item.stable_key) or by_origin.get(item.id)
         if example is None and (version.provenance or {}).get("ingestion") != PREPARATION_KIND:
             example = by_logical_origin.get((version.dataset_id, item.stable_key))
@@ -541,7 +545,11 @@ def _inherit_parent(db: Session, parent, examples: list[_Example], issues: list)
                 _, parent_labels = _compose_label_sets(label_sets, parent.composition)
             if item.stable_key in parent_labels:
                 example.label = parent_labels[item.stable_key]
-        if assignment is not None:
+        if protected:
+            example.fixed_splits.add("test")
+        elif assignment == "working":
+            example.allowed_splits.discard("test")
+        elif assignment is not None:
             example.fixed_splits.add(assignment)
 
 
@@ -762,7 +770,7 @@ def _build_preparation(
             )
             if split.dataset_version_id != version.id:
                 raise ValidationError("A source split map must belong to that dataset version")
-            if set(split.protected_splits) & {"train", "validation"}:
+            if protected_pool_splits(split) & {"train", "validation"}:
                 _issue(
                     issues,
                     "protected_training_split",
@@ -797,7 +805,11 @@ def _build_preparation(
             inherited = inherited_items.get(item.stable_key, {})
             tokens.update(inherited.get("identity_tokens", []))
             protected = bool(
-                (split is not None and split.assignments.get(item.stable_key) == "test")
+                (
+                    split is not None
+                    and split.assignments.get(item.stable_key)
+                    in ({"test"} | protected_pool_splits(split))
+                )
                 or split_constraints.get(item.stable_key) == {"test"}
             )
             labeled = item.stable_key in labels["labels"]
@@ -866,7 +878,13 @@ def _build_preparation(
             if item.stable_key in split_constraints:
                 example.allowed_splits.intersection_update(split_constraints[item.stable_key])
             if split is not None and item.stable_key in split.assignments:
-                example.fixed_splits.add(split.assignments[item.stable_key])
+                source_assignment = split.assignments[item.stable_key]
+                if source_assignment in ({"test"} | protected_pool_splits(split)):
+                    example.fixed_splits.add("test")
+                elif source_assignment == "working":
+                    example.allowed_splits.discard("test")
+                else:
+                    example.fixed_splits.add(source_assignment)
             if protected:
                 example.fixed_splits.add("test")
     rows = sorted(examples.values(), key=lambda example: example.stable_key)
@@ -1266,18 +1284,42 @@ def prepare_training_dataset(
         raise
 
 
-def list_training_datasets(db: Session, project_id: int):
-    output = []
-    for series in (
+def list_training_datasets(
+    db: Session,
+    project_id: int,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+):
+    series_query = (
         db.query(models.TrainingDataset)
         .filter(models.TrainingDataset.project_id == project_id)
         .order_by(models.TrainingDataset.name, models.TrainingDataset.id)
-    ):
-        versions = list(
+    )
+    if offset:
+        series_query = series_query.offset(offset)
+    if limit is not None:
+        series_query = series_query.limit(limit)
+    series_list = series_query.all()
+    if not series_list:
+        return []
+
+    versions_by_series: dict[int, list[models.TrainingDatasetVersion]] = defaultdict(list)
+    for batch in _chunked([series.id for series in series_list]):
+        for version in (
             db.query(models.TrainingDatasetVersion)
-            .filter(models.TrainingDatasetVersion.training_dataset_id == series.id)
-            .order_by(models.TrainingDatasetVersion.version_number.desc())
-        )
+            .filter(models.TrainingDatasetVersion.training_dataset_id.in_(batch))
+            .order_by(
+                models.TrainingDatasetVersion.training_dataset_id,
+                models.TrainingDatasetVersion.version_number.desc(),
+            )
+            .all()
+        ):
+            versions_by_series[version.training_dataset_id].append(version)
+
+    output = []
+    for series in series_list:
+        versions = versions_by_series.get(series.id, [])
         output.append(
             api.TrainingDatasetSeriesRead(
                 **api.TrainingDatasetRead.model_validate(series).model_dump(),

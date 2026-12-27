@@ -60,7 +60,7 @@ def test_selection_keeps_unsubmitted_work_available(client, status):
     }
 
 
-def test_cancelled_round_excludes_only_items_with_submitted_decisions(client):
+def test_cancelled_round_keeps_submitted_and_unsubmitted_items_available(client):
     context = _selection_context(client, "selection-partially-submitted-cancelled")
     annotation_round = _round_for_items(client, context, ["a", "b"])
     _transition(client, context, annotation_round, "open")
@@ -69,7 +69,7 @@ def test_cancelled_round_excludes_only_items_with_submitted_decisions(client):
     _transition(client, context, annotation_round, "cancelled")
 
     assert _selected_item_ids(client, context) == {
-        context["item_by_key"][key]["id"] for key in ("b", "c")
+        context["item_by_key"][key]["id"] for key in ("a", "b", "c")
     }
 
 

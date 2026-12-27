@@ -1192,3 +1192,126 @@ def test_list_annotations_and_corrections_support_bounded_pagination(client):
             client.get(path, params={"project_id": project["id"], "offset": -1}).status_code
             == 422
         )
+
+
+def test_table_cell_annotations_can_participate_in_relations_and_updates(client):
+    project = _create_project(client, "table-cell-relation-endpoints")
+    document_resp = client.post(
+        "/api/documents",
+        json={
+            "project_id": project["id"],
+            "title": "Table cell test document",
+            "text": DOCUMENT_TEXT,
+            "metadata_": {
+                "structure_source": {
+                    "tables": [
+                        {
+                            "table_id": "table_1",
+                            "title": "Table 1. Assay measurements",
+                            "headers": ["Drug", "IC50 (uM)"],
+                            "rows": [
+                                ["Ibuprofen", "10 uM"],
+                                ["Aspirin", "20 uM"],
+                            ],
+                        }
+                    ]
+                }
+            },
+        },
+    )
+    assert document_resp.status_code == 200, document_resp.text
+    document = document_resp.json()
+
+    # Reject table_cell missing both offsets and cell_locator
+    missing_both = client.post(
+        "/api/annotations",
+        json={
+            "project_id": project["id"],
+            "document_id": document["id"],
+            "annotation_type": "table_cell",
+            "label": "AssayValue",
+        },
+    )
+    assert missing_both.status_code == 422
+
+    # Create offset-less table_cell header & data cells via structured cell_locator
+    header_resp = client.post(
+        "/api/annotations",
+        json={
+            "project_id": project["id"],
+            "document_id": document["id"],
+            "annotation_type": "table_cell",
+            "label": "ColumnHeader",
+            "attributes": {
+                "cell_locator": {
+                    "table_id": "table_1",
+                    "row_index": 0,
+                    "col_index": 1,
+                    "cell_role": "col_header",
+                }
+            },
+        },
+    )
+    assert header_resp.status_code == 200, header_resp.text
+    header_cell = header_resp.json()
+
+    data_resp = client.post(
+        "/api/annotations",
+        json={
+            "project_id": project["id"],
+            "document_id": document["id"],
+            "annotation_type": "table_cell",
+            "label": "Measurement",
+            "attributes": {
+                "cell_locator": {
+                    "table_id": "table_1",
+                    "row_index": 1,
+                    "col_index": 1,
+                    "row_headers": ["Ibuprofen"],
+                    "col_headers": ["IC50 (uM)"],
+                    "cell_role": "data",
+                }
+            },
+        },
+    )
+    assert data_resp.status_code == 200, data_resp.text
+    data_cell = data_resp.json()
+
+    entity = _create_entity_annotation(
+        client,
+        project["id"],
+        document["id"],
+        label="Drug",
+        start_offset=0,
+        end_offset=9,
+        text_span="Ibuprofen",
+    )
+
+    # Link table_cell -> table_cell and entity -> table_cell via directed relations
+    cell_to_header = _create_relation(
+        client,
+        project["id"],
+        document["id"],
+        label="has_column_header",
+        head_id=data_cell["id"],
+        tail_id=header_cell["id"],
+    )
+    assert cell_to_header.status_code == 200, cell_to_header.text
+
+    entity_to_cell = _create_relation(
+        client,
+        project["id"],
+        document["id"],
+        label="measured_in_cell",
+        head_id=entity["id"],
+        tail_id=data_cell["id"],
+    )
+    assert entity_to_cell.status_code == 200, entity_to_cell.text
+
+    # Patching an offset-less table_cell preserves attributes.cell_locator validation
+    patched = client.patch(
+        f"/api/annotations/{data_cell['id']}",
+        json={"status": "accepted"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["status"] == "accepted"

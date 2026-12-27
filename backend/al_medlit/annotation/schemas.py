@@ -1,7 +1,8 @@
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from al_medlit.annotation.types import (
     AnnotationSource,
@@ -11,6 +12,31 @@ from al_medlit.annotation.types import (
     CorrectionSource,
 )
 from al_medlit.evidence.schemas import EvidenceBlockPayloadV1, EvidenceBlockRead
+
+
+def _validate_clean_string(value: str, field_name: str) -> str:
+    if "\x00" in value:
+        raise ValueError(f"{field_name} must not contain NUL bytes")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{field_name} must not contain lone UTF-16 surrogates"
+        ) from exc
+    return value
+
+
+def _validate_clean_json(value: Any, field_name: str) -> None:
+    if isinstance(value, str):
+        _validate_clean_string(value, field_name)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                _validate_clean_string(key, f"{field_name} key")
+            _validate_clean_json(item, field_name)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_clean_json(item, field_name)
 
 
 class AnnotationBase(BaseModel):
@@ -43,6 +69,31 @@ class AnnotationCreate(AnnotationBase):
     annotator_id: str | None = Field(default=None, min_length=1, max_length=120)
     model_checkpoint_id: str | None = Field(default=None, min_length=1, max_length=255)
 
+    @field_validator("label", "text_span", "annotator_id", "model_checkpoint_id")
+    @classmethod
+    def validate_clean_text_fields(cls, value: str | None, info) -> str | None:
+        if value is not None:
+            _validate_clean_string(value, info.field_name)
+        return value
+
+    @field_validator("attributes", "evidence")
+    @classmethod
+    def validate_clean_json_fields(cls, value: dict, info) -> dict:
+        _validate_clean_json(value, info.field_name)
+        return value
+
+    @field_validator("evidence_block")
+    @classmethod
+    def validate_clean_evidence_block(
+        cls, value: EvidenceBlockPayloadV1 | None
+    ) -> EvidenceBlockPayloadV1 | None:
+        if value is not None:
+            if value.note is not None:
+                _validate_clean_string(value.note, "evidence_block.note")
+            for item in value.labels:
+                _validate_clean_string(item, "evidence_block.labels")
+        return value
+
 
 class AnnotationUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -59,6 +110,32 @@ class AnnotationUpdate(BaseModel):
     attributes: dict | None = None
     expected_revision: int | None = Field(default=None, ge=1)
     evidence_block: EvidenceBlockPayloadV1 | None = None
+
+    @field_validator("label", "text_span")
+    @classmethod
+    def validate_clean_text_fields(cls, value: str | None, info) -> str | None:
+        if value is not None:
+            _validate_clean_string(value, info.field_name)
+        return value
+
+    @field_validator("attributes", "evidence")
+    @classmethod
+    def validate_clean_json_fields(cls, value: dict | None, info) -> dict | None:
+        if value is not None:
+            _validate_clean_json(value, info.field_name)
+        return value
+
+    @field_validator("evidence_block")
+    @classmethod
+    def validate_clean_evidence_block(
+        cls, value: EvidenceBlockPayloadV1 | None
+    ) -> EvidenceBlockPayloadV1 | None:
+        if value is not None:
+            if value.note is not None:
+                _validate_clean_string(value.note, "evidence_block.note")
+            for item in value.labels:
+                _validate_clean_string(item, "evidence_block.labels")
+        return value
 
     @model_validator(mode="after")
     def reject_null_for_non_nullable_fields(self) -> "AnnotationUpdate":
@@ -115,6 +192,19 @@ class AnnotationCorrectionCreate(AnnotationCorrectionBase):
     corrected_annotation_id: int | None = Field(default=None, ge=1)
     correction_note: str | None = Field(default=None, max_length=10_000)
     error_type: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @field_validator("correction_note", "error_type")
+    @classmethod
+    def validate_clean_text_fields(cls, value: str | None, info) -> str | None:
+        if value is not None:
+            _validate_clean_string(value, info.field_name)
+        return value
+
+    @field_validator("metadata_")
+    @classmethod
+    def validate_clean_metadata(cls, value: dict) -> dict:
+        _validate_clean_json(value, "metadata_")
+        return value
 
 
 class AnnotationCorrectionRead(AnnotationCorrectionBase):

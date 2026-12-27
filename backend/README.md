@@ -40,6 +40,11 @@ consuming their dedicated queue. Startup requires the matching immutable
 `AL_MEDLIT_*_IMAGE_DIGEST`, and the resulting image-bound report can be supplied
 when an administrator creates a named execution environment.
 
+The lab control worker and the scheduler start through
+`python -m scripts.start_celery`, which runs the same deployment checks as the API
+before Celery starts. The control worker runs two processes by default. Set
+`AL_MEDLIT_CONTROL_WORKER_CONCURRENCY` to change that.
+
 Training workers use prefetch one and concurrency one. CPU workers can set
 `AL_MEDLIT_WORKER_CONCURRENCY` to a positive integer. Accelerator workers require
 concurrency one and share an exclusive lock under `AL_MEDLIT_LOCAL_ATTEMPT_ROOT`

@@ -287,6 +287,11 @@ export function Selector({
               id={listboxId}
               role="listbox"
               aria-labelledby={labelId}
+              aria-activedescendant={
+                open && activeIndex >= 0 && options[activeIndex]
+                  ? `${listboxId}-option-${activeIndex}`
+                  : undefined
+              }
               tabIndex={-1}
               className="ae-select-list"
               onKeyDown={handleListboxKeyDown}
@@ -297,6 +302,7 @@ export function Selector({
                 return (
                   <li
                     key={option.value}
+                    id={`${listboxId}-option-${index}`}
                     role="option"
                     aria-selected={isSelected}
                     aria-disabled={option.disabled || undefined}

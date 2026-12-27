@@ -6,9 +6,11 @@ import logging
 import os
 import queue
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -250,6 +252,71 @@ def _watch_parent_pipe(parent_fd: int, *, grace_seconds: float) -> None:
     ).start()
 
 
+def _cleanup_directory(path: Path | str) -> None:
+    directory = Path(path)
+    if not directory.exists():
+        return
+    for root_dir, dirnames, filenames in os.walk(directory):
+        root_path = Path(root_dir)
+        try:
+            root_path.chmod(root_path.stat().st_mode | 0o700)
+        except OSError:
+            pass
+        for name in dirnames:
+            try:
+                child = root_path / name
+                child.chmod(child.stat().st_mode | 0o700)
+            except OSError:
+                pass
+        for name in filenames:
+            try:
+                child = root_path / name
+                child.chmod(child.stat().st_mode | 0o600)
+            except OSError:
+                pass
+    try:
+        shutil.rmtree(directory)
+    except OSError:
+        logger.warning(
+            "Could not remove temporary supervision directory %s",
+            directory,
+            exc_info=True,
+        )
+
+
+def _training_run_terminal_status(
+    training_run_id: int,
+    *,
+    execution_token: str,
+) -> str | None:
+    from al_medlit.training.run_execution import (
+        _TERMINAL_STATUSES,
+        _WORKER_EXECUTION_KEY,
+    )
+    from al_medlit.workflow.models import TrainingRun
+
+    def check(db):
+        row = (
+            db.query(TrainingRun.status, TrainingRun.runtime_snapshot)
+            .filter(TrainingRun.id == training_run_id)
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        status, snapshot = row
+        if status not in _TERMINAL_STATUSES:
+            return None
+        if (
+            status == "succeeded"
+            and isinstance(snapshot, dict)
+            and snapshot.get(_WORKER_EXECUTION_KEY) not in (execution_token, None)
+        ):
+            return None
+        return status
+
+    return _database_result(lambda: _session_operation(check))
+
+
 def _is_training_run_queued(training_run_id: int) -> bool:
     """Check whether the run is still queued before waiting on .accelerator.lock."""
 
@@ -300,10 +367,12 @@ def _supervise_training_run(
 
     if not _database_result(lambda: _session_operation(claim)):
         return training_run_id
+    attempt_tmp = tempfile.mkdtemp(prefix=f"al-medlit-attempt-{training_run_id}-")
     process = None
     outcome = None
     death_read_fd, death_write_fd = os.pipe()
     try:
+        child_env = {**os.environ, "TMPDIR": attempt_tmp}
         try:
             process = subprocess.Popen(
                 [
@@ -317,6 +386,7 @@ def _supervise_training_run(
                     f"--parent-fd={death_read_fd}",
                 ],
                 stdin=subprocess.DEVNULL,
+                env=child_env,
                 start_new_session=True,
                 pass_fds=(
                     (death_read_fd,)
@@ -337,6 +407,30 @@ def _supervise_training_run(
             grace_seconds=settings.training_termination_grace_seconds,
         )
         if outcome.reason != "completed":
+            if outcome.database_operation_pending:
+                time.sleep(0.1)
+            terminal_status: str | None = None
+            try:
+                terminal_status = _training_run_terminal_status(
+                    training_run_id,
+                    execution_token=token,
+                )
+            except Exception:
+                logger.warning(
+                    "Could not inspect terminal status for training run %s after %s",
+                    training_run_id,
+                    outcome.reason,
+                    exc_info=True,
+                )
+            if terminal_status == "succeeded":
+                logger.warning(
+                    "Training run %s already succeeded before supervisor observed %s "
+                    "(child returncode=%s); preserving succeeded status",
+                    training_run_id,
+                    outcome.reason,
+                    process.returncode,
+                )
+                return training_run_id
             raise RuntimeError(outcome.reason)
     except BaseException as exc:
         if isinstance(exc, GeneratorExit):
@@ -363,6 +457,7 @@ def _supervise_training_run(
                 _terminate_process_group(process, settings.training_termination_grace_seconds)
         finally:
             os.close(death_write_fd)
+            _cleanup_directory(attempt_tmp)
     return training_run_id
 
 
@@ -403,19 +498,23 @@ def _parse_compute_arguments(arguments: list[str]) -> tuple[str, int | None, int
     return execution_token, accelerator_slot, parent_fd
 
 
+def _install_sigterm_handler() -> None:
+    def stop(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
 def main() -> None:
     mode, run_id, *arguments = sys.argv[1:]
     if mode == "supervise":
-
-        def stop(signum, _frame):
-            signal.signal(signum, signal.SIG_IGN)
-            raise SystemExit(128 + signum)
-
-        signal.signal(signal.SIGTERM, stop)
+        _install_sigterm_handler()
         supervise_training_run(int(run_id), parent_fd=sys.stdin.fileno())
     elif mode == "compute":
         global _compute_accelerator_slot
 
+        _install_sigterm_handler()
         execution_token, accelerator_slot, parent_fd = _parse_compute_arguments(arguments)
         if parent_fd is not None:
             _watch_parent_pipe(

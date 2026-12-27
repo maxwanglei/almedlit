@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -21,6 +22,7 @@ from al_medlit.training.compute.base import (
 )
 
 _SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_.@+-]+")
+logger = logging.getLogger(__name__)
 _SAFE_ARTIFACT_SEGMENT = re.compile(r"[A-Za-z0-9_.@+-]+")
 _SLURM_MEMORY = re.compile(r"[1-9]\d*[KMGTP]?")
 _SLURM_GRES = re.compile(r"[A-Za-z0-9_.:,-]+")
@@ -560,13 +562,23 @@ class SSHSlurmComputeBackend:
         )
         exists = self._run(self.ssh_argv(("test", "-f", str(cache_path))))
         if exists.returncode == 0:
-            self._verify_remote_file(
-                cache_path,
-                checksum_sha256=item.checksum_sha256,
-                size_bytes=item.size_bytes,
-            )
-            return
-        if exists.returncode != 1:
+            try:
+                self._verify_remote_file(
+                    cache_path,
+                    checksum_sha256=item.checksum_sha256,
+                    size_bytes=item.size_bytes,
+                )
+                return
+            except ComputeBackendError:
+                logger.warning(
+                    "Removing corrupt cached base-model file %s before re-upload",
+                    cache_path,
+                )
+                self._run_required(
+                    self.ssh_argv(("rm", "-f", "--", str(cache_path))),
+                    "Unable to remove corrupt cached base model",
+                )
+        elif exists.returncode != 1:
             raise ComputeBackendError(exists.stderr or "Unable to inspect base-model cache")
         temporary = cache_path.parent / f".{item.checksum_sha256}.{job_key}.upload"
         self._upload_regular_file(
@@ -606,13 +618,34 @@ class SSHSlurmComputeBackend:
                 self.ssh_argv(("ln", str(cache_path), str(destination))),
                 "Unable to materialize cached base model",
             )
-        elif exists.returncode != 0:
+            self._verify_remote_file(
+                destination,
+                checksum_sha256=checksum_sha256,
+                size_bytes=size_bytes,
+            )
+            return
+        if exists.returncode != 0:
             raise ComputeBackendError(exists.stderr or "Unable to inspect remote input")
-        self._verify_remote_file(
-            destination,
-            checksum_sha256=checksum_sha256,
-            size_bytes=size_bytes,
-        )
+        try:
+            self._verify_remote_file(
+                destination,
+                checksum_sha256=checksum_sha256,
+                size_bytes=size_bytes,
+            )
+        except ComputeBackendError:
+            self._run_required(
+                self.ssh_argv(("rm", "-f", "--", str(destination))),
+                "Unable to remove corrupt materialized base model",
+            )
+            self._run_required(
+                self.ssh_argv(("ln", str(cache_path), str(destination))),
+                "Unable to materialize cached base model",
+            )
+            self._verify_remote_file(
+                destination,
+                checksum_sha256=checksum_sha256,
+                size_bytes=size_bytes,
+            )
 
     def _upload_regular_file(
         self,

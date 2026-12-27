@@ -74,21 +74,33 @@ export default function ModuleSwitcher({
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (menuOpen && (modules.length === 0 || presentation === "desktop")) {
+    if (menuOpen && presentation === "desktop") {
       setMenuOpen(false);
     }
-  }, [menuOpen, modules.length, presentation]);
+  }, [menuOpen, presentation]);
 
   useEffect(() => {
-    if (!menuOpen || modules.length === 0 || presentation === "desktop") {
+    if (!menuOpen || presentation === "desktop") {
       return;
     }
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const frame = window.requestAnimationFrame(() => {
-      menuRootRef.current
-        ?.querySelector<HTMLAnchorElement>("[data-drawer-initial='true']")
-        ?.focus();
+      const initialLink =
+        menuRootRef.current?.querySelector<HTMLAnchorElement>(
+          "[data-drawer-initial='true']",
+        );
+      if (initialLink) {
+        initialLink.focus();
+        return;
+      }
+      const drawer = menuRootRef.current?.querySelector<HTMLElement>(
+        ".module-navigation-drawer",
+      );
+      if (!drawer) {
+        return;
+      }
+      (focusableElements(drawer)[0] ?? drawer).focus();
     });
     const handleDrawerKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") {
@@ -133,11 +145,7 @@ export default function ModuleSwitcher({
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", handleDrawerKeyDown);
     };
-  }, [menuOpen, modules.length, presentation]);
-
-  if (modules.length === 0) {
-    return null;
-  }
+  }, [menuOpen, presentation]);
 
   const renderLinks = (drawer = false): React.ReactElement[] =>
     modules.map((module, index) => {
@@ -163,11 +171,12 @@ export default function ModuleSwitcher({
       );
     });
 
-  const desktopNavigation = (
-    <nav className="module-navigation module-navigation--topbar" aria-label="Primary">
-      <div className="module-navigation-desktop">{renderLinks()}</div>
-    </nav>
-  );
+  const desktopNavigation =
+    modules.length > 0 ? (
+      <nav className="module-navigation module-navigation--topbar" aria-label="Primary">
+        <div className="module-navigation-desktop">{renderLinks()}</div>
+      </nav>
+    ) : null;
 
   const mobileNavigation = (
     <div ref={menuRootRef} className="module-navigation module-navigation--mobile">
@@ -220,12 +229,14 @@ export default function ModuleSwitcher({
                   }}
                 />
               </header>
-              <div className="module-navigation-drawer-section">
-                <h2>Go to</h2>
-                <nav aria-label="Mobile primary navigation">
-                  {renderLinks(true)}
-                </nav>
-              </div>
+              {modules.length > 0 ? (
+                <div className="module-navigation-drawer-section">
+                  <h2>Go to</h2>
+                  <nav aria-label="Mobile primary navigation">
+                    {renderLinks(true)}
+                  </nav>
+                </div>
+              ) : null}
               <div className="module-navigation-drawer-section" onClick={(event) => {
                 if (event.target instanceof Element && event.target.closest("button")) setMenuOpen(false);
               }}>

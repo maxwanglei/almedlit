@@ -33,6 +33,7 @@ describe("project platform navigation", () => {
     ["documents", "data"],
     ["export", "data"],
     ["progress", "activity"],
+    ["loop", "learning"],
   ] as const)("maps legacy %s routes to %s", (alias, canonicalTab) => {
     const route = parseProjectPlatformRoute(`/projects/4/${alias}`);
     expect(route).toMatchObject({
@@ -42,20 +43,33 @@ describe("project platform navigation", () => {
     });
   });
 
-  it.each([
-    ["learning", "Active learning"],
-    ["loop", "Active learning"],
-    ["guidelines", "Guideline Learning"],
-  ] as const)(
-    "redirects planned %s routes to Overview with an announcement",
-    (plannedTab, featureName) => {
-      const route = parseProjectPlatformRoute(`/projects/4/${plannedTab}`);
-      expect(route?.tab).toBe("overview");
-      expect(route?.canonicalPath).toBe("/projects/4/overview");
-      expect(route?.redirect?.kind).toBe("planned");
-      expect(route?.redirect?.notice).toContain(featureName);
-    },
-  );
+  it("exposes /projects/:id/learning as a released canonical route", () => {
+    expect(parseProjectPlatformRoute("/projects/4/learning")).toEqual({
+      projectId: 4,
+      tab: "learning",
+      requestedTab: "learning",
+      canonicalPath: "/projects/4/learning",
+      redirect: null,
+    });
+    expect(projectBackendModule("learning")).toBe("learning");
+    expect(
+      PROJECT_ROUTE_REGISTRY.find((route) => route.id === "learning"),
+    ).toMatchObject({
+      label: "Active learning",
+      title: "Active learning",
+      requiredCapability: "active_learning",
+      backendModule: "learning",
+      releaseState: "released",
+    });
+  });
+
+  it("redirects planned guidelines routes to Overview with an announcement", () => {
+    const route = parseProjectPlatformRoute("/projects/4/guidelines");
+    expect(route?.tab).toBe("overview");
+    expect(route?.canonicalPath).toBe("/projects/4/overview");
+    expect(route?.redirect?.kind).toBe("planned");
+    expect(route?.redirect?.notice).toContain("Guideline Learning");
+  });
 
   it("maps the canonical rounds tab to the annotate backend module", () => {
     expect(projectBackendModule("rounds")).toBe("annotate");

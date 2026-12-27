@@ -6,6 +6,10 @@ class ErrorPatternBase(BaseModel):
     task_type: str
     error_type: str
     label_type: str | None = None
+    causal_stage: str | None = None
+    field_role: str | None = None
+    attribution_method: str = "rule_diff"
+    repeat_count_after_repair: int = 0
     description: str
     example_count: int = 1
     severity: str = "medium"
@@ -20,6 +24,10 @@ class ErrorPatternCreate(ErrorPatternBase):
     task_type: str = Field(min_length=1, max_length=80)
     error_type: str = Field(min_length=1, max_length=120)
     label_type: str | None = Field(default=None, min_length=1, max_length=120)
+    causal_stage: str | None = Field(default=None, min_length=1, max_length=120)
+    field_role: str | None = Field(default=None, min_length=1, max_length=60)
+    attribution_method: str = Field(default="rule_diff", min_length=1, max_length=60)
+    repeat_count_after_repair: int = Field(default=0, ge=0)
     description: str = Field(min_length=1, max_length=10_000)
     example_count: int = Field(default=1, ge=1)
     severity: str = Field(default="medium", min_length=1, max_length=50)
@@ -138,4 +146,4 @@ class PatternToGuidelineRequest(BaseModel):
 
 
 class ApproveGuidelineAtomRequest(BaseModel):
-    approved_by: str = Field(max_length=120)
+    approved_by: str | None = Field(default=None, max_length=120)

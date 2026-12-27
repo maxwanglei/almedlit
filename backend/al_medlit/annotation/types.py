@@ -10,7 +10,10 @@ AnnotationType = Literal[
     "sentence_label",
     "passage_label",
     "evidence_block",
+    "table_cell",
 ]
+
+_TABLE_CELL_ROLES = {"data", "row_header", "col_header", "caption", "footnote"}
 
 AnnotationSource = Literal["human", "model", "llm"]
 
@@ -81,11 +84,56 @@ REGISTRY: dict[str, AnnotationTypeSpec] = {
         relation_endpoint_allowed=False,
         handler_key="evidence_block_v1",
     ),
+    "table_cell": AnnotationTypeSpec(
+        name="table_cell",
+        requires_span=False,
+        requires_head_tail=False,
+        description="Structured table cell or header anchor with optional character offsets.",
+        selection_mode="table_cell",
+        relation_endpoint_allowed=True,
+    ),
 }
 
 
 class AnnotationValidationError(ValueError):
     pass
+
+
+def _is_non_bool_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_table_cell_locator(locator: object) -> None:
+    if not isinstance(locator, dict):
+        raise AnnotationValidationError("table_cell attributes.cell_locator must be an object")
+    table_id = locator.get("table_id")
+    if not isinstance(table_id, str) or not table_id.strip():
+        raise AnnotationValidationError(
+            "table_cell cell_locator.table_id must be a non-empty string"
+        )
+    row_index = locator.get("row_index")
+    col_index = locator.get("col_index")
+    if not _is_non_bool_int(row_index) or int(row_index) < 0:
+        raise AnnotationValidationError(
+            "table_cell cell_locator.row_index must be a non-negative integer"
+        )
+    if not _is_non_bool_int(col_index) or int(col_index) < 0:
+        raise AnnotationValidationError(
+            "table_cell cell_locator.col_index must be a non-negative integer"
+        )
+    for header_key in ("row_headers", "col_headers"):
+        if header_key in locator:
+            headers = locator[header_key]
+            if not isinstance(headers, list) or any(not isinstance(h, str) for h in headers):
+                raise AnnotationValidationError(
+                    f"table_cell cell_locator.{header_key} must be a list of strings"
+                )
+    if "cell_role" in locator:
+        cell_role = locator["cell_role"]
+        if not isinstance(cell_role, str) or cell_role not in _TABLE_CELL_ROLES:
+            raise AnnotationValidationError(
+                f"table_cell cell_locator.cell_role must be one of {sorted(_TABLE_CELL_ROLES)}"
+            )
 
 
 def validate_create(values: dict) -> None:
@@ -102,6 +150,34 @@ def validate_create(values: dict) -> None:
         raise AnnotationValidationError(
             f"{spec.name} requires start_offset and end_offset"
         )
+
+    if annotation_type == "table_cell":
+        has_valid_span = False
+        if start_offset is not None or end_offset is not None:
+            if (
+                not _is_non_bool_int(start_offset)
+                or not _is_non_bool_int(end_offset)
+                or int(start_offset) < 0
+                or int(start_offset) >= int(end_offset)
+            ):
+                raise AnnotationValidationError(
+                    "table_cell start_offset and end_offset must define a valid non-negative span"
+                )
+            has_valid_span = True
+
+        attributes = values.get("attributes")
+        if attributes is not None and not isinstance(attributes, dict):
+            raise AnnotationValidationError("table_cell attributes must be an object")
+
+        has_valid_locator = False
+        if isinstance(attributes, dict) and "cell_locator" in attributes:
+            _validate_table_cell_locator(attributes["cell_locator"])
+            has_valid_locator = True
+
+        if not has_valid_span and not has_valid_locator:
+            raise AnnotationValidationError(
+                "table_cell requires valid (start_offset, end_offset) or attributes.cell_locator"
+            )
 
     head_annotation_id = values.get("head_annotation_id")
     tail_annotation_id = values.get("tail_annotation_id")

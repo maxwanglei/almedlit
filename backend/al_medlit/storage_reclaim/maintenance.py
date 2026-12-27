@@ -22,8 +22,8 @@ def reclaim_once(stop_requested: Event | None = None) -> None:
             db,
             storage,
             should_stop=stop_requested.is_set if stop_requested is not None else None,
+            commit_batches=True,
         )
-        db.commit()
         sweep_unregistered_artifact_objects(
             db,
             storage,

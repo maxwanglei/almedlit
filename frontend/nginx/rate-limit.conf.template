@@ -1,9 +1,20 @@
 # This file is rendered into conf.d, which nginx includes from its `http` block.
 # Override AL_MEDLIT_AUTH_RATE for a trusted local/lab network when necessary.
 limit_req_zone $binary_remote_addr zone=al_medlit_auth:10m rate=${AL_MEDLIT_AUTH_RATE};
+limit_req_zone $binary_remote_addr zone=al_medlit_upload_req:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=al_medlit_upload_conn:10m;
 
 # Capture the raw pre-decoded request path before nginx normalizes URIs or
 # matches server locations.
 map $request_uri $al_medlit_raw_path {
     "~^(?P<p>[^?]*)" $p;
+}
+
+# Encoded separators in any spelling of an /api/ path. Locations match the
+# normalized $uri, so "//api/", "/%61pi/", and "/x/../api/" all reach the API;
+# test the prefix there and the separators in the raw path. A raw request path
+# cannot contain whitespace, so the first space always divides the two.
+map "$al_medlit_raw_path $uri" $al_medlit_encoded_api_separator {
+    default 0;
+    "~*^\S*%(?:2f|5c)\S* /api/" 1;
 }

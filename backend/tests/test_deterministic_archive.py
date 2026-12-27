@@ -4,7 +4,6 @@ import stat
 import struct
 import zipfile
 import zlib
-from pathlib import Path
 
 import pytest
 
@@ -471,36 +470,32 @@ def test_bounded_extraction_wraps_corrupt_deflate_and_preserves_cause(
     data[payload_offset : payload_offset + 2] = b"\x06\x00"
     archive_path.write_bytes(data)
     destination = tmp_path / "extracted"
-    original_unlink = Path.unlink
 
-    def unlink(path, *args, **kwargs):
-        if cleanup_fails and path == destination / "broken":
-            raise PermissionError("cleanup denied")
-        return original_unlink(path, *args, **kwargs)
+    def deny_unlink(*_args, **_kwargs):
+        raise PermissionError("cleanup denied")
 
-    monkeypatch.setattr(Path, "unlink", unlink)
-    with pytest.raises(ArchiveExtractionError) as caught:
-        extract_zip_bounded(archive_path, destination)
+    with monkeypatch.context() as patched:
+        if cleanup_fails:
+            patched.setattr(os, "unlink", deny_unlink)
+        with pytest.raises(ArchiveExtractionError) as caught:
+            extract_zip_bounded(archive_path, destination)
 
     assert isinstance(caught.value.__cause__, zlib.error)
-    assert (destination / "broken").exists() is cleanup_fails
+    assert not (destination / "broken").exists()
 
 
-def test_bounded_extraction_preserves_existing_file_when_target_open_fails(tmp_path, monkeypatch):
+def test_bounded_extraction_preserves_existing_file_when_replacing_it_fails(tmp_path, monkeypatch):
     archive_path = tmp_path / "checkpoint.zip"
     _write_test_zip(archive_path, [("model", b"replacement")])
     destination = tmp_path / "extracted"
     destination.mkdir()
     existing = destination / "model"
     existing.write_bytes(b"keep")
-    original_open = Path.open
 
-    def open_target(path, mode="r", *args, **kwargs):
-        if path == existing and mode == "wb":
-            raise PermissionError("target denied")
-        return original_open(path, mode, *args, **kwargs)
+    def deny_replace(*_args, **_kwargs):
+        raise PermissionError("target denied")
 
-    monkeypatch.setattr(Path, "open", open_target)
+    monkeypatch.setattr(os, "replace", deny_replace)
     with pytest.raises(ArchiveExtractionError) as caught:
         extract_zip_bounded(archive_path, destination)
 

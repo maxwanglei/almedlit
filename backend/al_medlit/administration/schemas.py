@@ -96,5 +96,8 @@ class AccountActionTokenComplete(AccountActionComplete, ActionTokenRequest):
 
 class AccountActionCompleteResponse(BaseModel):
     completed: bool = True
+    # False when the account is still deactivated: its password was reset, but
+    # no session was started.
+    authenticated: bool
     purpose: AccountActionPurpose
     user_id: int = Field(exclude=True)

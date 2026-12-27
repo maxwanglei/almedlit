@@ -209,6 +209,7 @@ class SplitMap(Base, IntPrimaryKeyMixin, TimestampMixin):
     group_key_field: Mapped[str | None] = mapped_column(String(255), nullable=True)
     assignments: Mapped[dict] = mapped_column(JSONType, default=dict)
     protected_splits: Mapped[list] = mapped_column(JSONType, default=lambda: ["test"])
+    pool_policy: Mapped[dict] = mapped_column(JSONType, default=dict)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
     created_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id"), nullable=True, index=True
@@ -297,6 +298,9 @@ class LearningCycle(Base, IntPrimaryKeyMixin, TimestampMixin):
     name: Mapped[str] = mapped_column(String(255))
     sequence: Mapped[int] = mapped_column(Integer)
     goal: Mapped[str] = mapped_column(String(40), default="reannotate", index=True)
+    operating_mode: Mapped[str] = mapped_column(
+        String(60), default="rapid_exploration", index=True
+    )
     status: Mapped[str] = mapped_column(String(30), default="planned", index=True)
     current_stage: Mapped[str] = mapped_column(String(40), default="pool", index=True)
     task_version_id: Mapped[int] = mapped_column(ForeignKey("task_versions.id"), index=True)
@@ -336,6 +340,9 @@ class SelectionRun(Base, IntPrimaryKeyMixin, TimestampMixin):
     split_map_id: Mapped[int | None] = mapped_column(
         ForeignKey("split_maps.id"), nullable=True, index=True
     )
+    operating_mode: Mapped[str] = mapped_column(
+        String(60), default="rapid_exploration", index=True
+    )
     strategy: Mapped[str] = mapped_column(String(60), index=True)
     parameters: Mapped[dict] = mapped_column(JSONType, default=dict)
     eligibility_filter: Mapped[dict] = mapped_column(JSONType, default=dict)
@@ -367,6 +374,10 @@ class SelectionSetVersion(Base, IntPrimaryKeyMixin, TimestampMixin):
     version_number: Mapped[int] = mapped_column(Integer, default=1)
     items: Mapped[list] = mapped_column(JSONType, default=list)
     item_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Exact dataset item IDs that could have been sampled when the set was created.
+    # None means the pool is unknown (created before it was recorded, or a selected
+    # item fell outside it), which makes the set unusable for design-based certificates.
+    eligible_item_ids: Mapped[list | None] = mapped_column(JSONType, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
     created_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id"), nullable=True, index=True
@@ -470,6 +481,11 @@ class FeedbackCandidate(Base, IntPrimaryKeyMixin, TimestampMixin):
     dataset_item_id: Mapped[int] = mapped_column(ForeignKey("dataset_items.id"), index=True)
     candidate_key: Mapped[str] = mapped_column(String(120), default="primary")
     output: Mapped[dict] = mapped_column(JSONType, default=dict)
+    # True when the producer had no valid prediction and stored a schema fallback.
+    # A placeholder is never a real prediction: treat it like a missing one.
+    output_is_placeholder: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
     explanation: Mapped[dict] = mapped_column(JSONType, default=dict)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
@@ -575,7 +591,20 @@ class RoundAnnotationDecision(Base, IntPrimaryKeyMixin):
     )
     output: Mapped[dict] = mapped_column(JSONType, default=dict)
     decision_kind: Mapped[str] = mapped_column(String(30), default="annotation", index=True)
+    review_origin: Mapped[str] = mapped_column(
+        String(40),
+        default="protocol_sampled",
+        server_default="protocol_sampled",
+        index=True,
+    )
     is_initial_checkpoint: Mapped[bool] = mapped_column(Boolean, default=False)
+    active_review_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_marking_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error_tags: Mapped[dict] = mapped_column(
+        JSONType,
+        default=dict,
+        server_default=text("'{}'"),
+    )
     rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -1091,7 +1120,6 @@ _FULLY_IMMUTABLE_TYPES = (
     DatasetVersion,
     DatasetItem,
     LabelSetVersion,
-    SplitMap,
     TrainingDatasetVersion,
     SelectionSetVersion,
     FeedbackSetVersion,
@@ -1117,6 +1145,43 @@ def _reject_immutable_mutation(_mapper, _connection, target) -> None:
 for _immutable_type in _FULLY_IMMUTABLE_TYPES:
     event.listen(_immutable_type, "before_update", _reject_immutable_mutation)
     event.listen(_immutable_type, "before_delete", _reject_immutable_mutation)
+
+
+_SPLIT_MAP_MUTABLE_FIELDS = {"pool_policy", "updated_at"}
+_SPLIT_MAP_IMMUTABLE_POLICY_KEYS = (
+    "working_splits",
+    "check_splits",
+    "reserve_splits",
+    "max_check_gate_uses",
+)
+
+
+def _protect_split_map_content(_mapper, _connection, target: SplitMap) -> None:
+    state = inspect(target)
+    changed = {
+        attribute.key
+        for attribute in state.mapper.column_attrs
+        if state.attrs[attribute.key].history.has_changes()
+    }
+    immutable_changes = changed - _SPLIT_MAP_MUTABLE_FIELDS
+    if immutable_changes:
+        fields = ", ".join(sorted(immutable_changes))
+        raise ImmutableRecordError(
+            f"SplitMap {target.id} is immutable (attempted changes: {fields})"
+        )
+    policy_history = state.attrs["pool_policy"].history
+    if policy_history.has_changes() and policy_history.deleted:
+        old_policy = dict(policy_history.deleted[0] or {})
+        new_policy = dict(target.pool_policy or {})
+        for key in _SPLIT_MAP_IMMUTABLE_POLICY_KEYS:
+            if old_policy.get(key) != new_policy.get(key):
+                raise ImmutableRecordError(
+                    f"SplitMap {target.id} pool_policy field {key!r} is immutable"
+                )
+
+
+event.listen(SplitMap, "before_update", _protect_split_map_content)
+event.listen(SplitMap, "before_delete", _reject_immutable_mutation)
 
 
 _GUIDELINE_MUTABLE_FIELDS = {

@@ -39,8 +39,20 @@ from al_medlit.evidence.schemas import EvidenceMergeRequest, EvidenceSplitReques
 from al_medlit.guideline import service as guideline_service
 from al_medlit.guideline.models import GuidelineVersion
 from al_medlit.project.models import ProjectTask, TaskAssignment
+from al_medlit.workflow.access import project_ids_without_module
+from al_medlit.workspace.capability_dependencies import enforce_capability, require_capability
 
 router = APIRouter(prefix="/annotations", tags=["annotations"])
+
+
+def _require_enabled_annotation(
+    annotation_id: int,
+    _member=Depends(require_annotation_access()),
+    db: Session = Depends(get_db),
+) -> None:
+    annotation = service.get_annotation(db, annotation_id)
+    if annotation is not None:
+        enforce_capability(db, project_id=annotation.project_id, key="annotation")
 
 
 def _assert_annotation_owner(annotation, current_user: User) -> None:
@@ -90,6 +102,8 @@ def create_annotation(
             if active_guideline is not None:
                 payload.guideline_version_id = active_guideline.id
     member = assert_project_member_if_exists(db, current_user, payload.project_id)
+    if member is not None:
+        enforce_capability(db, project_id=payload.project_id, key="annotation")
     assert_assigned_document_member_if_exists(db, current_user, payload.document_id)
     document = db.get(Document, payload.document_id)
     if member is not None and document is not None and document.project_id == payload.project_id:
@@ -223,6 +237,11 @@ def list_annotations(
         member = assert_project_member(db, current_user, project_id)
     elif document_id is not None:
         member = assert_assigned_document_member(db, current_user, document_id)
+    scoped_project_id = project_id
+    if scoped_project_id is None and document_id is not None:
+        scoped_project_id = db.get(Document, document_id).project_id
+    if scoped_project_id is not None:
+        enforce_capability(db, project_id=scoped_project_id, key="annotation")
     if annotator_id is not None and annotator_id != current_user.username:
         if member is not None:
             if not has_assignment_bypass(current_user, member):
@@ -239,6 +258,11 @@ def list_annotations(
         structure_version_id=structure_version_id,
         guideline_version_id=guideline_version_id,
         filter_guideline_version=guideline_version_id is not None,
+        excluded_project_ids=(
+            project_ids_without_module(db, current_user, "annotate")
+            if scoped_project_id is None
+            else ()
+        ),
         limit=limit,
         offset=offset,
     )
@@ -251,6 +275,8 @@ def create_correction(
     db: Session = Depends(get_db),
 ):
     member = assert_project_member_if_exists(db, current_user, payload.project_id)
+    if member is not None:
+        enforce_capability(db, project_id=payload.project_id, key="annotation")
     assert_assigned_document_member_if_exists(db, current_user, payload.document_id)
     document = db.get(Document, payload.document_id)
     if member is not None and document is not None and document.project_id == payload.project_id:
@@ -341,12 +367,25 @@ def list_corrections(
 ):
     if project_id is not None:
         assert_project_member(db, current_user, project_id)
-    return service.list_corrections(db, project_id, user=current_user, limit=limit, offset=offset)
+        enforce_capability(db, project_id=project_id, key="annotation")
+    return service.list_corrections(
+        db,
+        project_id,
+        user=current_user,
+        excluded_project_ids=(
+            project_ids_without_module(db, current_user, "annotate")
+            if project_id is None
+            else ()
+        ),
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(
     "/evidence-blocks/commands",
     response_model=list[EvidenceCommandSummary],
+    dependencies=[Depends(require_capability("annotation"))],
 )
 def list_evidence_commands(
     project_id: int = Query(...),
@@ -399,6 +438,7 @@ def _authorize_evidence_command(
         document_id=rows[0].document_id,
         lock_assignment=False,
     )
+    enforce_capability(db, project_id=rows[0].project_id, key="annotation")
     if any(row.actor_user_id != current_user.id for row in rows) or any(
         state.get("annotator_user_id") != current_user.id
         for row in rows
@@ -474,6 +514,7 @@ def merge_evidence_blocks(
             document_id=first.document_id,
             lock_assignment=False,
         )
+        enforce_capability(db, project_id=first.project_id, key="annotation")
     required_assignment_ids: set[int] = set()
     for annotation_id in payload.annotation_ids:
         member, assignment = assert_annotation_member_with_assignment(
@@ -499,7 +540,7 @@ def merge_evidence_blocks(
 def split_evidence_block(
     annotation_id: int,
     payload: EvidenceSplitRequest,
-    _member=Depends(require_annotation_access()),
+    _enabled: None = Depends(_require_enabled_annotation),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -535,7 +576,7 @@ def split_evidence_block(
 @router.get("/{annotation_id}", response_model=AnnotationRead)
 def get_annotation(
     annotation_id: int,
-    _member=Depends(require_annotation_access()),
+    _enabled: None = Depends(_require_enabled_annotation),
     db: Session = Depends(get_db),
 ):
     annotation = service.get_annotation(db, annotation_id)
@@ -548,7 +589,7 @@ def get_annotation(
 def update_annotation(
     annotation_id: int,
     payload: AnnotationUpdate,
-    _member=Depends(require_annotation_access()),
+    _enabled: None = Depends(_require_enabled_annotation),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -628,7 +669,7 @@ def update_annotation(
 def delete_annotation(
     annotation_id: int,
     expected_revision: int | None = Query(None, ge=1),
-    _member=Depends(require_annotation_access()),
+    _enabled: None = Depends(_require_enabled_annotation),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

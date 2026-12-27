@@ -10,15 +10,18 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import math
 import mimetypes
 import os
+import shutil
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -32,9 +35,6 @@ from al_medlit.core.exceptions import (
     ValidationError,
 )
 from al_medlit.core.storage import ObjectStorage
-from al_medlit.inference.execution import (
-    reconcile_stale_inference_runs as reconcile_stale_inference_runs,
-)
 from al_medlit.model_artifacts import quota as artifact_quota
 from al_medlit.model_artifacts import service as artifact_service
 from al_medlit.model_artifacts.models import (
@@ -68,17 +68,17 @@ from al_medlit.training.trainers.contracts import (
     TrainingPlan,
 )
 from al_medlit.workflow import models as workflow_models
-from al_medlit.workflow import schemas as workflow_schemas
-from al_medlit.workflow import service as workflow_service
-from al_medlit.workflow.services.holdouts import validate_source_split_assignments
-from al_medlit.workspace.dependencies import ROLE_RANK
 from al_medlit.workspace.models import WorkspaceMember
 
+if TYPE_CHECKING:
+    from al_medlit.workflow import schemas as workflow_schemas
+
+logger = logging.getLogger(__name__)
 _TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
 _WORKER_HEARTBEAT_KEY = "worker_heartbeat_at"
 _WORKER_EXECUTION_KEY = "worker_execution_token"
 _TRAINING_SPLITS = {"train", "validation"}
-_NEVER_TRAIN_SPLITS = {"test", "pool"}
+_NEVER_TRAIN_SPLITS = {"test", "pool", "working", "check", "reserve"}
 _KNOWN_RETENTION_CLASSES = {"indefinite", "resume_14d", "candidate"}
 _SENSITIVE_KEY_FRAGMENTS = {
     "access_token",
@@ -141,13 +141,95 @@ def _canonical_hash(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _workflow_service():
+    loaded = globals().get("workflow_service")
+    if loaded is not None:
+        return loaded
+    from al_medlit.workflow import service
+
+    globals()["workflow_service"] = service
+    return service
+
+
+def _workflow_schemas():
+    loaded = globals().get("workflow_schemas")
+    if loaded is not None:
+        return loaded
+    from al_medlit.workflow import schemas
+
+    globals()["workflow_schemas"] = schemas
+    return schemas
+
+
+def _protected_pool_splits(split_map: Any):
+    fn = globals().get("protected_pool_splits")
+    if fn is None:
+        from al_medlit.workflow.acquisition.pool_governance import (
+            protected_pool_splits as fn,
+        )
+
+        globals()["protected_pool_splits"] = fn
+    return fn(split_map)
+
+
+def _validate_source_split_assignments(*args: Any, **kwargs: Any):
+    fn = globals().get("validate_source_split_assignments")
+    if fn is None:
+        from al_medlit.workflow.services.holdouts import (
+            validate_source_split_assignments as fn,
+        )
+
+        globals()["validate_source_split_assignments"] = fn
+    return fn(*args, **kwargs)
+
+
+def _role_rank() -> Mapping[str, int]:
+    rank = globals().get("ROLE_RANK")
+    if rank is None:
+        from al_medlit.workspace.dependencies import ROLE_RANK as rank
+
+        globals()["ROLE_RANK"] = rank
+    return rank
+
+
+def _lock_training_run_for_mutation(
+    db: Session,
+    training_run_id: int,
+) -> workflow_models.TrainingRun:
+    loaded = globals().get("workflow_service") or sys.modules.get("al_medlit.workflow.service")
+    if loaded is not None:
+        return loaded.lock_training_run_for_mutation(db, training_run_id)
+    workspace_id = (
+        db.query(Project.workspace_id)
+        .join(
+            workflow_models.TrainingRun,
+            workflow_models.TrainingRun.project_id == Project.id,
+        )
+        .filter(workflow_models.TrainingRun.id == training_run_id)
+        .scalar()
+    )
+    if workspace_id is None:
+        raise NotFoundError("Training run not found")
+    artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+    run = (
+        db.query(workflow_models.TrainingRun)
+        .filter(workflow_models.TrainingRun.id == training_run_id)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+    if run is None:
+        raise NotFoundError("Training run not found")
+    return run
+
+
 def _claim_training_run(
     db: Session,
     training_run_id: int,
     *,
     execution_token: str | None = None,
 ) -> tuple[workflow_models.TrainingRun, bool]:
-    run = workflow_service.lock_training_run_for_mutation(db, training_run_id)
+    run = _lock_training_run_for_mutation(db, training_run_id)
     if run.status in _TERMINAL_STATUSES or run.status == "running":
         db.rollback()
         return db.get(workflow_models.TrainingRun, training_run_id), False
@@ -186,7 +268,7 @@ def heartbeat_training_run(
 ) -> bool:
     """Renew one running worker lease and record its durable heartbeat."""
 
-    run = workflow_service.lock_training_run_for_mutation(db, training_run_id)
+    run = _lock_training_run_for_mutation(db, training_run_id)
     if run.status != "running" or (
         execution_token is not None
         and run.runtime_snapshot.get(_WORKER_EXECUTION_KEY) != execution_token
@@ -294,7 +376,7 @@ def reconcile_stale_training_runs(
         if candidate.status == "queued":
             if queued_failure(candidate) is None:
                 continue
-            run = workflow_service.lock_training_run_for_mutation(db, candidate.id)
+            run = _lock_training_run_for_mutation(db, candidate.id)
             if should_stop is not None and should_stop():
                 db.rollback()
                 break
@@ -302,11 +384,11 @@ def reconcile_stale_training_runs(
             if failure_code is None:
                 db.rollback()
                 continue
-            workflow_service.transition_training_run(
+            _workflow_service().transition_training_run(
                 db,
                 run.project_id,
                 run.id,
-                workflow_schemas.TrainingRunTransition(
+                _workflow_schemas().TrainingRunTransition(
                     status="failed",
                     failure_code=failure_code,
                     failure_reason=(
@@ -321,7 +403,7 @@ def reconcile_stale_training_runs(
         heartbeat_at = _worker_heartbeat_at(candidate)
         if heartbeat_at is not None and heartbeat_at > cutoff:
             continue
-        run = workflow_service.lock_training_run_for_mutation(db, candidate.id)
+        run = _lock_training_run_for_mutation(db, candidate.id)
         if should_stop is not None and should_stop():
             db.rollback()
             break
@@ -340,11 +422,11 @@ def reconcile_stale_training_runs(
                 "outcome": "failed_safe_to_relaunch",
             },
         }
-        workflow_service.transition_training_run(
+        _workflow_service().transition_training_run(
             db,
             run.project_id,
             run.id,
-            workflow_schemas.TrainingRunTransition(
+            _workflow_schemas().TrainingRunTransition(
                 status="failed",
                 failure_code="worker_heartbeat_expired",
                 failure_reason=(
@@ -587,7 +669,7 @@ def _training_input(
     *,
     base_model: _BaseModel | None,
 ) -> TrainingInput:
-    composed = workflow_service.compose_training_dataset_labels(
+    composed = _workflow_service().compose_training_dataset_labels(
         db,
         pinned.run.project_id,
         pinned.training_dataset.id,
@@ -599,13 +681,14 @@ def _training_input(
         .order_by(workflow_models.DatasetItem.stable_key)
         .all()
     }
-    validate_source_split_assignments(
+    effective_protected = _protected_pool_splits(pinned.split_map)
+    _validate_source_split_assignments(
         db,
         pinned.dataset,
         item_by_key.values(),
         pinned.split_map.assignments,
         pinned.task.id,
-        protected_splits=pinned.split_map.protected_splits,
+        protected_splits=effective_protected,
     )
     target_field = _target_field(config)
     rows_by_split: dict[str, list[dict]] = {"train": [], "validation": []}
@@ -623,7 +706,7 @@ def _training_input(
             raise ValidationError(
                 f"Labeled item '{stable_key}' has no governed train/validation split"
             )
-        if split in set(pinned.split_map.protected_splits):
+        if split in effective_protected:
             raise ValidationError(
                 f"Protected split '{split}' cannot be used by a training run"
             )
@@ -661,23 +744,9 @@ def _training_input(
 
 
 def _evaluation_plan_splits(pinned: _PinnedRun) -> tuple[str, ...]:
-    raw_splits = pinned.run.evaluation_plan.get("splits")
-    if raw_splits is None:
-        raw_splits = pinned.run.evaluation_plan.get("protected_splits", ())
-    if raw_splits is None:
-        return ()
-    if not isinstance(raw_splits, (list, tuple)) or any(
-        not isinstance(split, str) or not split.strip() for split in raw_splits
-    ):
-        raise ValidationError("Evaluation plan splits must be a list of split names")
-    normalized = tuple(dict.fromkeys(split.strip() for split in raw_splits))
-    unsupported = sorted(set(normalized) - {"validation", "test"})
-    if unsupported:
-        raise ValidationError(
-            "Evaluation plan contains unsupported splits: "
-            + ", ".join(unsupported)
-        )
-    return normalized
+    from al_medlit.workflow.services.training_runs import parse_evaluation_plan_splits
+
+    return parse_evaluation_plan_splits(pinned.run.evaluation_plan)
 
 
 def _requested_evaluation_metrics(pinned: _PinnedRun) -> tuple[str, ...]:
@@ -697,7 +766,7 @@ def _protected_test_labels(
     db: Session,
     pinned: _PinnedRun,
 ) -> dict[str, Any]:
-    if "test" not in set(pinned.split_map.protected_splits):
+    if "test" not in _protected_pool_splits(pinned.split_map):
         raise ValidationError("Test evaluation requires a protected test split")
     test_keys = sorted(
         stable_key
@@ -706,7 +775,7 @@ def _protected_test_labels(
     )
     if not test_keys:
         raise ValidationError("Protected test evaluation requires at least one test item")
-    composed = workflow_service.compose_training_dataset_labels(
+    composed = _workflow_service().compose_training_dataset_labels(
         db,
         pinned.run.project_id,
         pinned.training_dataset.id,
@@ -813,13 +882,15 @@ def _stage_base_model(
         if pinned.run.created_by_user_id is not None
         else None
     )
+    role_rank = _role_rank()
+
     can_use_manager_assets = bool(
         creator
         and (
             creator.is_superuser
             or (
                 member is not None
-                and ROLE_RANK.get(member.role, -1) >= ROLE_RANK["manager"]
+                and role_rank.get(member.role, -1) >= role_rank["manager"]
             )
         )
     )
@@ -1406,6 +1477,55 @@ def _create_model_evaluation(
     return evaluation
 
 
+def _cleanup_run_directory(path: Path) -> None:
+    if not path.exists():
+        return
+    for root_dir, dirnames, filenames in os.walk(path):
+        root_path = Path(root_dir)
+        try:
+            root_path.chmod(root_path.stat().st_mode | 0o700)
+        except OSError:
+            pass
+        for name in dirnames:
+            try:
+                child = root_path / name
+                child.chmod(child.stat().st_mode | 0o700)
+            except OSError:
+                pass
+        for name in filenames:
+            try:
+                child = root_path / name
+                child.chmod(child.stat().st_mode | 0o600)
+            except OSError:
+                pass
+    shutil.rmtree(path)
+
+
+def _require_active_training_run(
+    db: Session,
+    training_run_id: int,
+    *,
+    execution_token: str | None = None,
+) -> workflow_models.TrainingRun:
+    run = (
+        db.query(workflow_models.TrainingRun)
+        .filter(workflow_models.TrainingRun.id == training_run_id)
+        .populate_existing()
+        .one_or_none()
+    )
+    if run is None:
+        raise NotFoundError("Training run not found")
+    if run.status != "running" or (
+        execution_token is not None
+        and run.runtime_snapshot.get(_WORKER_EXECUTION_KEY) != execution_token
+    ):
+        raise ConflictError(
+            f"Training run {training_run_id} is no longer active "
+            f"(status='{run.status}')"
+        )
+    return run
+
+
 def _run_protected_test_evaluation(
     db: Session,
     storage: ObjectStorage,
@@ -1417,14 +1537,19 @@ def _run_protected_test_evaluation(
     descriptor: Any,
     evaluator: EvaluatorPlugin | None,
     artifact_publisher: ArtifactPublisher,
+    *,
+    execution_token: str | None = None,
 ) -> _ProtectedEvaluationResult:
+    training_run_id = pinned.run.id
+    recipe_key = pinned.recipe.key
+    candidate_package_id = candidate_package.id
     evaluation_input = evaluation_input.model_copy(
         update={"model_fingerprint": candidate_package.manifest_digest},
     )
     if evaluator is None:
         reason = (
             f"No trusted protected-test evaluator is registered for recipe "
-            f"'{pinned.recipe.key}'"
+            f"'{recipe_key}'"
         )
         return _ProtectedEvaluationResult(
             evaluation_input=evaluation_input,
@@ -1435,13 +1560,24 @@ def _run_protected_test_evaluation(
             status_reason=reason,
         )
 
+    db.rollback()
     output = evaluator.evaluate(
-        recipe_key=pinned.recipe.key,
+        recipe_key=recipe_key,
         config=normalized_config,
         evaluation_input=evaluation_input,
         model_directory=model_directory,
     )
     _validate_aggregate_evaluation_output(output, evaluation_input)
+    refreshed_run = _require_active_training_run(
+        db,
+        training_run_id,
+        execution_token=execution_token,
+    )
+    pinned = _load_pinned_run(db, refreshed_run)
+    reloaded_candidate = db.get(ArtifactPackage, candidate_package_id)
+    if reloaded_candidate is None:
+        raise NotFoundError("Candidate checkpoint package not found")
+    candidate_package = reloaded_candidate
     report_payload = {
         "schema_version": "al-medlit-protected-evaluation-v1",
         "status": "succeeded",
@@ -1615,7 +1751,7 @@ def _model_version_payload(
             "package_id": base_model.asset.package_id,
             "package_manifest_digest": base_model.asset.package.manifest_digest,
         }
-    return workflow_schemas.ModelVersionCreate(
+    return _workflow_schemas().ModelVersionCreate(
         project_id=pinned.run.project_id,
         registered_model_id=pinned.registered_model.id,
         task_version_id=pinned.task.id,
@@ -1700,12 +1836,17 @@ def _finish_training_run(
     package: ArtifactPackage,
     runtime_snapshot: dict,
     evaluation: workflow_models.ModelEvaluation | None,
+    *,
+    execution_token: str | None = None,
 ) -> workflow_models.TrainingRun:
-    run = workflow_service.lock_training_run_for_mutation(db, pinned.run.id)
+    run = _lock_training_run_for_mutation(db, pinned.run.id)
     if run.status == "succeeded":
         db.rollback()
         return db.get(workflow_models.TrainingRun, run.id)
-    if run.status != "running":
+    if run.status != "running" or (
+        execution_token is not None
+        and run.runtime_snapshot.get(_WORKER_EXECUTION_KEY) != execution_token
+    ):
         raise ConflictError(f"Cannot finish training run from status '{run.status}'")
     run.status = "succeeded"
     run.output_model_version_id = model_version.id
@@ -1763,7 +1904,7 @@ def _mark_failed(
 ) -> workflow_models.TrainingRun | None:
     db.rollback()
     try:
-        run = workflow_service.lock_training_run_for_mutation(db, training_run_id)
+        run = _lock_training_run_for_mutation(db, training_run_id)
     except NotFoundError:
         db.rollback()
         return None
@@ -1773,16 +1914,41 @@ def _mark_failed(
     ):
         db.rollback()
         return run
-    return workflow_service.transition_training_run(
+    return _workflow_service().transition_training_run(
         db,
         run.project_id,
         run.id,
-        workflow_schemas.TrainingRunTransition(
+        _workflow_schemas().TrainingRunTransition(
             status="failed",
             failure_code=type(exc).__name__[:80],
             failure_reason=str(exc)[:4000] or "Training execution failed",
         ),
     )
+
+
+def _archive_abandoned_packages_after_failure(
+    db: Session,
+    training_run_id: int,
+) -> None:
+    from al_medlit.workflow.services.workspace_training import (
+        _archive_abandoned_training_candidate,
+    )
+
+    db.rollback()
+    try:
+        run = _lock_training_run_for_mutation(db, training_run_id)
+    except NotFoundError:
+        db.rollback()
+        return
+    if run.status not in {"failed", "cancelled"} or run.output_model_version_id is not None:
+        db.rollback()
+        return
+    _archive_abandoned_training_candidate(
+        db,
+        run,
+        now=datetime.now(UTC),
+    )
+    db.commit()
 
 
 def execute_training_run(
@@ -1805,7 +1971,7 @@ def execute_training_run(
             _mark_failed(db, training_run_id, exc, expected_status="queued")
             raise
     else:
-        run = workflow_service.lock_training_run_for_mutation(db, training_run_id)
+        run = _lock_training_run_for_mutation(db, training_run_id)
         claimed = (
             run.status == "running"
             and run.runtime_snapshot.get(_WORKER_EXECUTION_KEY) == execution_token
@@ -1813,6 +1979,9 @@ def execute_training_run(
         db.rollback()
     if not claimed:
         return run
+    temporary_root: Path | None = None
+    finished_run: workflow_models.TrainingRun | None = None
+    published_any_package = False
     try:
         pinned = _load_pinned_run(db, run)
         _validate_environment_and_storage_binding(pinned, storage)
@@ -1845,187 +2014,166 @@ def execute_training_run(
                     f"'{pinned.recipe.key}'"
                 )
 
-        with tempfile.TemporaryDirectory(prefix=f"al-medlit-run-{run.id}-") as temporary:
-            root = Path(temporary)
-            base_model = _stage_base_model(
+        temporary_root = Path(tempfile.mkdtemp(prefix=f"al-medlit-run-{run.id}-"))
+        base_model = _stage_base_model(
+            db,
+            storage,
+            pinned,
+            normalized_config,
+            temporary_root / "base-model",
+        )
+        training_input = _training_input(
+            db,
+            pinned,
+            normalized_config,
+            base_model=base_model,
+        )
+        evaluation_input = None
+        if evaluation_requested:
+            evaluation_input = _protected_test_evaluation_input(
+                db,
+                pinned,
+                normalized_config,
+                training_input,
+                model_fingerprint=pinned.run.launch_hash,
+            )
+            if evaluator is not None:
+                evaluator.validate_input(
+                    recipe_key=pinned.recipe.key,
+                    config=normalized_config,
+                    evaluation_input=evaluation_input,
+                )
+        plan = plugin.plan(
+            recipe_key=pinned.recipe.key,
+            config=normalized_config,
+            training_input=training_input,
+            seed=run.seed,
+        )
+        _validate_plan(
+            plan,
+            pinned,
+            descriptor,
+            training_input,
+            normalized_config,
+        )
+        recipe_key = pinned.recipe.key
+        run_seed = run.seed
+        base_model_asset_id = base_model.asset.id if base_model is not None else None
+        base_model_path = base_model.path if base_model is not None else None
+        # Release the read transaction so long-running trainer compute never holds
+        # a database connection or snapshot open during training.
+        db.rollback()
+
+        output_root = temporary_root / "output"
+        output = plugin.train(
+            recipe_key=recipe_key,
+            config=plan.normalized_config,
+            training_input=training_input,
+            destination=output_root,
+            seed=run_seed,
+        )
+        files = _safe_output_files(output, output_root)
+
+        run = _require_active_training_run(
+            db,
+            training_run_id,
+            execution_token=execution_token,
+        )
+        pinned = _load_pinned_run(db, run)
+        if base_model_asset_id is not None and base_model_path is not None:
+            reloaded_asset = db.get(BaseModelAsset, base_model_asset_id)
+            if reloaded_asset is None:
+                raise NotFoundError("Base model asset not found")
+            base_model = _BaseModel(asset=reloaded_asset, path=base_model_path)
+
+        references, upstream_ids = _package_lineage(db, pinned, base_model)
+        package_kind, package_format = _package_contract(descriptor)
+        runtime_snapshot = {
+            **run.runtime_snapshot,
+            "trainer": {
+                "key": plugin.key,
+                "version": pinned.recipe_version.trainer_plugin_version,
+            },
+            "preflight": preflight.model_dump(mode="json"),
+            "plan_sha256": _canonical_hash(plan.manifest),
+        }
+        retention = pinned.storage_policy.retention_class
+        if retention not in _KNOWN_RETENTION_CLASSES:
+            retention = "indefinite"
+        evaluation_result = None
+        promoted_candidate: ArtifactPackage | None = None
+        if evaluation_requested:
+            candidate_package = artifact_publisher(
+                db,
+                storage,
+                project_id=run.project_id,
+                data=_checkpoint_package_data(
+                    pinned,
+                    descriptor,
+                    output,
+                    runtime_snapshot,
+                    base_model,
+                    package_kind="model_candidate",
+                    package_format=package_format,
+                    display_name=(
+                        f"{pinned.registered_model.name} run {run.id} candidate"
+                    ),
+                    deployable=False,
+                    references=references,
+                    retention_class="candidate",
+                    protected_test_gate={
+                        "required": True,
+                        "status": (
+                            "pending" if evaluator is not None else "unsupported"
+                        ),
+                        "evaluator_key": (
+                            evaluator.key if evaluator is not None else None
+                        ),
+                        "evaluator_version": (
+                            evaluator.evaluator_version
+                            if evaluator is not None
+                            else None
+                        ),
+                    },
+                ),
+                files=files,
+                actor_user_id=run.created_by_user_id,
+                upstream_lineage_artifact_ids=upstream_ids,
+                reservation_id=run.artifact_reservation_id,
+                keep_reservation_open=True,
+            )
+            db.commit()
+            published_any_package = True
+            evaluation_result = _run_protected_test_evaluation(
                 db,
                 storage,
                 pinned,
-                normalized_config,
-                root / "base-model",
-            )
-            training_input = _training_input(
-                db,
-                pinned,
-                normalized_config,
-                base_model=base_model,
-            )
-            evaluation_input = None
-            if evaluation_requested:
-                evaluation_input = _protected_test_evaluation_input(
-                    db,
-                    pinned,
-                    normalized_config,
-                    training_input,
-                    model_fingerprint=pinned.run.launch_hash,
-                )
-                if evaluator is not None:
-                    evaluator.validate_input(
-                        recipe_key=pinned.recipe.key,
-                        config=normalized_config,
-                        evaluation_input=evaluation_input,
-                    )
-            plan = plugin.plan(
-                recipe_key=pinned.recipe.key,
-                config=normalized_config,
-                training_input=training_input,
-                seed=run.seed,
-            )
-            _validate_plan(
-                plan,
-                pinned,
+                candidate_package,
+                output_root,
+                plan.normalized_config,
+                evaluation_input,
                 descriptor,
-                training_input,
-                normalized_config,
+                evaluator,
+                artifact_publisher,
+                execution_token=execution_token,
             )
-            output_root = root / "output"
-            output = plugin.train(
-                recipe_key=pinned.recipe.key,
-                config=plan.normalized_config,
-                training_input=training_input,
-                destination=output_root,
-                seed=run.seed,
-            )
-            files = _safe_output_files(output, output_root)
-            references, upstream_ids = _package_lineage(db, pinned, base_model)
-            package_kind, package_format = _package_contract(descriptor)
-            runtime_snapshot = {
-                **run.runtime_snapshot,
-                "trainer": {
-                    "key": plugin.key,
-                    "version": pinned.recipe_version.trainer_plugin_version,
-                },
-                "preflight": preflight.model_dump(mode="json"),
-                "plan_sha256": _canonical_hash(plan.manifest),
-            }
-            retention = pinned.storage_policy.retention_class
-            if retention not in _KNOWN_RETENTION_CLASSES:
-                retention = "indefinite"
-            evaluation_result = None
-            promoted_candidate: ArtifactPackage | None = None
-            if evaluation_requested:
-                candidate_package = artifact_publisher(
-                    db,
-                    storage,
-                    project_id=run.project_id,
-                    data=_checkpoint_package_data(
-                        pinned,
-                        descriptor,
-                        output,
-                        runtime_snapshot,
-                        base_model,
-                        package_kind="model_candidate",
-                        package_format=package_format,
-                        display_name=(
-                            f"{pinned.registered_model.name} run {run.id} candidate"
-                        ),
-                        deployable=False,
-                        references=references,
-                        retention_class="candidate",
-                        protected_test_gate={
-                            "required": True,
-                            "status": (
-                                "pending" if evaluator is not None else "unsupported"
-                            ),
-                            "evaluator_key": (
-                                evaluator.key if evaluator is not None else None
-                            ),
-                            "evaluator_version": (
-                                evaluator.evaluator_version
-                                if evaluator is not None
-                                else None
-                            ),
-                        },
-                    ),
-                    files=files,
-                    actor_user_id=run.created_by_user_id,
-                    upstream_lineage_artifact_ids=upstream_ids,
-                    reservation_id=run.artifact_reservation_id,
-                    keep_reservation_open=True,
-                )
-                db.commit()
-                evaluation_result = _run_protected_test_evaluation(
-                    db,
-                    storage,
-                    pinned,
-                    candidate_package,
-                    output_root,
-                    plan.normalized_config,
-                    evaluation_input,
-                    descriptor,
-                    evaluator,
-                    artifact_publisher,
-                )
-                if evaluation_result.status == "succeeded":
-                    evaluation_package = evaluation_result.artifact_package
-                    if evaluation_package is None:
-                        raise ValidationError(
-                            "Successful evaluation is missing its artifact package"
-                        )
-                    promoted_references = [
-                        *references,
-                        ArtifactPackageReferenceCreate(
-                            target_package_id=candidate_package.id,
-                            relationship_type="promoted_from_candidate",
-                        ),
-                        ArtifactPackageReferenceCreate(
-                            target_package_id=evaluation_package.id,
-                            relationship_type="validated_by_evaluation",
-                        ),
-                    ]
-                    package = artifact_publisher(
-                        db,
-                        storage,
-                        project_id=run.project_id,
-                        data=_checkpoint_package_data(
-                            pinned,
-                            descriptor,
-                            output,
-                            runtime_snapshot,
-                            base_model,
-                            package_kind=package_kind,
-                            package_format=package_format,
-                            display_name=(
-                                f"{pinned.registered_model.name} run {run.id}"
-                            ),
-                            deployable=True,
-                            references=promoted_references,
-                            retention_class=retention,
-                            protected_test_gate={
-                                "required": True,
-                                "status": "succeeded",
-                                "evaluator_key": evaluator.key,
-                                "evaluator_version": evaluator.evaluator_version,
-                                "candidate_package_id": candidate_package.id,
-                                "evaluation_package_id": evaluation_package.id,
-                            },
-                        ),
-                        files=files,
-                        actor_user_id=run.created_by_user_id,
-                        upstream_lineage_artifact_ids=sorted(
-                            {
-                                *upstream_ids,
-                                candidate_package.lineage_artifact_id,
-                                evaluation_package.lineage_artifact_id,
-                            }
-                        ),
-                        reservation_id=run.artifact_reservation_id,
-                        keep_reservation_open=True,
+            if evaluation_result.status == "succeeded":
+                evaluation_package = evaluation_result.artifact_package
+                if evaluation_package is None:
+                    raise ValidationError(
+                        "Successful evaluation is missing its artifact package"
                     )
-                    promoted_candidate = candidate_package
-                else:
-                    package = candidate_package
-            else:
+                promoted_references = [
+                    *references,
+                    ArtifactPackageReferenceCreate(
+                        target_package_id=candidate_package.id,
+                        relationship_type="promoted_from_candidate",
+                    ),
+                    ArtifactPackageReferenceCreate(
+                        target_package_id=evaluation_package.id,
+                        relationship_type="validated_by_evaluation",
+                    ),
+                ]
                 package = artifact_publisher(
                     db,
                     storage,
@@ -2038,58 +2186,163 @@ def execute_training_run(
                         base_model,
                         package_kind=package_kind,
                         package_format=package_format,
-                        display_name=f"{pinned.registered_model.name} run {run.id}",
+                        display_name=(
+                            f"{pinned.registered_model.name} run {run.id}"
+                        ),
                         deployable=True,
-                        references=references,
+                        references=promoted_references,
                         retention_class=retention,
                         protected_test_gate={
-                            "required": False,
-                            "status": "not_requested",
-                            "evaluator_key": None,
-                            "evaluator_version": None,
+                            "required": True,
+                            "status": "succeeded",
+                            "evaluator_key": evaluator.key,
+                            "evaluator_version": evaluator.evaluator_version,
+                            "candidate_package_id": candidate_package.id,
+                            "evaluation_package_id": evaluation_package.id,
                         },
                     ),
                     files=files,
                     actor_user_id=run.created_by_user_id,
-                    upstream_lineage_artifact_ids=upstream_ids,
+                    upstream_lineage_artifact_ids=sorted(
+                        {
+                            *upstream_ids,
+                            candidate_package.lineage_artifact_id,
+                            evaluation_package.lineage_artifact_id,
+                        }
+                    ),
                     reservation_id=run.artifact_reservation_id,
                     keep_reservation_open=True,
                 )
-            payload = _model_version_payload(
-                pinned,
-                descriptor,
-                plugin,
-                package,
-                output,
-                plan.normalized_config,
-                runtime_snapshot,
-                base_model,
-            )
-            model_version = _ensure_model_version(
+                promoted_candidate = candidate_package
+                published_any_package = True
+            else:
+                package = candidate_package
+        else:
+            package = artifact_publisher(
                 db,
-                pinned,
-                payload,
-            )
-            if promoted_candidate is not None:
-                promoted_candidate.retention.pinned = False
-                promoted_candidate.retention.retention_class = retention
-                promoted_candidate.retention.expires_at = package.retention.expires_at
-            evaluation = None
-            if evaluation_result is not None:
-                evaluation = _record_protected_evaluation_result(
-                    db,
+                storage,
+                project_id=run.project_id,
+                data=_checkpoint_package_data(
                     pinned,
-                    model_version,
-                    evaluation_result,
-                )
-            return _finish_training_run(
+                    descriptor,
+                    output,
+                    runtime_snapshot,
+                    base_model,
+                    package_kind=package_kind,
+                    package_format=package_format,
+                    display_name=f"{pinned.registered_model.name} run {run.id}",
+                    deployable=True,
+                    references=references,
+                    retention_class=retention,
+                    protected_test_gate={
+                        "required": False,
+                        "status": "not_requested",
+                        "evaluator_key": None,
+                        "evaluator_version": None,
+                    },
+                ),
+                files=files,
+                actor_user_id=run.created_by_user_id,
+                upstream_lineage_artifact_ids=upstream_ids,
+                reservation_id=run.artifact_reservation_id,
+                keep_reservation_open=True,
+            )
+            published_any_package = True
+        payload = _model_version_payload(
+            pinned,
+            descriptor,
+            plugin,
+            package,
+            output,
+            plan.normalized_config,
+            runtime_snapshot,
+            base_model,
+        )
+        model_version = _ensure_model_version(
+            db,
+            pinned,
+            payload,
+        )
+        if promoted_candidate is not None:
+            promoted_candidate.retention.pinned = False
+            promoted_candidate.retention.retention_class = retention
+            promoted_candidate.retention.expires_at = package.retention.expires_at
+        evaluation = None
+        if evaluation_result is not None:
+            evaluation = _record_protected_evaluation_result(
                 db,
                 pinned,
                 model_version,
-                package,
-                runtime_snapshot,
-                evaluation,
+                evaluation_result,
             )
+        finished_run = _finish_training_run(
+            db,
+            pinned,
+            model_version,
+            package,
+            runtime_snapshot,
+            evaluation,
+            execution_token=execution_token,
+        )
     except Exception as exc:
-        _mark_failed(db, training_run_id, exc, execution_token=execution_token)
-        raise
+        if finished_run is None:
+            _mark_failed(db, training_run_id, exc, execution_token=execution_token)
+            if published_any_package:
+                try:
+                    _archive_abandoned_packages_after_failure(db, training_run_id)
+                except Exception:
+                    db.rollback()
+                    logger.exception(
+                        "Unable to archive abandoned packages for training run %s",
+                        training_run_id,
+                    )
+            raise
+        logger.exception(
+            "Post-publish error after training run %s succeeded; preserving succeeded run",
+            training_run_id,
+        )
+    finally:
+        if temporary_root is not None:
+            try:
+                _cleanup_run_directory(temporary_root)
+            except Exception:
+                if finished_run is not None:
+                    logger.exception(
+                        "Could not remove temporary directory %s after training run %s succeeded",
+                        temporary_root,
+                        training_run_id,
+                    )
+                else:
+                    logger.warning(
+                        "Could not remove temporary directory %s for training run %s",
+                        temporary_root,
+                        training_run_id,
+                        exc_info=True,
+                    )
+    return finished_run
+
+
+def __getattr__(name: str) -> Any:
+    if name == "reconcile_stale_inference_runs":
+        from al_medlit.inference.execution import reconcile_stale_inference_runs
+
+        return reconcile_stale_inference_runs
+    if name == "workflow_service":
+        return _workflow_service()
+    if name == "workflow_schemas":
+        return _workflow_schemas()
+    if name == "protected_pool_splits":
+        from al_medlit.workflow.acquisition.pool_governance import protected_pool_splits
+
+        globals()["protected_pool_splits"] = protected_pool_splits
+        return protected_pool_splits
+    if name == "validate_source_split_assignments":
+        from al_medlit.workflow.services.holdouts import (
+            validate_source_split_assignments,
+        )
+
+        globals()["validate_source_split_assignments"] = validate_source_split_assignments
+        return validate_source_split_assignments
+    if name == "ROLE_RANK":
+        return _role_rank()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

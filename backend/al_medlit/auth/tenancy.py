@@ -772,7 +772,9 @@ def assert_annotation_references_access(
     """Enforce private visibility for existing, in-scope annotation references.
 
     Missing or cross-scope references are left to domain validation so existing
-    422 response semantics remain intact.
+    422 response semantics remain intact. Gold annotations on an assigned
+    document may be referenced as endpoints (for example by relation-only
+    annotators who do not hold an entity assignment).
     """
     unavailable = False
     for annotation_id in annotation_ids:
@@ -782,13 +784,17 @@ def assert_annotation_references_access(
         if annotation is None:
             unavailable = True
             continue
+        if annotation.project_id != project_id or annotation.document_id != document_id:
+            unavailable = True
+            continue
         try:
-            assert_annotation_member(db, user, annotation.id)
+            if annotation.status == "gold":
+                assert_assigned_document_member(db, user, annotation.document_id)
+            else:
+                assert_annotation_member(db, user, annotation.id)
         except (ForbiddenError, NotFoundError, ValidationError):
             unavailable = True
             continue
-        if annotation.project_id != project_id or annotation.document_id != document_id:
-            unavailable = True
     if unavailable:
         # Missing, cross-scope, and private foreign IDs intentionally share one
         # response so annotation identifiers cannot be probed as an existence
@@ -796,7 +802,7 @@ def assert_annotation_references_access(
         raise ValidationError("One or more referenced annotations are unavailable")
 
 
-def _route_int(request: Request, name: str) -> int:
+def route_int(request: Request, name: str) -> int:
     value = request.path_params.get(name)
     if value is None:
         value = request.query_params.get(name)
@@ -819,7 +825,7 @@ def require_project_access(
         return assert_project_member(
             db,
             current_user,
-            _route_int(request, "project_id"),
+            route_int(request, "project_id"),
             min_role=min_role,
         )
 
@@ -837,7 +843,7 @@ def require_document_access(
         return assert_document_member(
             db,
             current_user,
-            _route_int(request, "document_id"),
+            route_int(request, "document_id"),
             min_role=min_role,
         )
 
@@ -855,7 +861,7 @@ def require_assigned_document_access(
         return assert_assigned_document_member(
             db,
             current_user,
-            _route_int(request, "document_id"),
+            route_int(request, "document_id"),
             min_role=min_role,
         )
 
@@ -879,7 +885,7 @@ def require_annotation_access(
         return assert_annotation_member(
             db,
             current_user,
-            _route_int(request, "annotation_id"),
+            route_int(request, "annotation_id"),
             min_role=min_role,
         )
 

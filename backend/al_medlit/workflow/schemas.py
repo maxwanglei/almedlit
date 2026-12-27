@@ -1,10 +1,56 @@
 """API contracts for the canonical learning workflow."""
 
+import math
+import re
 import secrets
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from al_medlit.core.exceptions import ValidationError as CoreValidationError
+from al_medlit.workflow.acquisition import (
+    acquisition_utilities,
+    operating_modes,
+    validate_pool_policy,
+)
+
+PG_INT32_MIN = -(2**31)
+PG_INT32_MAX = 2**31 - 1
+PG_INT64_MAX = 2**63 - 1
+MAX_DATASET_JSON_DEPTH = 64
+_UNSAFE_TEXT_RE = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _validate_json_tree(value: Any, *, path: str = "$", depth: int = 0) -> None:
+    if depth > MAX_DATASET_JSON_DEPTH:
+        raise CoreValidationError(
+            f"Dataset value at {path} exceeds maximum nesting depth of {MAX_DATASET_JSON_DEPTH}"
+        )
+    if value is None or isinstance(value, (bool, int)):
+        return
+    if isinstance(value, str):
+        if _UNSAFE_TEXT_RE.search(value):
+            raise CoreValidationError(
+                f"Dataset value at {path} cannot contain NUL characters or lone UTF-16 surrogates"
+            )
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise CoreValidationError(f"Dataset value at {path} must be finite")
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _validate_json_tree(item, path=f"{path}[{idx}]", depth=depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or _UNSAFE_TEXT_RE.search(key):
+                raise CoreValidationError(
+                    f"Dataset object key at {path} must be a valid UTF-8 string without NUL"
+                )
+            _validate_json_tree(item, path=f"{path}.{key}", depth=depth + 1)
+        return
 
 TaskKind = Literal[
     "regression",
@@ -16,6 +62,8 @@ TaskKind = Literal[
     "ranking",
     "generation",
     "instruction_tuning",
+    "structured_record",
+    "concept_linking",
 ]
 AssistancePolicy = Literal[
     "blind",
@@ -28,6 +76,19 @@ AssistancePolicy = Literal[
 
 class InputModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _validate_project_id_bounds(self):
+        if type(self).__name__.endswith("Read"):
+            return self
+        project_id = getattr(self, "project_id", None)
+        if (
+            isinstance(project_id, int)
+            and not isinstance(project_id, bool)
+            and (project_id < 1 or project_id > PG_INT64_MAX)
+        ):
+            raise ValueError(f"project_id must be between 1 and {PG_INT64_MAX}")
+        return self
 
 
 class ReadModel(BaseModel):
@@ -146,6 +207,31 @@ class DatasetVersionCreate(InputModel):
     artifact_package_id: int | None = None
     items: list[DatasetItemCreate] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _validate_dataset_version_content(self):
+        for field_name, text_val in (
+            ("source_uri", self.source_uri),
+            ("source_revision", self.source_revision),
+        ):
+            if text_val is not None and _UNSAFE_TEXT_RE.search(text_val):
+                raise CoreValidationError(
+                    f"{field_name} cannot contain NUL characters or lone UTF-16 surrogates"
+                )
+        _validate_json_tree(self.data_schema, path="$.data_schema")
+        _validate_json_tree(self.provenance, path="$.provenance")
+        _validate_json_tree(self.license_info, path="$.license_info")
+        for idx, item in enumerate(self.items):
+            if _UNSAFE_TEXT_RE.search(item.stable_key):
+                raise CoreValidationError(
+                    f"items[{idx}].stable_key cannot contain NUL or lone UTF-16 surrogates"
+                )
+            if item.group_key is not None and _UNSAFE_TEXT_RE.search(item.group_key):
+                raise CoreValidationError(
+                    f"items[{idx}].group_key cannot contain NUL or lone UTF-16 surrogates"
+                )
+            _validate_json_tree(item.payload, path=f"$.items[{idx}].payload")
+        return self
+
 
 class DatasetVersionRead(ReadModel):
     project_id: int
@@ -241,10 +327,22 @@ class SplitMapCreate(InputModel):
     dataset_version_id: int
     name: str = Field(min_length=1, max_length=255)
     strategy: str = Field(min_length=1, max_length=60)
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
     group_key_field: str | None = Field(default=None, max_length=255)
-    assignments: dict[str, Literal["pool", "train", "validation", "test"]]
+    assignments: dict[
+        str,
+        Literal["pool", "train", "validation", "test", "working", "check", "reserve"],
+    ]
     protected_splits: list[str] = Field(default_factory=lambda: ["test"])
+    pool_policy: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("pool_policy")
+    @classmethod
+    def check_pool_policy(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return validate_pool_policy(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
 
 
 class SplitMapRead(SplitMapCreate, ReadModel):
@@ -293,7 +391,7 @@ class TrainingDatasetComposeCreate(InputModel):
     label_set_version_id: int | None = Field(default=None, ge=1)
     train_percent: float = Field(gt=0, lt=100)
     validation_percent: float = Field(gt=0, lt=100)
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
 
     @field_validator("name", "input_field")
     @classmethod
@@ -385,9 +483,19 @@ class LearningCycleCreate(InputModel):
         "guideline_pilot",
         "error_remediation",
     ] = "reannotate"
+    operating_mode: str = "rapid_exploration"
     baseline_model_version_id: int | None = None
     feedback_sources: list[LearningFeedbackSource] = Field(default_factory=list)
     metadata: dict = Field(default_factory=dict)
+
+    @field_validator("operating_mode")
+    @classmethod
+    def check_operating_mode(cls, value: str) -> str:
+        try:
+            operating_modes.get(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return value
 
     @model_validator(mode="after")
     def validate_feedback_source(self):
@@ -404,6 +512,7 @@ class LearningCycleRead(ReadModel):
     name: str
     sequence: int
     goal: str
+    operating_mode: str = "rapid_exploration"
     status: str
     current_stage: str
     task_version_id: int
@@ -440,21 +549,47 @@ class SelectionRunCreate(InputModel):
     cycle_id: int | None = None
     feedback_set_version_id: int | None = None
     split_map_id: int | None = None
-    strategy: Literal[
-        "all",
-        "random",
-        "uncertainty",
-        "diversity",
-        "disagreement",
-        "error_based",
-        "hybrid_uncertainty_diversity",
-    ]
+    operating_mode: str = "rapid_exploration"
+    strategy: str = Field(min_length=1, max_length=60)
     parameters: dict = Field(default_factory=dict)
     eligibility_filter: dict = Field(default_factory=dict)
-    seed: int = Field(default_factory=lambda: secrets.randbits(31))
+    seed: int = Field(
+        default_factory=lambda: secrets.randbits(31),
+        ge=PG_INT32_MIN,
+        le=PG_INT32_MAX,
+    )
+
+    @field_validator("operating_mode")
+    @classmethod
+    def check_operating_mode(cls, value: str) -> str:
+        try:
+            operating_modes.get(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return value
+
+    @field_validator("strategy")
+    @classmethod
+    def check_strategy(cls, value: str) -> str:
+        try:
+            acquisition_utilities.get(value)
+        except CoreValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return value
 
 
-class SelectionRunRead(SelectionRunCreate, ReadModel):
+class SelectionRunRead(ReadModel):
+    project_id: int
+    dataset_version_id: int
+    task_version_id: int
+    cycle_id: int | None = None
+    feedback_set_version_id: int | None = None
+    split_map_id: int | None = None
+    operating_mode: str = "rapid_exploration"
+    strategy: str
+    parameters: dict = Field(default_factory=dict)
+    eligibility_filter: dict = Field(default_factory=dict)
+    seed: int
     status: str
     created_by_user_id: int | None
 
@@ -575,6 +710,7 @@ class FeedbackSetRead(ReadModel):
 class FeedbackCandidateRead(FeedbackCandidateCreate, ReadModel):
     project_id: int
     feedback_set_version_id: int
+    output_is_placeholder: bool = False
     content_hash: str
 
 
@@ -635,6 +771,7 @@ class RoundWorkGuidelineLabel(InputModel):
     name: str
     version_number: int
     status: str
+    markdown: str | None = None
 
 
 class RoundWorkProjectLabel(InputModel):
@@ -705,8 +842,45 @@ class AnnotationDecisionData(InputModel):
     supersedes_decision_id: int | None = None
     output: Any
     decision_kind: Literal["annotation", "adjudication", "correction"] = "annotation"
+    review_origin: Literal[
+        "protocol_sampled",
+        "opportunistic",
+        "adjudication",
+        "followup",
+    ] = "protocol_sampled"
     is_initial_checkpoint: bool = False
+    active_review_seconds: float | None = None
+    evidence_marking_seconds: float | None = None
+    error_tags: dict[str, Any] = Field(default_factory=dict)
     rationale: str | None = None
+
+    @field_validator("active_review_seconds", "evidence_marking_seconds", mode="before")
+    @classmethod
+    def validate_non_negative_finite_seconds(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("Review duration seconds must be a finite non-negative number")
+        parsed = float(value)
+        if not math.isfinite(parsed) or parsed < 0.0:
+            raise ValueError("Review duration seconds must be a finite non-negative number")
+        return parsed
+
+    @field_validator("error_tags")
+    @classmethod
+    def validate_finite_error_tags(cls, value: dict[str, Any]) -> dict[str, Any]:
+        def _check_finite(obj: Any) -> None:
+            if isinstance(obj, float) and not math.isfinite(obj):
+                raise ValueError("error_tags cannot contain NaN or Infinity")
+            if isinstance(obj, dict):
+                for nested in obj.values():
+                    _check_finite(nested)
+            elif isinstance(obj, list):
+                for nested in obj:
+                    _check_finite(nested)
+
+        _check_finite(value)
+        return value
 
 
 class AnnotationDecisionCreate(AnnotationDecisionData):
@@ -888,7 +1062,7 @@ class ModelVersionCreate(InputModel):
     metrics: dict = Field(default_factory=dict)
     runtime_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     code_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
     checkpoint_package_id: int | None = None
 
 
@@ -991,7 +1165,7 @@ class TrainingRunCreate(InputModel):
     parent_model_version_id: int | None = None
     evaluation_plan: dict = Field(default_factory=dict)
     config: dict = Field(default_factory=dict)
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
     artifact_reservation_bytes: int | None = Field(default=None, ge=1)
 
 
@@ -1185,3 +1359,35 @@ class GuidelineImpactRead(GuidelineImpactCreate, ReadModel):
 
 class GuidelineImpactComplete(InputModel):
     minimum_agreement: float = Field(default=0.8, ge=0, le=1)
+
+
+class AcquisitionDescriptorsRead(InputModel):
+    operating_modes: list[dict[str, Any]]
+    signal_producers: list[dict[str, Any]]
+    acquisition_utilities: list[dict[str, Any]]
+    sampling_laws: list[dict[str, Any]]
+    certificate_evaluators: list[dict[str, Any]]
+    error_taxonomy_presets: list[dict[str, Any]]
+
+
+class CertificateEvaluateRequest(InputModel):
+    round_ids: list[int] = Field(default_factory=list)
+    cycle_id: int | None = None
+    split_map_id: int | None = None
+    unit_mode: Literal["item", "group"] = "item"
+    estimator: Literal["hajek", "horvitz_thompson"] = "hajek"
+    confidence_level: float = Field(default=0.95, gt=0.0, lt=1.0)
+    target_error_ceiling: float | None = Field(default=None, ge=0.0, le=1.0)
+    prior_round_ids: list[int] = Field(default_factory=list)
+    prior_feedback_set_version_id: int | None = None
+    current_feedback_set_version_id: int | None = None
+    max_expert_hours: float | None = Field(default=None, gt=0.0)
+    max_repeat_error_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    flip_rate_plateau_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CertificateEvaluateRead(InputModel):
+    project_id: int
+    ipw_error_certificate: dict[str, Any]
+    blast_radius_certificate: dict[str, Any] | None = None
+    stopping_criteria: dict[str, Any]

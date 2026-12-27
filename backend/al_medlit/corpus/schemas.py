@@ -1,11 +1,38 @@
 import json
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_DOCUMENT_TITLE_LENGTH = 2_000
 MAX_DOCUMENT_TEXT_LENGTH = 2_000_000
 MAX_DOCUMENT_METADATA_BYTES = 1_048_576
+
+
+def _validate_clean_string(value: str, field_name: str) -> str:
+    if "\x00" in value:
+        raise ValueError(f"{field_name} must not contain NUL bytes")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{field_name} must not contain lone UTF-16 surrogates"
+        ) from exc
+    return value
+
+
+def _validate_clean_json(value: Any, field_name: str) -> None:
+    if isinstance(value, str):
+        _validate_clean_string(value, field_name)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                _validate_clean_string(key, f"{field_name} key")
+            _validate_clean_json(item, field_name)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_clean_json(item, field_name)
 
 
 class DocumentBase(BaseModel):
@@ -24,10 +51,18 @@ class DocumentCreate(DocumentBase):
     text: str = Field(max_length=MAX_DOCUMENT_TEXT_LENGTH)
     source: str | None = Field(default=None, max_length=100)
 
+    @field_validator("external_id", "title", "text", "source")
+    @classmethod
+    def validate_text_fields(cls, value: str | None, info) -> str | None:
+        if value is not None:
+            _validate_clean_string(value, info.field_name)
+        return value
+
     @field_validator("metadata_")
     @classmethod
     def validate_metadata_size(cls, value: dict) -> dict:
-        """Reject non-finite JSON values and oversized metadata payloads."""
+        """Reject NUL/surrogates, non-finite JSON values, and oversized metadata."""
+        _validate_clean_json(value, "metadata_")
         try:
             encoded = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError) as exc:
@@ -58,6 +93,13 @@ class DocumentSummaryRead(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("metadata_", mode="before")
+    @classmethod
+    def strip_structure_source(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {k: v for k, v in value.items() if k != "structure_source"}
+        return value
+
 
 class StructureVersionRead(BaseModel):
     id: int
@@ -73,6 +115,21 @@ class StructureVersionRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class TableSectionLocator(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    table_id: str = Field(min_length=1)
+    headers: list[Any] = Field(default_factory=list)
+    rows: list[list[Any] | dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("table_id")
+    @classmethod
+    def require_non_blank_table_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("table_id must be a non-empty string")
+        return value
+
+
 class DocumentSectionRead(BaseModel):
     id: int
     ordinal: int
@@ -84,6 +141,12 @@ class DocumentSectionRead(BaseModel):
     locator: dict = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def validate_table_locator(self) -> "DocumentSectionRead":
+        if self.kind == "table":
+            TableSectionLocator.model_validate(self.locator)
+        return self
 
 
 class DocumentParagraphRead(BaseModel):

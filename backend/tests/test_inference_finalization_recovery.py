@@ -293,7 +293,14 @@ def test_consecutive_remote_cleanup_scheduler_log_uploads_use_distinct_keys(
     orphan_key = orphans[0].storage_key
     assert object_storage.get_bytes(orphan_key)
 
-    assert remote_cleanup.cleanup_remote_inference_jobs(db, object_storage) == 1
+    assert (
+        remote_cleanup.cleanup_remote_inference_jobs(
+            db,
+            object_storage,
+            now=datetime.now(UTC) + timedelta(hours=2),
+        )
+        == 1
+    )
     db.expire(scope.run)
     scheduler_artifact = db.get(LineageArtifact, scope.run.metrics["scheduler_log_artifact_id"])
     assert scheduler_artifact is not None

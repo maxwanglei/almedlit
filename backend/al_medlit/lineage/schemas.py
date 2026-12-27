@@ -119,7 +119,7 @@ class LineageArtifactRead(BaseModel):
     content_hash: str
     content_type: str
     size_bytes: int
-    manifest: dict
+    manifest: dict | None = None
 
     model_config = {"from_attributes": True}
 

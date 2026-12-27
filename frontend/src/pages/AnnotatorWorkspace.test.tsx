@@ -45,10 +45,12 @@ vi.mock("@/features/evidence-block/EvidenceBlockCanvas", () => ({
     assignments,
     selectedAssignmentId,
     onActiveAssignmentChange,
+    onDirtyChange,
   }: {
     assignments: TaskAssignment[];
     selectedAssignmentId?: number | null;
     onActiveAssignmentChange: (assignment: TaskAssignment | null) => void;
+    onDirtyChange?: (dirty: boolean) => void;
   }): React.ReactElement {
     const [selectedId, setSelectedId] = useState(assignments[0]?.id ?? null);
     const activeId = selectedAssignmentId === undefined ? selectedId : selectedAssignmentId;
@@ -58,21 +60,29 @@ vi.mock("@/features/evidence-block/EvidenceBlockCanvas", () => ({
       onActiveAssignmentChange(selected);
     }, [onActiveAssignmentChange, selected, selectedAssignmentId]);
     return (
-      <label>
-        Evidence canvas assignment
-        <select
-          value={activeId ?? ""}
-          onChange={(event) => {
-            const assignmentId = Number(event.target.value);
-            setSelectedId(assignmentId);
-            onActiveAssignmentChange(assignments.find((item) => item.id === assignmentId) ?? null);
-          }}
-        >
-          {assignments.map((item) => (
-            <option key={item.id} value={item.id}>Target {item.target_version_id}</option>
-          ))}
-        </select>
-      </label>
+      <div>
+        <label>
+          Evidence canvas assignment
+          <select
+            value={activeId ?? ""}
+            onChange={(event) => {
+              const assignmentId = Number(event.target.value);
+              setSelectedId(assignmentId);
+              onActiveAssignmentChange(assignments.find((item) => item.id === assignmentId) ?? null);
+            }}
+          >
+            {assignments.map((item) => (
+              <option key={item.id} value={item.id}>Target {item.target_version_id}</option>
+            ))}
+          </select>
+        </label>
+        <button type="button" onClick={() => onDirtyChange?.(true)}>
+          Mock mark evidence dirty
+        </button>
+        <button type="button" onClick={() => onDirtyChange?.(false)}>
+          Mock mark evidence clean
+        </button>
+      </div>
     );
   },
 }));
@@ -159,6 +169,9 @@ interface HarnessProps {
   initialAssignments?: TaskAssignment[];
   finishFirstOnRefresh?: boolean;
   initialWorkbench?: AnnotationWorkbench;
+  setError?: (message: string | null) => void;
+  refreshProjectData?: () => Promise<void>;
+  refreshWorkbench?: () => Promise<void>;
 }
 
 function Harness({
@@ -166,6 +179,9 @@ function Harness({
   initialAssignments = [assignment(10, "assigned")],
   finishFirstOnRefresh = false,
   initialWorkbench = workbench,
+  setError: setErrorProp,
+  refreshProjectData: refreshProjectDataProp,
+  refreshWorkbench: refreshWorkbenchProp,
 }: HarnessProps): React.ReactElement {
   const [assignments, setAssignments] = useState(initialAssignments);
   const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(1);
@@ -191,23 +207,26 @@ function Harness({
         setWorkbench={setWorkbench}
         busy={busy}
         setBusy={setBusy}
-        setError={vi.fn()}
-        refreshProjectData={async () => {
-          if (mocks.reopenPersonalTaskAssignment.mock.calls.length > 0) {
-            setAssignments((current) =>
-              current.map((item, index) =>
-                index === 0 ? { ...item, status: "in_progress" } : item,
-              ),
-            );
-          } else if (finishFirstOnRefresh) {
-            setAssignments((current) =>
-              current.map((item, index) =>
-                index === 0 ? { ...item, status: "submitted" } : item,
-              ),
-            );
-          }
-        }}
-        refreshWorkbench={async () => undefined}
+        setError={setErrorProp ?? vi.fn()}
+        refreshProjectData={
+          refreshProjectDataProp ??
+          (async () => {
+            if (mocks.reopenPersonalTaskAssignment.mock.calls.length > 0) {
+              setAssignments((current) =>
+                current.map((item, index) =>
+                  index === 0 ? { ...item, status: "in_progress" } : item,
+                ),
+              );
+            } else if (finishFirstOnRefresh) {
+              setAssignments((current) =>
+                current.map((item, index) =>
+                  index === 0 ? { ...item, status: "submitted" } : item,
+                ),
+              );
+            }
+          })
+        }
+        refreshWorkbench={refreshWorkbenchProp ?? (async () => undefined)}
         allowAssignmentlessSubmit={personal}
         onLogout={vi.fn()}
       />
@@ -1053,6 +1072,40 @@ describe("modal dialog inline errors", () => {
     expect(within(reopened).queryByRole("alert")).toBeNull();
   });
 
+  it.each(["project", "workbench"] as const)(
+    "shows Changes saved instead of Save failed when post-submit %s refresh rejects",
+    async (failingRefresh) => {
+      const setError = vi.fn();
+      const refreshError = new Error(`Post-submit ${failingRefresh} refresh failed`);
+      render(
+        <Harness
+          personal
+          setError={setError}
+          refreshProjectData={
+            failingRefresh === "project" ? async () => { throw refreshError; } : async () => undefined
+          }
+          refreshWorkbench={
+            failingRefresh === "workbench" ? async () => { throw refreshError; } : async () => undefined
+          }
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Clinical trial abstract.*Start/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Submit task for this paper" }));
+
+      const dialog = screen.getByRole("dialog", { name: "Submit this paper task?" });
+      fireEvent.click(within(dialog).getByRole("checkbox", {
+        name: "I confirm that this paper has no annotations for this task.",
+      }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Submit with no annotations" }));
+
+      await waitFor(() => expect(mocks.createSubmission).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(setError).toHaveBeenCalledWith(refreshError.message));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByText("Save failed")).toBeNull();
+      expect(screen.getByText("Changes saved")).toBeTruthy();
+    },
+  );
+
   it("shows reopen errors inline inside the reopen dialog and clears on dismiss", async () => {
     mocks.reopenPersonalTaskAssignment.mockRejectedValue(new Error("Round already closed"));
     render(<Harness personal initialAssignments={[assignment(10, "submitted")]} />);
@@ -1170,5 +1223,556 @@ describe("modal dialog inline errors", () => {
     const alert = await within(dialog).findByRole("alert");
     expect(alert.textContent).toBe("Delete the referencing relation from its own assignment before deleting this annotation.");
     expect(mocks.deleteAnnotation).not.toHaveBeenCalled();
+  });
+
+  it("clears busy and save status when unmounting or changing scope during a save or reopen and ignores stale completions", async () => {
+    let resolveCreate!: (value: Annotation) => void;
+    mocks.createAnnotation.mockImplementationOnce(
+      () => new Promise<Annotation>((resolve) => { resolveCreate = resolve; }),
+    );
+    const setBusy = vi.fn();
+    const docWorkbench: AnnotationWorkbench = {
+      ...workbench,
+      project: { ...project, tasks: [classificationTask], annotation_schema: { labels: { doc_label: classificationTask.labels } } },
+      tasks: [classificationTask],
+      annotation_type_specs: [classificationTask.annotation_type_spec],
+    };
+    const docAssignment = { ...assignment(10, "assigned"), task_id: classificationTask.id };
+
+    const firstRender = render(
+      <BrowserRouter>
+        <AnnotatorWorkspace
+          projects={[docWorkbench.project]}
+          selectedProject={docWorkbench.project}
+          selectedProjectId={1}
+          setSelectedProjectId={vi.fn()}
+          documents={[documentItem]}
+          assignments={[docAssignment]}
+          annotatorId="max"
+          projectProgress={null}
+          selectedDocumentId={1}
+          setSelectedDocumentId={vi.fn()}
+          workbench={docWorkbench}
+          setWorkbench={vi.fn()}
+          busy={false}
+          setBusy={setBusy}
+          setError={vi.fn()}
+          refreshProjectData={async () => undefined}
+          refreshWorkbench={async () => undefined}
+          defaultView="annotate"
+        />
+      </BrowserRouter>,
+    );
+
+    fireEvent.click(within(screen.getByRole("tabpanel", { name: "Tools" })).getByRole("button", { name: /Clinical/ }));
+    expect(setBusy).toHaveBeenCalledWith(true);
+
+    setBusy.mockClear();
+    firstRender.unmount();
+    expect(setBusy).toHaveBeenCalledWith(false);
+
+    setBusy.mockClear();
+    await act(async () => {
+      resolveCreate({
+        ...lockedSpan,
+        id: 201,
+        annotation_type: "doc_label",
+        label: "Clinical",
+        start_offset: null,
+        end_offset: null,
+        text_span: null,
+      });
+      await Promise.resolve();
+    });
+    expect(setBusy).not.toHaveBeenCalled();
+
+    // Changing document scope while a save is in flight clears busy and saveStatus and ignores stale completion.
+    let resolveScopedCreate!: (value: Annotation) => void;
+    mocks.createAnnotation.mockImplementationOnce(
+      () => new Promise<Annotation>((resolve) => { resolveScopedCreate = resolve; }),
+    );
+    const doc2: Document = { ...documentItem, id: 2, external_id: "PMID-2", title: "Second paper" };
+    const doc2Workbench: AnnotationWorkbench = { ...docWorkbench, document: doc2 };
+    const scopedBusy = vi.fn();
+    const baseProps = {
+      projects: [docWorkbench.project],
+      selectedProject: docWorkbench.project,
+      selectedProjectId: 1,
+      setSelectedProjectId: vi.fn(),
+      documents: [documentItem, doc2],
+      assignments: [docAssignment, { ...assignment(11, "assigned"), task_id: classificationTask.id, document_id: 2 }],
+      annotatorId: "max",
+      projectProgress: null,
+      setSelectedDocumentId: vi.fn(),
+      setWorkbench: vi.fn(),
+      busy: false,
+      setBusy: scopedBusy,
+      setError: vi.fn(),
+      refreshProjectData: async () => undefined,
+      refreshWorkbench: async () => undefined,
+      defaultView: "annotate" as const,
+    };
+
+    const { rerender } = render(
+      <BrowserRouter>
+        <AnnotatorWorkspace {...baseProps} selectedDocumentId={1} workbench={docWorkbench} />
+      </BrowserRouter>,
+    );
+
+    fireEvent.click(within(screen.getByRole("tabpanel", { name: "Tools" })).getByRole("button", { name: /Clinical/ }));
+    expect(screen.getByRole("status").textContent).toContain("Saving…");
+
+    scopedBusy.mockClear();
+    rerender(
+      <BrowserRouter>
+        <AnnotatorWorkspace {...baseProps} selectedDocumentId={2} workbench={doc2Workbench} />
+      </BrowserRouter>,
+    );
+    await waitFor(() => expect(scopedBusy).toHaveBeenCalledWith(false));
+    expect(screen.getByRole("status").textContent).toContain("No unsaved changes");
+
+    await act(async () => {
+      resolveScopedCreate({
+        ...lockedSpan,
+        id: 202,
+        annotation_type: "doc_label",
+        label: "Clinical",
+        start_offset: null,
+        end_offset: null,
+        text_span: null,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("status").textContent).toContain("No unsaved changes");
+
+    // Unmounting while reopenPersonalTaskAssignment is in flight clears busy.
+    let resolveReopen!: (value: TaskAssignment) => void;
+    mocks.reopenPersonalTaskAssignment.mockImplementationOnce(
+      () => new Promise<TaskAssignment>((resolve) => { resolveReopen = resolve; }),
+    );
+    const reopenBusy = vi.fn();
+    const submittedAssignment = { ...docAssignment, status: "submitted" as const };
+    const reopenRender = render(
+      <BrowserRouter>
+        <AnnotatorWorkspace
+          {...baseProps}
+          allowAssignmentlessSubmit
+          assignments={[submittedAssignment]}
+          selectedDocumentId={1}
+          workbench={docWorkbench}
+          setBusy={reopenBusy}
+        />
+      </BrowserRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reopen this paper task" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen and edit" }));
+    expect(reopenBusy).toHaveBeenCalledWith(true);
+
+    reopenBusy.mockClear();
+    reopenRender.unmount();
+    expect(reopenBusy).toHaveBeenCalledWith(false);
+    await act(async () => {
+      resolveReopen({ ...submittedAssignment, status: "in_progress" });
+      await Promise.resolve();
+    });
+  });
+
+  it("asks before leaving or submitting when evidence block edits are unsaved", async () => {
+    const evidenceTask: AnnotationWorkbenchTask = {
+      ...entityTask,
+      id: 3,
+      annotation_type: "evidence_block",
+      display_name: "Evidence blocks",
+      labels: [{ name: "support", color: "#4d6e5b", description: null }],
+      annotation_type_spec: {
+        ...entityTask.annotation_type_spec,
+        name: "evidence_block",
+        requires_span: false,
+        selection_mode: "sentence_range",
+        renderer_key: "evidence_block_v1",
+        relation_endpoint_allowed: false,
+        handler_key: "evidence_block_v1",
+      },
+    };
+    const doc2: Document = { ...documentItem, id: 2, external_id: "PMID-2", title: "Second paper" };
+    const project2: Project = { ...project, id: 2, name: "Second project" };
+    const mixedProject: Project = { ...project, tasks: [evidenceTask, entityTask] };
+    const mixedWorkbench: AnnotationWorkbench = {
+      ...workbench,
+      project: mixedProject,
+      tasks: [evidenceTask, entityTask],
+      annotation_type_specs: [evidenceTask.annotation_type_spec, entityTask.annotation_type_spec],
+    };
+    const evidenceAssignment: TaskAssignment = {
+      ...assignment(30, "in_progress"),
+      task_id: evidenceTask.id,
+      target_version_id: 101,
+    };
+    const entityAssignment: TaskAssignment = {
+      ...assignment(31, "assigned"),
+      task_id: entityTask.id,
+    };
+    const doc2Assignment: TaskAssignment = {
+      ...assignment(32, "assigned"),
+      task_id: evidenceTask.id,
+      document_id: 2,
+      target_version_id: 101,
+    };
+    const setSelectedDocumentId = vi.fn();
+    window.history.replaceState(null, "", "/annotator/workbench?view=annotate&tool=evidence&document=1&assignment=30");
+
+    render(
+      <BrowserRouter>
+        <AnnotatorWorkspace
+          projects={[mixedProject, project2]}
+          selectedProject={mixedProject}
+          selectedProjectId={1}
+          setSelectedProjectId={vi.fn()}
+          documents={[documentItem, doc2]}
+          assignments={[evidenceAssignment, entityAssignment, doc2Assignment]}
+          annotatorId="max"
+          projectProgress={null}
+          selectedDocumentId={1}
+          setSelectedDocumentId={setSelectedDocumentId}
+          workbench={mixedWorkbench}
+          setWorkbench={vi.fn()}
+          busy={false}
+          setBusy={vi.fn()}
+          setError={vi.fn()}
+          refreshProjectData={async () => undefined}
+          refreshWorkbench={async () => undefined}
+          defaultView="annotate"
+        />
+      </BrowserRouter>,
+    );
+
+    // Mark evidence edits dirty via EvidenceBlockCanvas callback.
+    fireEvent.click(screen.getByRole("button", { name: "Mock mark evidence dirty" }));
+
+    // 1. Leaving via My Work tab asks first; Cancel keeps user on Annotate.
+    fireEvent.click(screen.getByRole("tab", { name: /My Work/ }));
+    let dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Discard unsaved evidence block edits?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Mock mark evidence dirty" })).toBeTruthy();
+
+    // 2. Switching documents via Next asks first; Cancel does not change selected document.
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Discard unsaved evidence block edits?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(setSelectedDocumentId).not.toHaveBeenCalled();
+
+    // 3. Switching project asks first.
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "2" } });
+    dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Discard unsaved evidence block edits?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    // 4. Switching assignment asks first.
+    fireEvent.change(screen.getByLabelText("Assignment to submit"), { target: { value: "31" } });
+    dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Discard unsaved evidence block edits?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    // 5. Switching annotation tool away from Evidence asks first.
+    fireEvent.click(screen.getByRole("button", { name: "Spans & relations" }));
+    dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Discard unsaved evidence block edits?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    // 6. Submitting asks before opening the submit dialog; confirming proceeds to submit dialog.
+    fireEvent.click(screen.getByRole("button", { name: "Submit task for this paper" }));
+    dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Submit with unsaved evidence block edits?");
+    expect(screen.queryByRole("dialog", { name: "Submit this assignment?" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: /Submit|Discard/i }));
+    expect(screen.getByRole("dialog", { name: "Submit this assignment?" })).toBeTruthy();
+  });
+
+  it("assigns unique label hotkeys without collisions and ignores shortcuts while typing, composing, or in evidence mode", () => {
+    const collidingLabels = [
+      { name: "Drug", color: "#4d6e5b", description: null },
+      { name: "Disease", color: "#4d6e5b", description: null },
+      { name: "Dose", color: "#4d6e5b", description: null },
+      { name: "AAA", color: "#4d6e5b", description: null },
+      { name: "AA", color: "#4d6e5b", description: null },
+      { name: "A", color: "#4d6e5b", description: null },
+      { name: "A1", color: "#4d6e5b", description: null },
+      { name: "A2", color: "#4d6e5b", description: null },
+      { name: "A3", color: "#4d6e5b", description: null },
+      { name: "A4", color: "#4d6e5b", description: null },
+      { name: "A5", color: "#4d6e5b", description: null },
+      { name: "A6", color: "#4d6e5b", description: null },
+      { name: "A7", color: "#4d6e5b", description: null },
+      { name: "A8", color: "#4d6e5b", description: null },
+      { name: "A9", color: "#4d6e5b", description: null },
+    ];
+    const relationTask: AnnotationWorkbenchTask = {
+      ...entityTask,
+      id: 2,
+      annotation_type: "relation",
+      display_name: "Relations",
+      labels: [
+        { name: "Regulates", color: "#4d6e5b", description: null },
+        { name: "Relates", color: "#4d6e5b", description: null },
+      ],
+      annotation_type_spec: {
+        ...entityTask.annotation_type_spec,
+        name: "relation",
+        requires_span: false,
+        requires_head_tail: true,
+        selection_mode: "relation",
+      },
+    };
+    const evidenceTask: AnnotationWorkbenchTask = {
+      ...entityTask,
+      id: 3,
+      annotation_type: "evidence_block",
+      display_name: "Evidence blocks",
+      labels: [{ name: "support", color: "#4d6e5b", description: null }],
+      annotation_type_spec: {
+        ...entityTask.annotation_type_spec,
+        name: "evidence_block",
+        requires_span: false,
+        selection_mode: "sentence_range",
+        renderer_key: "evidence_block_v1",
+        relation_endpoint_allowed: false,
+        handler_key: "evidence_block_v1",
+      },
+    };
+    const multiEntityTask: AnnotationWorkbenchTask = {
+      ...entityTask,
+      labels: collidingLabels,
+    };
+    const multiProject: Project = {
+      ...project,
+      annotation_validation_mode: "relaxed",
+      tasks: [multiEntityTask, relationTask, evidenceTask],
+      annotation_schema: { labels: { entity: collidingLabels, relation: relationTask.labels } },
+    };
+    const multiWorkbench: AnnotationWorkbench = {
+      ...workbench,
+      project: multiProject,
+      tasks: [multiEntityTask, relationTask, evidenceTask],
+      annotation_type_specs: [
+        multiEntityTask.annotation_type_spec,
+        relationTask.annotation_type_spec,
+        evidenceTask.annotation_type_spec,
+      ],
+    };
+
+    render(
+      <BrowserRouter>
+        <div>
+          <div role="textbox" tabIndex={0} data-testid="aria-textbox">
+            <span>nested text</span>
+          </div>
+          <AnnotatorWorkspace
+            projects={[multiProject]}
+            selectedProject={multiProject}
+            selectedProjectId={1}
+            setSelectedProjectId={vi.fn()}
+            documents={[documentItem]}
+            assignments={[assignment(10, "assigned"), { ...assignment(11, "assigned"), task_id: relationTask.id }, { ...assignment(12, "assigned"), task_id: evidenceTask.id }]}
+            annotatorId="max"
+            projectProgress={null}
+            selectedDocumentId={1}
+            setSelectedDocumentId={vi.fn()}
+            workbench={multiWorkbench}
+            setWorkbench={vi.fn()}
+            busy={false}
+            setBusy={vi.fn()}
+            setError={vi.fn()}
+            refreshProjectData={async () => undefined}
+            refreshWorkbench={async () => undefined}
+            defaultView="annotate"
+          />
+        </div>
+      </BrowserRouter>,
+    );
+
+    const toolsPane = screen.getByRole("tabpanel", { name: "Tools" });
+    const entityHeading = within(toolsPane).getByRole("heading", { name: "Entity labels" });
+    const entitySection = entityHeading.closest("section")!;
+    const entityKbds = Array.from(entitySection.querySelectorAll("kbd")).map((el) => el.textContent);
+    expect(entityKbds.length).toBeGreaterThan(0);
+    expect(new Set(entityKbds).size).toBe(entityKbds.length);
+    // Reserved keys R (relation), 1 and 2 (views) must not be assigned.
+    expect(entityKbds).not.toContain("R");
+    expect(entityKbds).not.toContain("1");
+    expect(entityKbds).not.toContain("2");
+    // Exhausted colliding labels omit <kbd> rather than duplicating.
+    expect(entityKbds.length).toBeLessThan(collidingLabels.length);
+
+    // Shortcuts ignored when event.target is inside a [role="textbox"] even if focus isn't on input.
+    const ariaTextbox = screen.getByTestId("aria-textbox");
+    fireEvent.keyDown(ariaTextbox.firstElementChild!, { key: "2" });
+    expect(screen.getByRole("tab", { name: /Annotate/ }).getAttribute("aria-selected")).toBe("true");
+
+    // Shortcuts ignored while IME composing.
+    fireEvent.keyDown(window, { key: "2", isComposing: true });
+    expect(screen.getByRole("tab", { name: /Annotate/ }).getAttribute("aria-selected")).toBe("true");
+
+    // Global 1/2 shortcuts ignored when annotationTool === "evidence".
+    fireEvent.click(screen.getByRole("button", { name: "Evidence blocks" }));
+    fireEvent.keyDown(window, { key: "2" });
+    expect(screen.getByRole("tab", { name: /Annotate/ }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("preserves a newer text selection made while an earlier span save is in flight", async () => {
+    let resolveCreate!: (value: Annotation) => void;
+    mocks.createAnnotation.mockImplementationOnce(
+      () => new Promise<Annotation>((resolve) => { resolveCreate = resolve; }),
+    );
+    const removeAllRanges = vi.fn();
+
+    render(<Harness personal />);
+    fireEvent.click(screen.getByRole("button", { name: /Clinical trial abstract.*Start/ }));
+
+    const sentence = screen.getByRole("group", { name: "Sentence 1" });
+    const textNode = sentence.firstChild!;
+    const mockSelection = (start: number, end: number) => {
+      const range = {
+        startContainer: textNode,
+        startOffset: start,
+        endContainer: textNode,
+        endOffset: end,
+        getBoundingClientRect: () => ({ left: 20, top: 40, width: 40, height: 16, right: 60, bottom: 56 }),
+      };
+      vi.spyOn(window, "getSelection").mockReturnValue({
+        isCollapsed: false,
+        rangeCount: 1,
+        getRangeAt: () => range,
+        removeAllRanges,
+      } as unknown as Selection);
+    };
+
+    // Select "Disease" (0..7) and trigger save.
+    mockSelection(0, 7);
+    fireEvent.mouseUp(sentence);
+    const firstPicker = screen.getByRole("group", { name: "Choose a span label" });
+    expect(firstPicker.textContent).toContain('"Disease"');
+    fireEvent.click(within(firstPicker).getByRole("button", { name: /Disease/ }));
+
+    // While first save is in flight, user highlights "text" (8..12).
+    mockSelection(8, 12);
+    fireEvent.mouseUp(sentence);
+    expect(screen.getByRole("group", { name: "Choose a span label" }).textContent).toContain('"text"');
+
+    // Resolve first save: the newer "text" selection must survive and removeAllRanges must NOT run.
+    await act(async () => {
+      resolveCreate({
+        ...lockedSpan,
+        id: 301,
+        start_offset: 0,
+        end_offset: 7,
+        text_span: "Disease",
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("group", { name: "Choose a span label" }).textContent).toContain('"text"');
+    expect(removeAllRanges).not.toHaveBeenCalled();
+  });
+
+  it("renders My Work and Annotate without crashing for table_cell and unknown future annotation types", () => {
+    const tableCellTask = {
+      id: 4,
+      project_id: 1,
+      annotation_type: "table_cell" as const,
+      display_name: "Table cells",
+      description: null,
+      enabled: true,
+      sort_order: 1,
+      labels: [{ name: "Header", color: "#4d6e5b", description: null }],
+      settings: {},
+    };
+    const unknownTask = {
+      id: 5,
+      project_id: 1,
+      annotation_type: "future_widget" as AnnotationWorkbenchTask["annotation_type"],
+      display_name: "Future widget",
+      description: null,
+      enabled: true,
+      sort_order: 2,
+      labels: [],
+      settings: {},
+    };
+    const mixedProject: Project = {
+      ...project,
+      tasks: [entityTask, tableCellTask, unknownTask],
+      annotation_schema: {
+        labels: {
+          entity: entityTask.labels,
+        },
+      },
+    };
+
+    // 1. My Work view with workbench=null (exercises toWorkbenchTask fallback).
+    const progressRender = render(
+      <BrowserRouter>
+        <AnnotatorWorkspace
+          projects={[mixedProject]}
+          selectedProject={mixedProject}
+          selectedProjectId={1}
+          setSelectedProjectId={vi.fn()}
+          documents={[documentItem]}
+          assignments={[assignment(10, "assigned"), { ...assignment(11, "assigned"), task_id: 4 }]}
+          annotatorId="max"
+          projectProgress={null}
+          selectedDocumentId={null}
+          setSelectedDocumentId={vi.fn()}
+          workbench={null}
+          setWorkbench={vi.fn()}
+          busy={false}
+          setBusy={vi.fn()}
+          setError={vi.fn()}
+          refreshProjectData={async () => undefined}
+          refreshWorkbench={async () => undefined}
+          allowAssignmentlessSubmit
+          defaultView="progress"
+        />
+      </BrowserRouter>,
+    );
+    expect(screen.getByRole("heading", { name: "My Work" })).toBeTruthy();
+    progressRender.unmount();
+
+    // 2. Annotate view when workbench.tasks omits annotation_type_spec on table_cell and unknown types.
+    const partialWorkbench: AnnotationWorkbench = {
+      ...workbench,
+      project: mixedProject,
+      tasks: [
+        entityTask,
+        tableCellTask as unknown as AnnotationWorkbenchTask,
+        unknownTask as unknown as AnnotationWorkbenchTask,
+      ],
+    };
+    render(
+      <BrowserRouter>
+        <AnnotatorWorkspace
+          projects={[mixedProject]}
+          selectedProject={mixedProject}
+          selectedProjectId={1}
+          setSelectedProjectId={vi.fn()}
+          documents={[documentItem]}
+          assignments={[assignment(10, "assigned"), { ...assignment(11, "assigned"), task_id: 4 }]}
+          annotatorId="max"
+          projectProgress={null}
+          selectedDocumentId={1}
+          setSelectedDocumentId={vi.fn()}
+          workbench={partialWorkbench}
+          setWorkbench={vi.fn()}
+          busy={false}
+          setBusy={vi.fn()}
+          setError={vi.fn()}
+          refreshProjectData={async () => undefined}
+          refreshWorkbench={async () => undefined}
+          defaultView="annotate"
+        />
+      </BrowserRouter>,
+    );
+    expect(screen.getByRole("heading", { name: "Clinical trial abstract" })).toBeTruthy();
   });
 });

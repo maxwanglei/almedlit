@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import lzma
+import os
 import shutil
 import stat
 import struct
+import tempfile
 import zipfile
 import zlib
 from collections.abc import Collection
@@ -235,6 +237,67 @@ def _ensure_directory(directory: Path, root: Path, created_dirs: list[Path]) -> 
             current.mkdir(exist_ok=True)
 
 
+def _stage_members(
+    archive: zipfile.ZipFile,
+    members: list[tuple[zipfile.ZipInfo, Path]],
+    staging: Path,
+    limits: ArchiveExtractionLimits,
+) -> dict[Path, Path]:
+    """Fully decompress and verify every file, keyed by its final path."""
+
+    staged: dict[Path, Path] = {}
+    total_written = 0
+    for index, (member, path) in enumerate(members):
+        if member.is_dir():
+            continue
+        staged_path = staging / str(index)
+        member_written = 0
+        with archive.open(member) as source, staged_path.open("xb") as target:
+            while chunk := source.read(1024 * 1024):
+                member_written += len(chunk)
+                if member_written > limits.max_member_bytes:
+                    raise ArchiveExtractionError("Archive member exceeded its extraction limit")
+                total_written += len(chunk)
+                if total_written > limits.max_total_bytes:
+                    raise ArchiveExtractionError("Archive exceeded its total extraction limit")
+                target.write(chunk)
+        staged[path] = staged_path
+    return staged
+
+
+def _publish_members(
+    members: list[tuple[zipfile.ZipInfo, Path]],
+    staged: dict[Path, Path],
+    destination: Path,
+) -> None:
+    """Move verified files into place, replacing files from an earlier extraction."""
+
+    if any(path.is_dir() for path in staged):
+        raise ArchiveExtractionError("Archive file collides with an existing directory")
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
+    try:
+        for member, path in members:
+            _ensure_directory(
+                path if member.is_dir() else path.parent,
+                destination,
+                created_dirs,
+            )
+        for path, staged_path in staged.items():
+            existed_before = path.exists()
+            os.replace(staged_path, path)
+            if not existed_before:
+                created_files.append(path)
+    except Exception:
+        for created_file in reversed(created_files):
+            with suppress(OSError):
+                created_file.unlink(missing_ok=True)
+        for created_dir in reversed(created_dirs):
+            with suppress(OSError):
+                created_dir.rmdir()
+        raise
+
+
 def extract_zip_bounded(
     archive_path: str | Path,
     destination: str | Path,
@@ -242,7 +305,12 @@ def extract_zip_bounded(
     limits: ArchiveExtractionLimits | None = None,
     forbidden_suffixes: Collection[str] = FORBIDDEN_PICKLE_SUFFIXES,
 ) -> Path:
-    """Extract a ZIP after preflight checks and enforce limits while streaming."""
+    """Extract a ZIP after preflight checks and enforce limits while streaming.
+
+    Members are staged beside ``destination`` and moved in only once every one
+    has verified. A bad archive leaves existing files alone, and a requeued job
+    can extract over the files its interrupted attempt left behind.
+    """
 
     extraction_limits = limits or ArchiveExtractionLimits()
     source_path = Path(archive_path)
@@ -268,40 +336,18 @@ def extract_zip_bounded(
                     extraction_limits,
                     forbidden_suffixes=forbidden_suffixes,
                 )
-                created_files: list[Path] = []
-                created_dirs: list[Path] = []
-                total_written = 0
-                try:
-                    for member, path in members:
-                        if member.is_dir():
-                            _ensure_directory(path, resolved_destination, created_dirs)
-                            continue
-                        _ensure_directory(path.parent, resolved_destination, created_dirs)
-                        member_written = 0
-                        existed_before = path.exists() or path.is_symlink()
-                        with archive.open(member) as source, path.open("wb") as target:
-                            if not existed_before:
-                                created_files.append(path)
-                            while chunk := source.read(1024 * 1024):
-                                member_written += len(chunk)
-                                if member_written > extraction_limits.max_member_bytes:
-                                    raise ArchiveExtractionError(
-                                        "Archive member exceeded its extraction limit"
-                                    )
-                                total_written += len(chunk)
-                                if total_written > extraction_limits.max_total_bytes:
-                                    raise ArchiveExtractionError(
-                                        "Archive exceeded its total extraction limit"
-                                    )
-                                target.write(chunk)
-                except Exception:
-                    for created_file in reversed(created_files):
-                        with suppress(OSError):
-                            created_file.unlink(missing_ok=True)
-                    for created_dir in reversed(created_dirs):
-                        with suppress(OSError):
-                            created_dir.rmdir()
-                    raise
+                with tempfile.TemporaryDirectory(
+                    dir=resolved_destination.parent,
+                    prefix=f".{resolved_destination.name}-",
+                    ignore_cleanup_errors=True,
+                ) as staging:
+                    staged = _stage_members(
+                        archive,
+                        members,
+                        Path(staging),
+                        extraction_limits,
+                    )
+                    _publish_members(members, staged, resolved_destination)
     except ArchiveExtractionError:
         raise
     except zipfile.BadZipFile as exc:

@@ -192,6 +192,7 @@ def _submitted_keys(db: Session, run: models.FeedbackRun) -> set[str]:
             models.AnnotationRound.project_id == run.project_id,
             models.AnnotationRound.dataset_version_id.in_(related_versions),
             models.AnnotationRound.task_version_id == run.task_version_id,
+            models.AnnotationRound.status != "cancelled",
             models.RoundItem.project_id == run.project_id,
             models.RoundAnnotationDecision.decision_kind != "adjudication",
             models.RoundAnnotationDecision.id.in_(submitted_ids),
@@ -314,7 +315,8 @@ def _format_result_row(
         "stable_key": item.stable_key,
         "title": str(item.payload.get("title") or item.stable_key),
         "text": str(item.payload.get(input_field) or ""),
-        "prediction": candidate.output,
+        # A placeholder is not a prediction; export it blank.
+        "prediction": None if candidate.output_is_placeholder else candidate.output,
         "confidence": candidate.score,
         "uncertainty": (candidate.explanation or {}).get("uncertainty"),
         "already_submitted": already_submitted,

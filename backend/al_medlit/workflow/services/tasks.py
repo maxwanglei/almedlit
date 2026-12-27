@@ -11,6 +11,7 @@ from .common import (
     _canonical_hash,
     _commit,
     _next_version,
+    _parse_structured_record_fields_spec,
     _project,
     _scoped,
     _validate_json_schema_contract,
@@ -84,6 +85,8 @@ def create_task_version(
     )
     _validate_json_schema_contract(data.input_schema, label="Task input schema")
     _validate_json_schema_contract(data.output_schema, label="Task output schema")
+    if data.task_kind == "structured_record":
+        _parse_structured_record_fields_spec(data.output_schema, label="Task output schema")
     (
         db.query(models.TaskDefinition)
         .filter(models.TaskDefinition.id == task.id)

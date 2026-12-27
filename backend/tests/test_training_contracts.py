@@ -245,6 +245,7 @@ def test_validation_labels_do_not_leak_into_discovered_label_vocabulary(monkeypa
         split_map=SimpleNamespace(
             assignments={"train-1": "train", "train-2": "train", "val-1": "validation"},
             protected_splits=["test"],
+            pool_policy={},
             content_hash="sm-hash",
         ),
         task=SimpleNamespace(

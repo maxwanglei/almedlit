@@ -6,8 +6,16 @@ from typing import Literal
 from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
+from al_medlit.core.exceptions import ValidationError
 from al_medlit.workflow import access
 from al_medlit.workspace.models import WorkspaceMember
+
+PG_INT64_MAX = 2**63 - 1
+
+
+def _validate_project_id(project_id: int) -> None:
+    if isinstance(project_id, bool) or project_id < 1 or project_id > PG_INT64_MAX:
+        raise ValidationError(f"project_id must be between 1 and {PG_INT64_MAX}")
 
 
 def _read(
@@ -18,6 +26,7 @@ def _read(
     min_role: str | None = None,
     module: str | tuple[str, ...],
 ) -> None:
+    _validate_project_id(project_id)
     access.authorize_project_read(
         db,
         user,
@@ -37,6 +46,7 @@ def _write(
     related_user_ids: Iterable[int] = (),
     lock_workspace: bool | Literal["share"] = False,
 ) -> WorkspaceMember:
+    _validate_project_id(project_id)
     return access.authorize_project_write(
         db,
         user,

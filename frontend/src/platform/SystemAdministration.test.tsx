@@ -293,4 +293,57 @@ describe("SystemAdministration", () => {
     expect(mocks.listAdminUsers).not.toHaveBeenCalled();
     expect(mocks.getAdminSettings).not.toHaveBeenCalled();
   });
+
+  it("steps back to the last non-empty page when the current user page becomes empty", async () => {
+    const user = userEvent.setup();
+    let totalUsers = 21;
+    mocks.listAdminUsers.mockImplementation(async (query) => {
+      const requestedPage = query.page ?? 1;
+      const maxPage = Math.max(1, Math.ceil(totalUsers / 20));
+      return {
+        items: requestedPage <= maxPage ? [userDetail] : [],
+        total: totalUsers,
+        page: requestedPage,
+        page_size: 20,
+      };
+    });
+
+    render(<SystemAdministration pathname="/admin/users" onNavigate={vi.fn()} />);
+    await screen.findByText("Ada Lovelace");
+
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await waitFor(() =>
+      expect(mocks.listAdminUsers).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 2 }),
+      ),
+    );
+
+    // Deactivating the sole user on page 2 shrinks total to 20 (only 1 page remains).
+    totalUsers = 20;
+    await user.click(screen.getByRole("button", { name: "View Ada Lovelace" }));
+    await user.click(await screen.findByRole("button", { name: "Deactivate account" }));
+    const confirmButtons = screen.getAllByRole("button", { name: "Deactivate account" });
+    await user.click(confirmButtons[confirmButtons.length - 1]);
+
+    await waitFor(() =>
+      expect(mocks.listAdminUsers).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 1 }),
+      ),
+    );
+    expect(await screen.findByText("20 users · Page 1 of 1")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "View Ada Lovelace" })).toBeTruthy();
+    expect(screen.queryByText("No users match these filters")).toBeNull();
+  });
+
+  it("does not loop when total is zero on an empty filtered page", async () => {
+    mocks.listAdminUsers.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+    });
+    render(<SystemAdministration pathname="/admin/users" onNavigate={vi.fn()} />);
+    expect(await screen.findByText("No users match these filters")).toBeTruthy();
+    expect(mocks.listAdminUsers).toHaveBeenCalledTimes(1);
+  });
 });

@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from al_medlit.inference.decoder import DECODER_VERSION
+
 
 class InferenceComputeProfileCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
@@ -53,7 +55,7 @@ class InferenceWindowConfig(BaseModel):
 
 
 class InferenceDecoderConfig(BaseModel):
-    version: Literal["evidence-block-decoder-v1"] = "evidence-block-decoder-v1"
+    version: Literal[DECODER_VERSION] = DECODER_VERSION
     block_threshold: float = Field(default=0.5, ge=0, le=1)
     allow_cross_section: bool = False
     merge_adjacent: bool = False

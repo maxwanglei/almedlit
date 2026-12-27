@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from threading import Event, Thread
 
 from al_medlit.celery_app import app
-from al_medlit.core.database import SessionLocal
+from al_medlit.core.database import SessionLocal, register_models
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.core.storage import ObjectStorageError, get_object_storage
 from al_medlit.model_artifacts import quota as artifact_quota
@@ -21,6 +21,9 @@ from al_medlit.training.runtime_profiles import runtime_queue_for_environment_cl
 logger = logging.getLogger(__name__)
 FEEDBACK_SCORING_HEARTBEAT_INTERVAL_SECONDS = 30.0
 _MAX_GC_BATCHES = 1000
+
+# Ensure every ORM model is registered before any worker task triggers mapper configuration.
+register_models()
 
 
 @app.task(name="al_medlit.inference.cleanup_remote_jobs")
@@ -34,7 +37,12 @@ def cleanup_remote_inference_jobs_task() -> int:
         db.close()
 
 
-def _feedback_scoring_heartbeat_loop(feedback_run_id: int, stop: Event) -> None:
+def _feedback_scoring_heartbeat_loop(
+    feedback_run_id: int,
+    stop: Event,
+    *,
+    attempt_token: str | None = None,
+) -> None:
     from al_medlit.workflow.services.feedback_scoring import (
         heartbeat_feedback_scoring_run,
     )
@@ -42,7 +50,11 @@ def _feedback_scoring_heartbeat_loop(feedback_run_id: int, stop: Event) -> None:
     while not stop.wait(FEEDBACK_SCORING_HEARTBEAT_INTERVAL_SECONDS):
         db = SessionLocal()
         try:
-            if not heartbeat_feedback_scoring_run(db, feedback_run_id):
+            if not heartbeat_feedback_scoring_run(
+                db,
+                feedback_run_id,
+                attempt_token=attempt_token,
+            ):
                 return
         except Exception:
             db.rollback()
@@ -55,11 +67,16 @@ def _feedback_scoring_heartbeat_loop(feedback_run_id: int, stop: Event) -> None:
 
 
 @contextmanager
-def _feedback_scoring_heartbeat(feedback_run_id: int) -> Iterator[None]:
+def _feedback_scoring_heartbeat(
+    feedback_run_id: int,
+    *,
+    attempt_token: str | None = None,
+) -> Iterator[None]:
     stop = Event()
     thread = Thread(
         target=_feedback_scoring_heartbeat_loop,
         args=(feedback_run_id, stop),
+        kwargs={"attempt_token": attempt_token},
         name=f"feedback-scoring-heartbeat-{feedback_run_id}",
         daemon=True,
     )
@@ -108,12 +125,15 @@ def execute_feedback_scoring_task(feedback_run_id: int) -> int:
 
     db = SessionLocal()
     try:
-        with _feedback_scoring_heartbeat(feedback_run_id):
-            run = execute_feedback_scoring_run(
-                db,
-                get_object_storage(),
-                feedback_run_id=feedback_run_id,
-            )
+        run = execute_feedback_scoring_run(
+            db,
+            None,
+            feedback_run_id=feedback_run_id,
+            heartbeat_context=lambda token: _feedback_scoring_heartbeat(
+                feedback_run_id,
+                attempt_token=token,
+            ),
+        )
         return run.id
     finally:
         db.close()
@@ -256,8 +276,9 @@ def reclaim_orphaned_storage_objects_task(limit: int = 200) -> dict[str, int]:
 
     db = SessionLocal()
     try:
-        result = reclaim_orphaned_objects(db, get_object_storage(), limit=limit)
-        db.commit()
+        result = reclaim_orphaned_objects(
+            db, get_object_storage(), limit=limit, commit_batches=True
+        )
         return {
             "scanned_count": result.scanned_count,
             "reclaimed_count": result.reclaimed_count,

@@ -385,9 +385,45 @@ def _chunked(values: Iterable[int], size: int = 400) -> Iterable[list[int]]:
         yield batch
 
 
+def _validate_project_settings_patch(incoming: dict) -> dict:
+    if not isinstance(incoming, dict):
+        raise ValidationError("Project settings must be a JSON object")
+    validated = dict(incoming)
+    if "modules" in validated:
+        from al_medlit.workflow.access import (
+            PROJECT_MODULES,
+            close_project_module_dependencies,
+        )
+
+        raw_modules = validated["modules"]
+        if not isinstance(raw_modules, list) or any(
+            not isinstance(item, str) for item in raw_modules
+        ):
+            raise ValidationError("Project modules must be a list of module names")
+        if len(raw_modules) != len(set(raw_modules)):
+            raise ValidationError("Project modules must be unique")
+        unknown = sorted(set(raw_modules) - set(PROJECT_MODULES))
+        if unknown:
+            raise ValidationError(f"Unknown project modules: {', '.join(unknown)}")
+        selected_set = close_project_module_dependencies(set(raw_modules))
+        validated["modules"] = [
+            module for module in PROJECT_MODULES if module in selected_set
+        ]
+    if "learning_schema" in validated:
+        from al_medlit.co_learning.error_guideline_learning.error_schema import (
+            resolve_project_learning_schema,
+        )
+
+        resolve_project_learning_schema(
+            {"learning_schema": validated["learning_schema"]}
+        )
+    return validated
+
+
 def create_project(db: Session, data: ProjectCreate) -> Project:
     payload = data.model_dump()
     payload["name"] = _normalize_project_name(payload.get("name"))
+    payload["settings"] = _validate_project_settings_patch(payload.get("settings") or {})
     task_payloads = payload.pop("tasks", [])
     if task_payloads:
         normalized_tasks = [_normalize_task_payload(task_payload) for task_payload in task_payloads]
@@ -557,6 +593,10 @@ def update_project(db: Session, project_id: int, data: ProjectUpdate) -> Project
         raise ValidationError("Project validation mode is required")
     if updates.get("settings") is None and "settings" in updates:
         raise ValidationError("Project settings are required")
+    if "settings" in updates:
+        validated_settings = _validate_project_settings_patch(updates["settings"])
+        existing_settings = dict(project.settings) if isinstance(project.settings, dict) else {}
+        updates["settings"] = {**existing_settings, **validated_settings}
 
     next_name = updates.get("name")
     if next_name is not None and next_name != project.name:
@@ -577,6 +617,8 @@ def update_project(db: Session, project_id: int, data: ProjectUpdate) -> Project
 
     for field, value in updates.items():
         setattr(project, field, value)
+    if "settings" in updates:
+        flag_modified(project, "settings")
 
     _commit_or_conflict(db, conflict_message)
     db.refresh(project)
@@ -720,6 +762,18 @@ def delete_project_task(db: Session, project_id: int, task_id: int) -> bool:
         is not None
     ):
         raise ConflictError("Tasks with assignments cannot be deleted; disable the task")
+    from al_medlit.annotation.models import Annotation
+
+    if (
+        db.query(Annotation.id)
+        .filter(
+            Annotation.project_id == project_id,
+            Annotation.annotation_type == task.annotation_type,
+        )
+        .first()
+        is not None
+    ):
+        raise ConflictError("Tasks with annotations cannot be deleted; disable the task")
     db.delete(task)
     db.flush()
     _sync_project_annotation_schema(db, project_id)

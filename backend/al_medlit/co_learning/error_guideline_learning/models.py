@@ -6,36 +6,82 @@ from al_medlit.core.models import IntPrimaryKeyMixin, TimestampMixin
 from al_medlit.core.types import JSONType
 
 
-class ErrorPattern(Base, IntPrimaryKeyMixin, TimestampMixin):
-    __tablename__ = "error_patterns"
-    __table_args__ = (
-        Index(
-            "uq_error_patterns_active_unlabeled",
-            "project_id",
-            "task_type",
-            "error_type",
-            unique=True,
-            postgresql_where=text("status = 'active' AND label_type IS NULL"),
-            sqlite_where=text("status = 'active' AND label_type IS NULL"),
+def _active_error_pattern_unique_indexes() -> tuple[Index, ...]:
+    specs = (
+        ("000", (), "label_type IS NULL AND causal_stage IS NULL AND field_role IS NULL"),
+        (
+            "100",
+            ("label_type",),
+            "label_type IS NOT NULL AND causal_stage IS NULL AND field_role IS NULL",
         ),
-        Index(
-            "uq_error_patterns_active_labeled",
-            "project_id",
-            "task_type",
-            "error_type",
-            "label_type",
-            unique=True,
-            postgresql_where=text("status = 'active' AND label_type IS NOT NULL"),
-            sqlite_where=text("status = 'active' AND label_type IS NOT NULL"),
+        (
+            "010",
+            ("causal_stage",),
+            "label_type IS NULL AND causal_stage IS NOT NULL AND field_role IS NULL",
+        ),
+        (
+            "110",
+            ("label_type", "causal_stage"),
+            "label_type IS NOT NULL AND causal_stage IS NOT NULL AND field_role IS NULL",
+        ),
+        (
+            "001",
+            ("field_role",),
+            "label_type IS NULL AND causal_stage IS NULL AND field_role IS NOT NULL",
+        ),
+        (
+            "101",
+            ("label_type", "field_role"),
+            "label_type IS NOT NULL AND causal_stage IS NULL AND field_role IS NOT NULL",
+        ),
+        (
+            "011",
+            ("causal_stage", "field_role"),
+            "label_type IS NULL AND causal_stage IS NOT NULL AND field_role IS NOT NULL",
+        ),
+        (
+            "111",
+            ("label_type", "causal_stage", "field_role"),
+            "label_type IS NOT NULL AND causal_stage IS NOT NULL AND field_role IS NOT NULL",
         ),
     )
+    return tuple(
+        Index(
+            f"uq_error_patterns_active_{suffix}",
+            "project_id",
+            "task_type",
+            "error_type",
+            *extra_cols,
+            unique=True,
+            postgresql_where=text(f"status = 'active' AND {clause}"),
+            sqlite_where=text(f"status = 'active' AND {clause}"),
+        )
+        for suffix, extra_cols, clause in specs
+    )
+
+
+class ErrorPattern(Base, IntPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "error_patterns"
+    __table_args__ = _active_error_pattern_unique_indexes()
 
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
 
-    # entity, relation, doc_label
+    # entity, relation, doc_label, structured_record, concept_linking, etc.
     task_type: Mapped[str] = mapped_column(String(80), index=True)
     error_type: Mapped[str] = mapped_column(String(120), index=True)
     label_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    causal_stage: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    field_role: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    attribution_method: Mapped[str] = mapped_column(
+        String(60),
+        default="rule_diff",
+        server_default="rule_diff",
+    )
+    repeat_count_after_repair: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+    )
 
     description: Mapped[str] = mapped_column(Text)
     example_count: Mapped[int] = mapped_column(Integer, default=1)

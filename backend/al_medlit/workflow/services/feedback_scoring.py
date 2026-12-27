@@ -8,25 +8,31 @@ import json
 import math
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from al_medlit.core.config import settings
+from al_medlit.core.database import register_models
 from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationError
 from al_medlit.core.models import utc_now
 from al_medlit.core.storage import ObjectStorage
 from al_medlit.model_artifacts.models import ArtifactPackage
 from al_medlit.training.artifact_loading import (
-    load_safe_skops_model,
-    stage_artifact_package,
     validate_executable_package,
 )
 from al_medlit.workflow import models
+from al_medlit.workflow.acquisition.producers import (
+    compute_probability_uncertainties,
+    resolve_materializable_signal_producer,
+    resolve_uncertainty_method,
+)
 
 from .common import _canonical_hash, _scoped, _validate_task_output
 from .feedback_sets import persist_feedback_set_version
@@ -36,6 +42,8 @@ SCORER_VERSION = "1"
 SCORING_BATCH_SIZE = 512
 EAGER_SCORING_ITEM_LIMIT = 5000
 SCORING_CONFIGURATION_KEY = "server_scoring"
+DEFAULT_RUNNING_STALE_AFTER_SECONDS = 900
+_ATTEMPT_TOKEN_KEY = "attempt_token"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,13 +67,54 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def _is_running_run_stalled(
+    run: models.FeedbackRun,
+    *,
+    now: datetime,
+    running_stale_after_seconds: int = DEFAULT_RUNNING_STALE_AFTER_SECONDS,
+) -> bool:
+    if run.status != "running":
+        return False
+    heartbeat = run.heartbeat_at or run.started_at or run.updated_at
+    if heartbeat is None:
+        return True
+    cutoff = now - timedelta(seconds=running_stale_after_seconds)
+    return _as_utc(heartbeat) <= cutoff
+
+
+def _attempt_token_for_run(run: models.FeedbackRun) -> str | None:
+    scoring = (run.configuration or {}).get(SCORING_CONFIGURATION_KEY)
+    if not isinstance(scoring, Mapping):
+        return None
+    token = scoring.get(_ATTEMPT_TOKEN_KEY)
+    return token if isinstance(token, str) and token else None
+
+
+def _with_attempt_token(
+    configuration: Mapping[str, Any] | None,
+    attempt_token: str | None,
+) -> dict:
+    updated = dict(configuration or {})
+    existing = updated.get(SCORING_CONFIGURATION_KEY)
+    scoring = dict(existing) if isinstance(existing, Mapping) else {}
+    if attempt_token is None:
+        scoring.pop(_ATTEMPT_TOKEN_KEY, None)
+    else:
+        scoring[_ATTEMPT_TOKEN_KEY] = attempt_token
+    updated[SCORING_CONFIGURATION_KEY] = scoring
+    return updated
+
+
 def _normalized_configuration(configuration: Mapping[str, Any] | None) -> dict:
     normalized = dict(configuration or {})
+    resolved_method = resolve_uncertainty_method(
+        normalized.get("uncertainty_method", "least_confidence")
+    )
     existing = normalized.get(SCORING_CONFIGURATION_KEY)
     expected = {
         "scorer_key": SCORER_KEY,
         "scorer_version": SCORER_VERSION,
-        "uncertainty_method": "least_confidence",
+        "uncertainty_method": resolved_method,
         "candidate_key": "primary",
         "batch_size": SCORING_BATCH_SIZE,
     }
@@ -79,6 +128,20 @@ def _normalized_configuration(configuration: Mapping[str, Any] | None) -> dict:
         expected = {**dict(existing), **expected}
     normalized[SCORING_CONFIGURATION_KEY] = expected
     return normalized
+
+
+def _resolve_feedback_producer_plugin(run: models.FeedbackRun) -> Any:
+    raw_plugin = (run.configuration or {}).get("producer_plugin")
+    if raw_plugin is not None:
+        return resolve_materializable_signal_producer(raw_plugin)
+    if run.producer_type == "registered_model":
+        return resolve_materializable_signal_producer("sklearn_proba_scorer")
+    raise ValidationError("Only registered_model feedback runs can be materialized")
+
+
+def feedback_run_needs_object_storage(run: models.FeedbackRun) -> bool:
+    plugin = _resolve_feedback_producer_plugin(run)
+    return bool(getattr(plugin, "needs_object_storage", True))
 
 
 def _field_mapping(model_version: models.ModelVersion) -> tuple[str, str]:
@@ -276,7 +339,8 @@ def request_feedback_run_materialization(
         .with_for_update()
         .one()
     )
-    _validate_scoring_context(db, run)
+    plugin = _resolve_feedback_producer_plugin(run)
+    plugin.validate_feedback_run(db, run)
     if run.status == "completed":
         if run.output_feedback_set_version_id is None:
             db.rollback()
@@ -290,17 +354,23 @@ def request_feedback_run_materialization(
             run=db.get(models.FeedbackRun, run.id),
             should_enqueue=False,
         )
-    if run.status in {"running", "queued"}:
+    effective_now = datetime.now(UTC)
+    if run.status == "queued" or (
+        run.status == "running" and not _is_running_run_stalled(run, now=effective_now)
+    ):
         run_id = run.id
         db.rollback()
         return FeedbackScoringDispatch(
             run=db.get(models.FeedbackRun, run_id),
             should_enqueue=False,
         )
-    if run.status not in {"planned", "failed"}:
+    if run.status not in {"planned", "failed", "running"}:
         db.rollback()
         raise ConflictError(f"Cannot materialize feedback run from status '{run.status}'")
-    run.configuration = _normalized_configuration(run.configuration)
+    run.configuration = _with_attempt_token(
+        plugin.normalize_run_configuration(run.configuration),
+        None,
+    )
     run.output_feedback_set_version_id = None
     run.failure_code = None
     run.failure_reason = None
@@ -350,22 +420,35 @@ def handle_feedback_scoring_dispatch_failure(
 def _claim_feedback_scoring_run(
     db: Session,
     feedback_run_id: int,
+    *,
+    now: datetime | None = None,
+    running_stale_after_seconds: int = DEFAULT_RUNNING_STALE_AFTER_SECONDS,
 ) -> tuple[models.FeedbackRun, bool]:
     run = (
         db.query(models.FeedbackRun)
         .filter(models.FeedbackRun.id == feedback_run_id)
+        .populate_existing()
         .with_for_update()
         .one_or_none()
     )
     if run is None:
         raise NotFoundError("Feedback run not found")
-    if run.status in {"completed", "failed", "running"}:
+    claimed_at = now or datetime.now(UTC)
+    if run.status in {"completed", "failed"} or (
+        run.status == "running"
+        and not _is_running_run_stalled(
+            run,
+            now=claimed_at,
+            running_stale_after_seconds=running_stale_after_seconds,
+        )
+    ):
         db.rollback()
         return db.get(models.FeedbackRun, feedback_run_id), False
-    if run.status != "queued":
+    if run.status not in {"queued", "running"}:
         db.rollback()
         raise ConflictError(f"Cannot execute feedback run from status '{run.status}'")
-    claimed_at = datetime.now(UTC)
+    attempt_token = uuid4().hex
+    run.configuration = _with_attempt_token(run.configuration, attempt_token)
     run.status = "running"
     run.started_at = claimed_at
     run.heartbeat_at = claimed_at
@@ -381,16 +464,20 @@ def heartbeat_feedback_scoring_run(
     feedback_run_id: int,
     *,
     now: datetime | None = None,
+    attempt_token: str | None = None,
 ) -> bool:
     run = (
         db.query(models.FeedbackRun)
         .filter(models.FeedbackRun.id == feedback_run_id)
+        .populate_existing()
         .with_for_update()
         .one_or_none()
     )
     if run is None:
         raise NotFoundError("Feedback run not found")
-    if run.status != "running":
+    if run.status != "running" or (
+        attempt_token is not None and _attempt_token_for_run(run) != attempt_token
+    ):
         db.rollback()
         return False
     run.heartbeat_at = now or datetime.now(UTC)
@@ -463,6 +550,7 @@ def reconcile_feedback_scoring_runs(
             run.failure_code = "scoring_worker_stalled"
             run.failure_reason = "Feedback scoring worker heartbeat expired"
             run.completed_at = effective_now
+            run.configuration = _with_attempt_token(run.configuration, None)
             db.commit()
             failed_ids.append(run.id)
         elif run.status == "queued" and _as_utc(run.updated_at or run.created_at) <= (
@@ -553,13 +641,15 @@ def _candidate_payload(
     best_index = max(range(len(probabilities)), key=lambda index: probabilities[index])
     predicted_label = classes[best_index]
     confidence = float(probabilities[best_index])
+    uncertainty_method = (context.run.configuration or {}).get(
+        "uncertainty_method", "least_confidence"
+    )
+    uncertainty_signals = compute_probability_uncertainties(
+        probabilities,
+        uncertainty_method=uncertainty_method,
+    )
     explanation: dict[str, Any] = {
-        "uncertainty": 1.0 - confidence,
-        "signal_basis": "least_confidence",
-        "uncertainty_definition": (
-            "1 - max(class probabilities); rank-equivalent to binary margin "
-            "uncertainty, but not numerically equal"
-        ),
+        **uncertainty_signals,
         "predicted_probability": confidence,
         "scorer": {"key": SCORER_KEY, "version": SCORER_VERSION},
         "model_version_id": context.model_version.id,
@@ -687,14 +777,22 @@ def _score_to_spool(
     return candidate_count
 
 
-def _record_runtime_versions(db: Session, feedback_run_id: int) -> None:
+def _record_runtime_versions(
+    db: Session,
+    feedback_run_id: int,
+    *,
+    attempt_token: str | None = None,
+) -> None:
     run = (
         db.query(models.FeedbackRun)
         .filter(models.FeedbackRun.id == feedback_run_id)
+        .populate_existing()
         .with_for_update()
         .one()
     )
-    if run.status != "running":
+    if run.status != "running" or (
+        attempt_token is not None and _attempt_token_for_run(run) != attempt_token
+    ):
         db.rollback()
         raise ConflictError("Feedback scoring run is no longer running")
     configuration = dict(run.configuration or {})
@@ -717,13 +815,16 @@ def _record_runtime_versions(db: Session, feedback_run_id: int) -> None:
 
 def _finalize_feedback_scoring_run(
     db: Session,
-    context: _ScoringContext,
+    run_id: int,
+    task: models.TaskVersion,
     spool_path: Path,
     candidate_count: int,
+    *,
+    attempt_token: str | None = None,
 ) -> models.FeedbackRun:
     run = (
         db.query(models.FeedbackRun)
-        .filter(models.FeedbackRun.id == context.run.id)
+        .filter(models.FeedbackRun.id == run_id)
         .populate_existing()
         .with_for_update()
         .one()
@@ -734,6 +835,11 @@ def _finalize_feedback_scoring_run(
     if run.status != "running":
         db.rollback()
         raise ConflictError(f"Cannot finish feedback scoring from status '{run.status}'")
+    if attempt_token is not None and _attempt_token_for_run(run) != attempt_token:
+        db.rollback()
+        raise ConflictError(
+            "Feedback scoring run lease was superseded by another worker attempt"
+        )
     if run.output_feedback_set_version_id is not None:
         db.rollback()
         raise ConflictError("Feedback scoring run already has an output feedback set")
@@ -745,6 +851,7 @@ def _finalize_feedback_scoring_run(
     ):
         db.rollback()
         raise ConflictError("Automated feedback scoring run already has a feedback set")
+
     def candidate_payloads():
         with spool_path.open("r", encoding="ascii") as source:
             for line in source:
@@ -754,13 +861,13 @@ def _finalize_feedback_scoring_run(
     feedback_set = persist_feedback_set_version(
         db,
         run=run,
-        output_schema=context.task.output_schema,
+        output_schema=task.output_schema,
         candidate_payloads=candidate_payloads(),
         candidate_count=candidate_count,
         content_hash=_feedback_set_hash(
             spool_path,
             feedback_run_id=run.id,
-            output_schema=context.task.output_schema,
+            output_schema=task.output_schema,
         ),
         artifact_package_id=None,
         created_by_user_id=run.created_by_user_id,
@@ -780,73 +887,101 @@ def _mark_feedback_scoring_failed(
     db: Session,
     feedback_run_id: int,
     exc: Exception,
+    *,
+    attempt_token: str | None = None,
 ) -> models.FeedbackRun | None:
     db.rollback()
     run = (
         db.query(models.FeedbackRun)
         .filter(models.FeedbackRun.id == feedback_run_id)
+        .populate_existing()
         .with_for_update()
         .one_or_none()
     )
-    if run is None or run.status != "running":
+    if (
+        run is None
+        or run.status != "running"
+        or (attempt_token is not None and _attempt_token_for_run(run) != attempt_token)
+    ):
         db.rollback()
         return run
     run.status = "failed"
     run.failure_code = type(exc).__name__[:80]
     run.failure_reason = (str(exc) or "Feedback scoring failed")[:4000]
     run.completed_at = datetime.now(UTC)
+    run.configuration = _with_attempt_token(run.configuration, None)
     db.commit()
     return db.get(models.FeedbackRun, feedback_run_id)
 
 
 def execute_feedback_scoring_run(
     db: Session,
-    storage: ObjectStorage,
+    storage: ObjectStorage | None = None,
     *,
     feedback_run_id: int,
     model_loader: Callable[[Path], Any] | None = None,
+    heartbeat_context: Callable[[str | None], AbstractContextManager[None]] | None = None,
 ) -> models.FeedbackRun:
     """Score an immutable dataset; repeated task deliveries are harmless no-ops."""
 
+    register_models()
     run, claimed = _claim_feedback_scoring_run(db, feedback_run_id)
     if not claimed:
         return run
-    try:
-        context = _validate_scoring_context(db, run)
-        if (
-            settings.celery_task_always_eager
-            and context.dataset.item_count > EAGER_SCORING_ITEM_LIMIT
-        ):
-            raise ValidationError(
-                "Eager feedback scoring is limited to 5,000 items; use `make lab-up` "
-                "and `make runtime-up RUNTIME=classical-cpu` for larger datasets"
-            )
-        with tempfile.TemporaryDirectory(prefix=f"feedback-scoring-{run.id}-") as temp:
-            root = Path(temp)
-            model_root = stage_artifact_package(
+    attempt_token = _attempt_token_for_run(run)
+    heartbeat_cm = (
+        heartbeat_context(attempt_token)
+        if heartbeat_context is not None
+        else nullcontext()
+    )
+    with heartbeat_cm:
+        try:
+            plugin = _resolve_feedback_producer_plugin(run)
+            plugin.validate_feedback_run(db, run)
+            dataset = _scoped(
                 db,
-                storage,
-                package=context.package,
-                destination=root / "checkpoint",
+                models.DatasetVersion,
+                run.dataset_version_id,
+                run.project_id,
+                "Dataset version",
             )
-            model = load_safe_skops_model(
-                model_root / "model.skops",
-                model_loader=model_loader,
-            )
-            _record_runtime_versions(db, run.id)
-            spool_path = root / "candidates.jsonl"
-            candidate_count = _score_to_spool(
+            if (
+                settings.celery_task_always_eager
+                and dataset.item_count > EAGER_SCORING_ITEM_LIMIT
+            ):
+                raise ValidationError(
+                    "Eager feedback scoring is limited to 5,000 items; use `make lab-up` "
+                    "and `make runtime-up RUNTIME=classical-cpu` for larger datasets"
+                )
+            effective_storage = storage
+            if effective_storage is None and bool(
+                getattr(plugin, "needs_object_storage", True)
+            ):
+                from al_medlit.core.storage import get_object_storage
+
+                effective_storage = get_object_storage()
+            with tempfile.TemporaryDirectory(prefix=f"feedback-scoring-{run.id}-") as temp:
+                root = Path(temp)
+                task, spool_path, candidate_count = plugin.execute_feedback_run(
+                    db,
+                    effective_storage,
+                    run,
+                    root=root,
+                    model_loader=model_loader,
+                )
+                return _finalize_feedback_scoring_run(
+                    db,
+                    run.id,
+                    task,
+                    spool_path,
+                    candidate_count,
+                    attempt_token=attempt_token,
+                )
+        except Exception as exc:
+            _mark_feedback_scoring_failed(
                 db,
-                context,
-                model,
-                spool_path,
+                feedback_run_id,
+                exc,
+                attempt_token=attempt_token,
             )
-            return _finalize_feedback_scoring_run(
-                db,
-                context,
-                spool_path,
-                candidate_count,
-            )
-    except Exception as exc:
-        _mark_feedback_scoring_failed(db, feedback_run_id, exc)
-        raise
+            raise

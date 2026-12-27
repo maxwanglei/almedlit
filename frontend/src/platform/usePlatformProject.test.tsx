@@ -94,7 +94,8 @@ describe("usePlatformProject load scope", () => {
     let operation!: Promise<void>;
     act(() => { operation = result.current.addTask({ name: "Classification", key: "classification", description: "", taskKind: "classification", labelValues: ["include", "exclude"] }); });
     const rejected = expect(operation).rejects.toThrow(/active project changed/);
-    await waitFor(() => expect(result.current.loading).toBe(true));
+    await waitFor(() => expect(result.current.refreshing).toBe(true));
+    expect(result.current.loading).toBe(false);
     rerender({ projectId: 8 });
     await act(async () => { pendingReload.resolve(EMPTY_PLATFORM_PROJECT_DATA); await rejected; });
     expect(result.current.busy).toBe(false);
@@ -366,13 +367,15 @@ describe("usePlatformProject load scope", () => {
     const draft: RoundDraft = { creationIntentId: crypto.randomUUID(), name: "Recover me", datasetVersionId: 2, taskVersionId: 3, cycleId: null, splitMapId: null, guidelineRevisionId: null, feedbackSetVersionId: null, assistancePolicy: "blind", reannotationMode: "full_dataset", selectionStrategy: "all", selectionLimit: 1, annotatorUserIds: [7], openToAllAnnotators: false, reason: "" };
     await act(async () => { await expect(result.current.addRound(draft)).rejects.toThrow("Opening failed"); });
     expect(mocks.loadPlatformProject).toHaveBeenCalledTimes(2);
-    expect(result.current.error).toBe("Opening failed");
+    expect(result.current.error).toBeNull();
+    expect(result.current.mutationError).toBe("Opening failed");
     mocks.getAnnotationRound.mockResolvedValue({ id: 71, status: "draft" });
     mocks.transitionRound.mockResolvedValue({ id: 71, status: "open" });
     await act(() => result.current.addRound(draft));
     expect(mocks.createRound).toHaveBeenCalledOnce();
     expect(mocks.transitionRound).toHaveBeenCalledWith(7, 71, "open");
     expect(result.current.error).toBeNull();
+    expect(result.current.mutationError).toBeNull();
   });
 
   it("retains the active roles when reloading after a mutation", async () => {
@@ -531,5 +534,114 @@ describe("usePlatformProject resource creation retries", () => {
     expect(mocks.createDatasetWithVersion).toHaveBeenNthCalledWith(2, 7, corrected, expect.any(Function), 41);
     await act(() => result.current.addDataset(dataset));
     expect(mocks.createDatasetWithVersion).toHaveBeenNthCalledWith(3, 7, dataset, expect.any(Function), undefined);
+  });
+
+  it("keeps existing data and sets refreshing (not loading) during a same-context reload", async () => {
+    const initialData = {
+      ...EMPTY_PLATFORM_PROJECT_DATA,
+      projectModules: {
+        ...EMPTY_PLATFORM_PROJECT_DATA.projectModules,
+        project_id: 7,
+        selected: ["data" as const],
+        effective: ["data" as const],
+      },
+    };
+    const refreshedData = {
+      ...initialData,
+      datasets: [datasetDefinition],
+    };
+    const pendingRefresh = deferred<typeof EMPTY_PLATFORM_PROJECT_DATA>();
+    mocks.loadPlatformProject
+      .mockResolvedValueOnce(initialData)
+      .mockReturnValueOnce(pendingRefresh.promise);
+
+    const { result } = renderHook(() => usePlatformProject(7, 5, true, "data"));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.data).toBe(initialData);
+
+    let reloadPromise!: Promise<void>;
+    act(() => {
+      reloadPromise = result.current.reload();
+    });
+
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(true);
+    expect(result.current.data).toBe(initialData);
+
+    await act(async () => {
+      pendingRefresh.resolve(refreshedData);
+      await reloadPromise;
+    });
+
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.data).toBe(refreshedData);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("sets mutationError (not error) on failed create and keeps existing data loaded", async () => {
+    mocks.createTaskWithVersion
+      .mockRejectedValueOnce(new Error("Duplicate task key"))
+      .mockResolvedValueOnce({ id: 52 });
+
+    const { result } = renderHook(() => usePlatformProject(7, 5, true, "data"));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const loadedBefore = result.current.data;
+
+    await act(async () => {
+      await expect(result.current.addTask(task)).rejects.toThrow("Duplicate task key");
+    });
+
+    expect(result.current.mutationError).toBe("Duplicate task key");
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.data).toBe(loadedBefore);
+
+    await act(() => result.current.addTask(task));
+    expect(result.current.mutationError).toBeNull();
+    expect(result.current.error).toBeNull();
+  });
+
+  it("resolves addTask and setModules when the save succeeds but the post-save reload fails", async () => {
+    mocks.createTaskWithVersion.mockResolvedValueOnce({ id: 55 });
+    const updatedModules = {
+      project_id: 7,
+      selected: ["data" as const, "annotate" as const],
+      effective: ["data" as const, "annotate" as const],
+      workspace_capabilities: ["annotation"],
+    };
+    mocks.updateProjectModules.mockResolvedValueOnce(updatedModules);
+
+    const { result } = renderHook(() => usePlatformProject(7, 5, true, "data"));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const loadedBefore = result.current.data;
+
+    mocks.loadPlatformProject.mockRejectedValueOnce(new Error("Post-save refresh failed"));
+    await act(async () => {
+      await expect(result.current.addTask(task)).resolves.toBeUndefined();
+    });
+
+    expect(result.current.error).toBe("Post-save refresh failed");
+    expect(result.current.mutationError).toBeNull();
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.busy).toBe(false);
+    expect(result.current.data).toBe(loadedBefore);
+
+    mocks.loadPlatformProject.mockRejectedValueOnce(new Error("Modules refresh failed"));
+    await act(async () => {
+      await expect(result.current.setModules(["data", "annotate"])).resolves.toEqual(
+        updatedModules,
+      );
+    });
+
+    expect(result.current.error).toBe("Modules refresh failed");
+    expect(result.current.mutationError).toBeNull();
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.busy).toBe(false);
+    expect(result.current.data).toBe(loadedBefore);
   });
 });

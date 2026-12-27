@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from al_medlit.auth.models import User
 from al_medlit.core.exceptions import (
+    ConflictError,
     ValidationError,
 )
 from al_medlit.core.storage import ObjectStorage
@@ -27,14 +28,18 @@ from .common import (
     MAX_DATASET_UPLOAD_BYTES,
     MAX_DATASET_UPLOAD_ITEMS,
     _canonical_hash,
+    _chunked,
     _commit,
     _next_version,
     _optional_package,
+    _persist,
     _project,
     _scoped,
 )
 
 MAX_JSONL_LINE_BYTES = 1024 * 1024
+MAX_JSON_NESTING_DEPTH = 64
+_UNSAFE_TEXT_RE = re.compile(r"[\x00\ud800-\udfff]")
 _PINNED_HUGGING_FACE_REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUTOMATIC_SELECTION_STRATEGIES = {
     "all",
@@ -75,14 +80,45 @@ def create_dataset(db: Session, data: schemas.DatasetCreate, actor: User) -> mod
     return dataset
 
 
-def list_datasets(db: Session, project_id: int) -> list[models.Dataset]:
+def list_datasets(
+    db: Session,
+    project_id: int,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[models.Dataset]:
     _project(db, project_id)
-    return (
+    query = (
         db.query(models.Dataset)
         .filter(models.Dataset.project_id == project_id)
         .order_by(models.Dataset.name, models.Dataset.id)
-        .all()
     )
+    if offset:
+        query = query.offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
+    return query.all()
+
+
+def _dataset_version_item_payloads(items: list[schemas.DatasetItemCreate]) -> list[dict[str, Any]]:
+    return [
+        {
+            **item.model_dump(),
+            "content_hash": _canonical_hash(item.payload),
+        }
+        for item in items
+    ]
+
+
+def _dataset_version_content_hash(
+    data: schemas.DatasetVersionCreate,
+    item_payloads: list[dict[str, Any]],
+) -> str:
+    version_content = {
+        **data.model_dump(exclude={"project_id", "dataset_id", "items", "artifact_package_id"}),
+        "items": item_payloads,
+    }
+    return _canonical_hash(version_content)
 
 
 def create_dataset_version(
@@ -95,17 +131,19 @@ def create_dataset_version(
     stable_keys = [item.stable_key for item in data.items]
     if len(stable_keys) != len(set(stable_keys)):
         raise ValidationError("Dataset item stable_key values must be unique within a version")
-    item_payloads = [
-        {
-            **item.model_dump(),
-            "content_hash": _canonical_hash(item.payload),
-        }
-        for item in data.items
-    ]
-    version_content = {
-        **data.model_dump(exclude={"project_id", "dataset_id", "items"}),
-        "items": item_payloads,
-    }
+    _validate_safe_text(data.source_revision, label="source_revision")
+    if data.source_uri is not None:
+        _validate_safe_text(data.source_uri, label="source_uri")
+    _normalize_json_value(data.data_schema, path="$.data_schema")
+    _normalize_json_value(data.provenance, path="$.provenance")
+    _normalize_json_value(data.license_info, path="$.license_info")
+    for idx, item in enumerate(data.items):
+        _validate_safe_text(item.stable_key, label=f"items[{idx}].stable_key")
+        if item.group_key is not None:
+            _validate_safe_text(item.group_key, label=f"items[{idx}].group_key")
+        _normalize_json_value(item.payload, path=f"$.items[{idx}].payload")
+    item_payloads = _dataset_version_item_payloads(data.items)
+    content_hash = _dataset_version_content_hash(data, item_payloads)
     version = models.DatasetVersion(
         project_id=data.project_id,
         dataset_id=dataset.id,
@@ -116,13 +154,13 @@ def create_dataset_version(
             dataset.id,
         ),
         item_count=len(item_payloads),
-        content_hash=_canonical_hash(version_content),
+        content_hash=content_hash,
         created_by_user_id=actor.id,
         **data.model_dump(exclude={"project_id", "dataset_id", "items", "artifact_package_id"}),
         artifact_package_id=data.artifact_package_id,
     )
     db.add(version)
-    db.flush()
+    _persist(db, "This exact dataset version already exists", commit=False)
     for item in item_payloads:
         db.add(
             models.DatasetItem(
@@ -230,19 +268,8 @@ def create_project_corpus_dataset_version(
         },
         items=items,
     )
-    item_payloads = [
-        {
-            **item.model_dump(),
-            "content_hash": _canonical_hash(item.payload),
-        }
-        for item in version_data.items
-    ]
-    content_hash = _canonical_hash(
-        {
-            **version_data.model_dump(exclude={"project_id", "dataset_id", "items"}),
-            "items": item_payloads,
-        }
-    )
+    item_payloads = _dataset_version_item_payloads(version_data.items)
+    content_hash = _dataset_version_content_hash(version_data, item_payloads)
     existing = (
         db.query(models.DatasetVersion)
         .filter(
@@ -323,6 +350,8 @@ def _matching_imported_label_fields(
     match_excluded = set(known_input_fields)
     task_version_ids = {label_set.task_version_id for label_set in imported_label_sets}
     if task_version_ids:
+        from .holdouts import input_schema_fields
+
         tasks = (
             db.query(models.TaskVersion)
             .filter(
@@ -332,16 +361,7 @@ def _matching_imported_label_fields(
             .all()
         )
         for task_version in tasks:
-            schema = (
-                task_version.input_schema
-                if isinstance(task_version.input_schema, dict)
-                else {}
-            )
-            properties = schema.get("properties") if "type" in schema else schema
-            if isinstance(properties, dict):
-                match_excluded.update(
-                    field for field in properties if isinstance(field, str) and field
-                )
+            match_excluded.update(input_schema_fields(task_version.input_schema))
 
     items_by_key = {item.stable_key: item for item in items}
     matched: set[str] = set()
@@ -349,11 +369,29 @@ def _matching_imported_label_fields(
         expected_labels = label_set.labels
         if not isinstance(expected_labels, dict) or not expected_labels:
             continue
-        if not set(expected_labels).issubset(items_by_key):
+        overlapping_keys = [key for key in expected_labels if key in items_by_key]
+        if not overlapping_keys:
             continue
+        verify_by_key = dict(items_by_key)
+        if len(overlapping_keys) < len(expected_labels) and len(overlapping_keys) < 16:
+            extra_keys = [key for key in expected_labels if key not in verify_by_key][
+                : 16 - len(overlapping_keys)
+            ]
+            if extra_keys:
+                for extra_item in (
+                    db.query(models.DatasetItem)
+                    .filter(
+                        models.DatasetItem.project_id == dataset_version.project_id,
+                        models.DatasetItem.dataset_version_id == dataset_version.id,
+                        models.DatasetItem.stable_key.in_(extra_keys),
+                    )
+                    .all()
+                ):
+                    verify_by_key[extra_item.stable_key] = extra_item
+        check_keys = [key for key in expected_labels if key in verify_by_key]
         common_fields: set[str] | None = None
-        for key in expected_labels:
-            payload = items_by_key[key].payload
+        for key in check_keys:
+            payload = verify_by_key[key].payload
             if not isinstance(payload, dict):
                 common_fields = set()
                 break
@@ -363,8 +401,8 @@ def _matching_imported_label_fields(
             continue
         for field in sorted(common_fields):
             if all(
-                items_by_key[key].payload[field] == expected
-                for key, expected in expected_labels.items()
+                verify_by_key[key].payload[field] == expected_labels[key]
+                for key in check_keys
             ):
                 matched.add(field)
     return matched
@@ -459,17 +497,23 @@ def list_dataset_versions(
     dataset_id: int,
     *,
     include_protected: bool = True,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[models.DatasetVersion] | list[schemas.DatasetVersionRead]:
     _scoped(db, models.Dataset, dataset_id, project_id, "Dataset")
-    versions = (
+    query = (
         db.query(models.DatasetVersion)
         .filter(
             models.DatasetVersion.project_id == project_id,
             models.DatasetVersion.dataset_id == dataset_id,
         )
         .order_by(models.DatasetVersion.version_number)
-        .all()
     )
+    if offset:
+        query = query.offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
+    versions = query.all()
     if include_protected or not versions:
         return versions
     return [
@@ -511,16 +555,21 @@ def list_dataset_items(
             query = query.limit(limit)
         return query.all()
 
-    items = query.all()
-    if not items:
-        return []
-
     from .holdouts import protected_keys_for_dataset_version
 
     protected_keys = protected_keys_for_dataset_version(db, dataset_version)
-    label_fields = _dataset_version_label_fields(db, dataset_version, items)
-    visible = [item for item in items if item.stable_key not in protected_keys]
-    sliced = visible[offset : offset + limit] if limit is not None else visible[offset:]
+    if protected_keys:
+        for batch in _chunked(sorted(protected_keys)):
+            query = query.filter(~models.DatasetItem.stable_key.in_(batch))
+    if offset:
+        query = query.offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
+    sliced = query.all()
+    if not sliced:
+        return []
+
+    label_fields = _dataset_version_label_fields(db, dataset_version, sliced)
     redacted: list[schemas.DatasetItemRead] = []
     for item in sliced:
         serialized = schemas.DatasetItemRead.model_validate(item)
@@ -576,9 +625,23 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON number {value}")
 
 
-def _normalize_json_value(value: Any, *, path: str = "$") -> Any:
-    if value is None or isinstance(value, (str, bool, int)):
+def _validate_safe_text(value: str, *, label: str) -> str:
+    if _UNSAFE_TEXT_RE.search(value):
+        raise ValidationError(
+            f"{label} cannot contain NUL characters or lone UTF-16 surrogates"
+        )
+    return value
+
+
+def _normalize_json_value(value: Any, *, path: str = "$", depth: int = 0) -> Any:
+    if depth > MAX_JSON_NESTING_DEPTH:
+        raise ValidationError(
+            f"Dataset value at {path} exceeds maximum nesting depth of {MAX_JSON_NESTING_DEPTH}"
+        )
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return _validate_safe_text(value, label=f"Dataset value at {path}")
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValidationError(f"Dataset value at {path} must be finite")
@@ -587,33 +650,44 @@ def _normalize_json_value(value: Any, *, path: str = "$") -> Any:
         return value.isoformat()
     if isinstance(value, list | tuple):
         return [
-            _normalize_json_value(item, path=f"{path}[{index}]") for index, item in enumerate(value)
+            _normalize_json_value(item, path=f"{path}[{index}]", depth=depth + 1)
+            for index, item in enumerate(value)
         ]
     if isinstance(value, dict):
         normalized: dict[str, Any] = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ValidationError(f"Dataset object keys at {path} must be strings")
-            normalized[key] = _normalize_json_value(item, path=f"{path}.{key}")
+            _validate_safe_text(key, label=f"Dataset object key at {path}")
+            normalized[key] = _normalize_json_value(
+                item, path=f"{path}.{key}", depth=depth + 1
+            )
         return normalized
     scalar = getattr(value, "item", None)
     if callable(scalar):
-        return _normalize_json_value(scalar(), path=path)
+        return _normalize_json_value(scalar(), path=path, depth=depth)
     raise ValidationError(f"Dataset value at {path} has unsupported type {type(value).__name__}")
 
 
 def _parse_csv_records(content: bytes) -> list[dict]:
     text = _decode_dataset_text(content)
+    if csv.field_size_limit() < MAX_JSONL_LINE_BYTES + 1:
+        csv.field_size_limit(MAX_JSONL_LINE_BYTES + 1)
     try:
         reader = csv.reader(io.StringIO(text, newline=""), strict=True)
         raw_header = next(reader, None)
         if raw_header is None:
             raise ValidationError("CSV upload is missing a header row")
-        header = [column.strip() for column in raw_header]
+        header = [_validate_safe_text(column.strip(), label="CSV header") for column in raw_header]
         if not header or any(not column for column in header):
             raise ValidationError("CSV header names cannot be empty")
         if len(header) != len(set(header)):
             raise ValidationError("CSV header names must be unique")
+        for column in header:
+            if len(column.encode("utf-8")) > MAX_JSONL_LINE_BYTES:
+                raise ValidationError(
+                    f"CSV header exceeds the {MAX_JSONL_LINE_BYTES // 1024} KB cell limit"
+                )
 
         records: list[dict] = []
         for row_number, row in enumerate(reader, start=2):
@@ -623,6 +697,13 @@ def _parse_csv_records(content: bytes) -> list[dict]:
                 raise ValidationError(
                     f"CSV row {row_number} has {len(row)} fields; expected {len(header)}"
                 )
+            for cell_index, cell in enumerate(row):
+                _validate_safe_text(cell, label=f"CSV row {row_number} column {cell_index + 1}")
+                if len(cell.encode("utf-8")) > MAX_JSONL_LINE_BYTES:
+                    raise ValidationError(
+                        f"CSV row {row_number} exceeds the "
+                        f"{MAX_JSONL_LINE_BYTES // 1024} KB cell limit"
+                    )
             records.append(dict(zip(header, row, strict=True)))
             if len(records) > MAX_DATASET_UPLOAD_ITEMS:
                 raise ValidationError(
@@ -638,7 +719,8 @@ def _parse_csv_records(content: bytes) -> list[dict]:
 def _parse_jsonl_records(content: bytes) -> list[dict]:
     text = _decode_dataset_text(content)
     records: list[dict] = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for line_number, raw_line in enumerate(text.split("\n"), start=1):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if not line.strip():
             continue
         if len(line.encode("utf-8")) > MAX_JSONL_LINE_BYTES:
@@ -651,7 +733,7 @@ def _parse_jsonl_records(content: bytes) -> list[dict]:
                 object_pairs_hook=_json_object,
                 parse_constant=_reject_json_constant,
             )
-        except (json.JSONDecodeError, ValueError) as exc:
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise ValidationError(f"Invalid JSONL object on line {line_number}: {exc}") from exc
         if not isinstance(parsed, dict):
             raise ValidationError(f"JSONL line {line_number} must contain a JSON object")
@@ -831,6 +913,40 @@ def create_dataset_version_from_upload(
     digest = hashlib.sha256(content).hexdigest()
     safe_name = Path((file_name or "dataset").replace("\\", "/")).name or "dataset"
     record_schema = _infer_record_schema(records)
+    version_data = schemas.DatasetVersionCreate(
+        project_id=project_id,
+        dataset_id=dataset.id,
+        source_uri=f"upload://sha256/{digest}",
+        source_revision=digest,
+        source_format=resolved_format,
+        data_schema=record_schema,
+        provenance={
+            "ingestion": "direct_upload",
+            "original_file_name": safe_name,
+            "content_type": content_type,
+            "sha256": digest,
+            "stable_key_field": stable_key_field,
+            "group_key_field": group_key_field,
+        },
+        license_info={},
+        artifact_package_id=None,
+        items=items,
+    )
+    content_hash = _dataset_version_content_hash(
+        version_data,
+        _dataset_version_item_payloads(version_data.items),
+    )
+    if (
+        db.query(models.DatasetVersion.id)
+        .filter(
+            models.DatasetVersion.dataset_id == dataset.id,
+            models.DatasetVersion.content_hash == content_hash,
+        )
+        .first()
+        is not None
+    ):
+        raise ConflictError("This exact dataset version already exists")
+
     artifact_package_id = None
     if storage is not None:
         content_type_by_format = {
@@ -871,29 +987,12 @@ def create_dataset_version_from_upload(
                 )
             ],
             actor_user_id=actor.id,
+            commit=False,
         )
         artifact_package_id = package.id
     return create_dataset_version(
         db,
-        schemas.DatasetVersionCreate(
-            project_id=project_id,
-            dataset_id=dataset.id,
-            source_uri=f"upload://sha256/{digest}",
-            source_revision=digest,
-            source_format=resolved_format,
-            data_schema=record_schema,
-            provenance={
-                "ingestion": "direct_upload",
-                "original_file_name": safe_name,
-                "content_type": content_type,
-                "sha256": digest,
-                "stable_key_field": stable_key_field,
-                "group_key_field": group_key_field,
-            },
-            license_info={},
-            artifact_package_id=artifact_package_id,
-            items=items,
-        ),
+        version_data.model_copy(update={"artifact_package_id": artifact_package_id}),
         actor,
     )
 
@@ -1006,6 +1105,51 @@ def create_public_registry_dataset_version_from_snapshot(
         "jsonl": "application/x-ndjson",
         "parquet": "application/vnd.apache.parquet",
     }
+    provenance = {
+        **registry.provenance,
+        "ingestion": "public_registry_snapshot",
+        "provider": registry.provider,
+        "registry_dataset_id": registry.registry_dataset_id,
+        "config_name": registry.config_name,
+        "exact_revision": registry.exact_revision.lower(),
+        "snapshot_sha256": digest,
+        "expected_content_sha256": (
+            registry.expected_content_sha256.lower()
+            if registry.expected_content_sha256 is not None
+            else None
+        ),
+        "fetch_performed": False,
+        "materialized": True,
+        "stable_key_field": stable_key_field,
+        "group_key_field": group_key_field,
+    }
+    version_data = schemas.DatasetVersionCreate(
+        project_id=project_id,
+        dataset_id=dataset.id,
+        source_uri=f"hf://datasets/{registry.registry_dataset_id}",
+        source_revision=registry.exact_revision.lower(),
+        source_format=resolved_format,
+        data_schema=record_schema,
+        provenance=provenance,
+        license_info=registry.license_info,
+        artifact_package_id=None,
+        items=items,
+    )
+    content_hash = _dataset_version_content_hash(
+        version_data,
+        _dataset_version_item_payloads(version_data.items),
+    )
+    if (
+        db.query(models.DatasetVersion.id)
+        .filter(
+            models.DatasetVersion.dataset_id == dataset.id,
+            models.DatasetVersion.content_hash == content_hash,
+        )
+        .first()
+        is not None
+    ):
+        raise ConflictError("This exact dataset version already exists")
+
     package = artifact_service.publish_artifact_package(
         db,
         storage,
@@ -1044,38 +1188,10 @@ def create_public_registry_dataset_version_from_snapshot(
             )
         ],
         actor_user_id=actor.id,
+        commit=False,
     )
-    provenance = {
-        **registry.provenance,
-        "ingestion": "public_registry_snapshot",
-        "provider": registry.provider,
-        "registry_dataset_id": registry.registry_dataset_id,
-        "config_name": registry.config_name,
-        "exact_revision": registry.exact_revision.lower(),
-        "snapshot_sha256": digest,
-        "expected_content_sha256": (
-            registry.expected_content_sha256.lower()
-            if registry.expected_content_sha256 is not None
-            else None
-        ),
-        "fetch_performed": False,
-        "materialized": True,
-        "stable_key_field": stable_key_field,
-        "group_key_field": group_key_field,
-    }
     return create_dataset_version(
         db,
-        schemas.DatasetVersionCreate(
-            project_id=project_id,
-            dataset_id=dataset.id,
-            source_uri=f"hf://datasets/{registry.registry_dataset_id}",
-            source_revision=registry.exact_revision.lower(),
-            source_format=resolved_format,
-            data_schema=record_schema,
-            provenance=provenance,
-            license_info=registry.license_info,
-            artifact_package_id=package.id,
-            items=items,
-        ),
+        version_data.model_copy(update={"artifact_package_id": package.id}),
         actor,
     )

@@ -13,8 +13,14 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import ValidationError as PydanticValidationError
+
+from al_medlit.core.exceptions import ValidationError
+from al_medlit.corpus.schemas import TableSectionLocator
+
 SEGMENTER_NAME = "builtin"
 SEGMENTER_VERSION = "1.0.0"
+MAX_SECTION_KIND_LENGTH = 40
 
 _BLANK_LINES = re.compile(r"(?:\r?\n[ \t]*){2,}")
 _CLOSING_PUNCTUATION = frozenset('"\'\u2019\u201d)]}')
@@ -78,7 +84,30 @@ class SegmentedDocument:
     sentence_count: int
 
 
+def validate_clean_text(value: str, field_name: str = "text") -> str:
+    """Reject NUL bytes and lone UTF-16 surrogates with a 422 ValidationError."""
+    if "\x00" in value:
+        raise ValidationError(f"{field_name} must not contain NUL bytes")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            f"{field_name} must not contain lone UTF-16 surrogates"
+        ) from exc
+    return value
+
+
+def _validate_section_kind(value: str) -> str:
+    validate_clean_text(value, "section_kind")
+    if len(value) > MAX_SECTION_KIND_LENGTH:
+        raise ValidationError(
+            f"section_kind must be at most {MAX_SECTION_KIND_LENGTH} characters"
+        )
+    return value
+
+
 def text_sha256(text: str) -> str:
+    validate_clean_text(text, "text")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -214,12 +243,15 @@ def _valid_jats_blocks(
         if section_title is not None and not isinstance(section_title, str):
             return []
         section_kind = raw.get("section_kind")
-        if section_kind is not None and not isinstance(section_kind, str):
-            return []
+        if section_kind is not None:
+            if not isinstance(section_kind, str):
+                return []
+            _validate_section_kind(section_kind)
         trimmed_start, trimmed_end = _trim_span(text, start, end)
         if trimmed_start >= trimmed_end:
             return []
-        if not _sentence_spans_in_range(text, start, end):
+        sentence_spans = _sentence_spans_in_range(text, start, end)
+        if not sentence_spans:
             return []
         expected_hash = raw.get("text_hash")
         if expected_hash is not None and (
@@ -227,7 +259,7 @@ def _valid_jats_blocks(
             or expected_hash != text_sha256(text[start:end])
         ):
             return []
-        blocks.append(raw)
+        blocks.append({**raw, "_sentence_spans": sentence_spans})
         previous_end = end
     return blocks
 
@@ -246,6 +278,89 @@ def _plain_paragraph_specs(text: str) -> list[dict[str, Any]]:
     ]
 
 
+def _has_valid_table_section_locator(locator: dict[str, Any]) -> bool:
+    try:
+        TableSectionLocator.model_validate(locator)
+    except PydanticValidationError:
+        return False
+    return True
+
+
+def _valid_table_sections(
+    text: str,
+    source_metadata: dict[str, Any] | None,
+    *,
+    start_ordinal: int,
+) -> list[SegmentedSection]:
+    if not isinstance(source_metadata, dict):
+        return []
+    raw_tables = source_metadata.get("tables")
+    if not isinstance(raw_tables, list):
+        return []
+
+    table_sections: list[SegmentedSection] = []
+    for raw_table in raw_tables:
+        if not isinstance(raw_table, dict):
+            continue
+        table_id = raw_table.get("table_id")
+        if not isinstance(table_id, str) or not table_id.strip():
+            continue
+        headers = raw_table.get("headers", [])
+        rows = raw_table.get("rows", [])
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            continue
+        if any(not isinstance(row, list | dict) for row in rows):
+            continue
+        start = raw_table.get("start_offset", 0)
+        end = raw_table.get("end_offset", start)
+        if (
+            not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(end, int)
+            or isinstance(end, bool)
+            or start < 0
+            or end < start
+            or end > len(text)
+        ):
+            continue
+        raw_title = raw_table.get("title")
+        title = str(raw_title).strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        raw_path = raw_table.get("path")
+        if isinstance(raw_path, list) and all(isinstance(part, str) for part in raw_path):
+            path = tuple(part.strip() for part in raw_path if part.strip())
+        else:
+            path = (title,) if title else ()
+
+        base_locator = (
+            dict(raw_table["locator"]) if isinstance(raw_table.get("locator"), dict) else {}
+        )
+        locator: dict[str, Any] = {
+            **base_locator,
+            "table_id": table_id.strip(),
+            "headers": list(headers),
+            "rows": list(rows),
+        }
+        for optional_key in ("caption", "footnotes", "column_roles"):
+            if optional_key in raw_table and optional_key not in locator:
+                locator[optional_key] = raw_table[optional_key]
+        if not _has_valid_table_section_locator(locator):
+            continue
+
+        table_sections.append(
+            SegmentedSection(
+                ordinal=start_ordinal + len(table_sections),
+                title=title,
+                path=path,
+                kind="table",
+                start_offset=start,
+                end_offset=end,
+                locator=locator,
+                paragraphs=(),
+            )
+        )
+    return table_sections
+
+
 def segment_document(
     text: str,
     *,
@@ -257,6 +372,7 @@ def segment_document(
     locators. Invalid or absent metadata safely falls back to one unknown
     section, rather than inventing section headings from prose.
     """
+    validate_clean_text(text, "text")
     paragraph_specs = _valid_jats_blocks(text, source_metadata)
     is_jats = bool(paragraph_specs)
     if not paragraph_specs:
@@ -271,10 +387,22 @@ def segment_document(
             grouped_specs.append([spec])
             continue
         previous = grouped_specs[-1][-1]
+        prev_kind = previous.get("section_kind", "jats" if is_jats else "unknown")
+        curr_kind = spec.get("section_kind", "jats" if is_jats else "unknown")
+        prev_table_id = (
+            previous.get("locator", {}).get("table_id")
+            if isinstance(previous.get("locator"), dict)
+            else None
+        )
+        curr_table_id = (
+            spec.get("locator", {}).get("table_id")
+            if isinstance(spec.get("locator"), dict)
+            else None
+        )
         if (
             previous["_normalized_path"] == path
-            and previous.get("section_kind", "jats" if is_jats else "unknown")
-            == spec.get("section_kind", "jats" if is_jats else "unknown")
+            and prev_kind == curr_kind
+            and (curr_kind != "table" or prev_table_id == curr_table_id)
         ):
             grouped_specs[-1].append(spec)
         else:
@@ -283,19 +411,23 @@ def segment_document(
     # Empty documents still have a stable unknown section, which makes the API
     # shape predictable without fabricating any paragraph or sentence offsets.
     if not grouped_specs:
+        empty_sections = [
+            SegmentedSection(
+                ordinal=0,
+                title=None,
+                path=(),
+                kind="unknown",
+                start_offset=0,
+                end_offset=0,
+                locator={"format": "plain"},
+                paragraphs=(),
+            )
+        ]
+        empty_sections.extend(
+            _valid_table_sections(text, source_metadata, start_ordinal=len(empty_sections))
+        )
         return SegmentedDocument(
-            sections=(
-                SegmentedSection(
-                    ordinal=0,
-                    title=None,
-                    path=(),
-                    kind="unknown",
-                    start_offset=0,
-                    end_offset=0,
-                    locator={"format": "plain"},
-                    paragraphs=(),
-                ),
-            ),
+            sections=tuple(empty_sections),
             paragraph_count=0,
             sentence_count=0,
         )
@@ -308,9 +440,12 @@ def segment_document(
         for within_section_ordinal, spec in enumerate(specs):
             start = int(spec["start_offset"])
             end = int(spec["end_offset"])
+            sentence_spans = spec.get("_sentence_spans")
+            if sentence_spans is None:
+                sentence_spans = _sentence_spans_in_range(text, start, end)
             sentences: list[SegmentedSentence] = []
             for within_paragraph_ordinal, (sentence_start, sentence_end) in enumerate(
-                _sentence_spans_in_range(text, start, end)
+                sentence_spans
             ):
                 sentences.append(
                     SegmentedSentence(
@@ -318,7 +453,9 @@ def segment_document(
                         paragraph_ordinal=within_paragraph_ordinal,
                         start_offset=sentence_start,
                         end_offset=sentence_end,
-                        text_hash=text_sha256(text[sentence_start:sentence_end]),
+                        text_hash=hashlib.sha256(
+                            text[sentence_start:sentence_end].encode("utf-8")
+                        ).hexdigest(),
                     )
                 )
                 sentence_ordinal += 1
@@ -341,23 +478,41 @@ def segment_document(
         raw_title = first.get("section_title")
         title = str(raw_title).strip() if raw_title else (path[-1] if path else None)
         first_locator = first.get("locator")
+        resolved_kind = _validate_section_kind(
+            str(first.get("section_kind") or ("jats" if is_jats else "unknown"))
+        )
+        base_section_locator: dict[str, Any] = {
+            "format": "jats" if is_jats else "plain",
+            "first_block": dict(first_locator) if isinstance(first_locator, dict) else {},
+        }
+        candidate_locator = dict(base_section_locator)
+        if isinstance(first.get("section_locator"), dict):
+            candidate_locator.update(first["section_locator"])
+        elif resolved_kind == "table" and isinstance(first_locator, dict):
+            for table_key in ("table_id", "headers", "rows", "caption", "footnotes"):
+                if table_key in first_locator:
+                    candidate_locator[table_key] = first_locator[table_key]
+        if resolved_kind == "table" and not _has_valid_table_section_locator(candidate_locator):
+            resolved_kind = "jats" if is_jats else "unknown"
+            section_locator = base_section_locator
+        else:
+            section_locator = candidate_locator
         section_results.append(
             SegmentedSection(
                 ordinal=section_ordinal,
                 title=title or None,
                 path=path,
-                kind=str(first.get("section_kind") or ("jats" if is_jats else "unknown")),
+                kind=resolved_kind,
                 start_offset=paragraphs[0].start_offset,
                 end_offset=paragraphs[-1].end_offset,
-                locator={
-                    "format": "jats" if is_jats else "plain",
-                    "first_block": (
-                        dict(first_locator) if isinstance(first_locator, dict) else {}
-                    ),
-                },
+                locator=section_locator,
                 paragraphs=tuple(paragraphs),
             )
         )
+
+    section_results.extend(
+        _valid_table_sections(text, source_metadata, start_ordinal=len(section_results))
+    )
 
     return SegmentedDocument(
         sections=tuple(section_results),

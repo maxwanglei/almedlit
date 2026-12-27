@@ -19,6 +19,10 @@ from al_medlit.model_artifacts import service as artifact_service
 from al_medlit.model_artifacts.schemas import ArtifactPackageCreate
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas
+from al_medlit.workflow.acquisition.pool_governance import (
+    protected_pool_splits,
+    validate_pool_policy,
+)
 
 from .common import (
     _canonical_hash,
@@ -488,22 +492,39 @@ def list_label_set_versions(
                 task_version_id=label_set.task_version_id,
             )
         protected_keys = protected_by_task[None] | protected_by_task[label_set.task_version_id]
-        filtered_labels = {
-            key: value
-            for key, value in label_set.labels.items()
-            if key not in protected_keys
-        }
-        serialized = schemas.LabelSetVersionRead.model_validate(label_set)
         redacted.append(
-            serialized.model_copy(
-                update={
-                    "labels": filtered_labels,
-                    "label_count": len(filtered_labels),
-                    "content_hash": _canonical_hash(filtered_labels),
-                }
-            )
+            redact_label_set(db, dataset_version, label_set, protected_keys=protected_keys)
         )
     return redacted
+
+
+def redact_label_set(
+    db: Session,
+    dataset_version: models.DatasetVersion,
+    label_set: models.LabelSetVersion,
+    *,
+    protected_keys: set[str] | None = None,
+) -> schemas.LabelSetVersionRead:
+    """Serialize a label set without labels for protected holdout items."""
+    if protected_keys is None:
+        from .holdouts import protected_keys_for_dataset_version
+
+        protected_keys = protected_keys_for_dataset_version(
+            db, dataset_version
+        ) | protected_keys_for_dataset_version(
+            db, dataset_version, task_version_id=label_set.task_version_id
+        )
+    filtered_labels = {
+        key: value for key, value in label_set.labels.items() if key not in protected_keys
+    }
+    serialized = schemas.LabelSetVersionRead.model_validate(label_set)
+    return serialized.model_copy(
+        update={
+            "labels": filtered_labels,
+            "label_count": len(filtered_labels),
+            "content_hash": _canonical_hash(filtered_labels),
+        }
+    )
 
 
 def create_split_map(
@@ -541,8 +562,10 @@ def create_split_map(
             f"Split assignments must cover every dataset item: {', '.join(missing[:5])}"
         )
     protected = set(data.protected_splits)
-    if not protected.issubset({"pool", "train", "validation", "test"}):
+    supported_splits = {"pool", "train", "validation", "test", "working", "check", "reserve"}
+    if not protected.issubset(supported_splits):
         raise ValidationError("protected_splits contains an unsupported split")
+    normalized_pool_policy = validate_pool_policy(data.pool_policy)
 
     group_splits: dict[str, str] = {}
     for stable_key, split in data.assignments.items():
@@ -553,6 +576,11 @@ def create_split_map(
         if prior != split:
             raise ValidationError(f"Dataset group {item.group_key!r} cannot span multiple splits")
 
+    effective_protected = (
+        protected
+        | set(normalized_pool_policy.get("check_splits", []))
+        | set(normalized_pool_policy.get("reserve_splits", []))
+    )
     validate_source_split_assignments(
         db,
         dataset_version,
@@ -560,11 +588,18 @@ def create_split_map(
         data.assignments,
         task_version_id=task_version_id,
         prepared_only=True,
-        protected_splits=data.protected_splits,
+        protected_splits=effective_protected,
     )
+    dump = data.model_dump()
+    dump["pool_policy"] = normalized_pool_policy
+    hash_payload = data.model_dump(exclude={"project_id"})
+    if not normalized_pool_policy:
+        hash_payload.pop("pool_policy", None)
+    else:
+        hash_payload["pool_policy"] = normalized_pool_policy
     split_map = models.SplitMap(
-        **data.model_dump(),
-        content_hash=_canonical_hash(data.model_dump(exclude={"project_id"})),
+        **dump,
+        content_hash=_canonical_hash(hash_payload),
         created_by_user_id=actor.id,
     )
     db.add(split_map)
@@ -737,12 +772,13 @@ def create_training_dataset_version(
     split_map = _scoped(db, models.SplitMap, data.split_map_id, data.project_id, "Split map")
     if split_map.dataset_version_id != data.dataset_version_id:
         raise ValidationError("Split map must use the training dataset version")
+    effective_protected = protected_pool_splits(split_map)
     protected_assignments = {
         split
         for split in split_map.assignments.values()
-        if split in set(split_map.protected_splits)
+        if split in effective_protected
     }
-    if "test" not in set(split_map.protected_splits) or "test" not in protected_assignments:
+    if "test" not in effective_protected or "test" not in protected_assignments:
         raise ValidationError("Training datasets require a non-empty protected test split")
     validate_source_split_assignments(
         db,
@@ -750,7 +786,7 @@ def create_training_dataset_version(
         items,
         split_map.assignments,
         task_version_id=task_version.id,
-        protected_splits=split_map.protected_splits,
+        protected_splits=sorted(effective_protected),
     )
     label_sets = [
         _scoped(db, models.LabelSetVersion, item_id, data.project_id, "Label set version")
@@ -774,7 +810,7 @@ def create_training_dataset_version(
     assisted_keys = _assisted_training_keys(
         db, dataset_version, items, label_sets, normalized_composition,
     )
-    protected_splits = set(split_map.protected_splits)
+    protected_splits = protected_pool_splits(split_map)
     assisted_protected_keys = sorted(
         key for key in composed_labels
         if key in assisted_keys and split_map.assignments.get(key) in protected_splits

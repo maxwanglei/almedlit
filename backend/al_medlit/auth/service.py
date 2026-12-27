@@ -1,7 +1,9 @@
 import hashlib
 import secrets
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from typing import NamedTuple
 
 from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
@@ -21,7 +23,19 @@ LOGIN_THROTTLED_EVENT = "auth.login_throttled"
 MAX_AUDITED_USERNAME_LENGTH = 120
 
 
+def _is_valid_lookup_username(username: str) -> bool:
+    if "\x00" in username:
+        return False
+    try:
+        username.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def get_user_by_username(db: Session, username: str) -> User | None:
+    if not _is_valid_lookup_username(username):
+        return None
     return db.query(User).filter(User.username == username).first()
 
 
@@ -64,34 +78,83 @@ def _timing_equalizer_hash() -> str:
     return hash_password(secrets.token_urlsafe(32))
 
 
-def authenticate_user(db: Session, username: str, password: str) -> User | None:
-    user = get_user_by_username(db, username)
-    if user is None or not user.is_active:
+class _LoginAccount(NamedTuple):
+    """The account columns password verification reads, detached from a session."""
+
+    id: int
+    username: str
+    password_hash: str
+    is_active: bool
+    is_superuser: bool
+
+
+def _load_login_account(db: Session, username: str) -> _LoginAccount | None:
+    if not _is_valid_lookup_username(username):
+        return None
+    row = (
+        db.query(
+            User.id,
+            User.username,
+            User.password_hash,
+            User.is_active,
+            User.is_superuser,
+        )
+        .filter(User.username == username)
+        .first()
+    )
+    return _LoginAccount(*row) if row is not None else None
+
+
+def authenticate_user(
+    db: Session,
+    username: str,
+    password: str,
+    *,
+    extra_lock_user_ids: Iterable[int] = (),
+) -> User | None:
+    """Return the locked account when the password is right, or None.
+
+    This ends the caller's transaction, so call it before staging any change.
+    bcrypt is slow on purpose. A login that kept its connection while hashing
+    would let a few concurrent attempts drain the pool for every other request.
+    """
+
+    account = _load_login_account(db, username)
+    db.rollback()
+    if account is None or not account.is_active:
         # Burn an equivalent bcrypt round before giving up. Returning here
         # directly would make the unknown-account path measurably faster than a
         # wrong password, turning login into a username oracle.
         verify_password(password, _timing_equalizer_hash())
         return None
-    verified_hash = user.password_hash
-    valid, updated_hash = verify_password_and_update(password, verified_hash)
-    if not valid or user_has_forbidden_bootstrap_password(user):
+    valid, updated_hash = verify_password_and_update(password, account.password_hash)
+    if not valid or user_has_forbidden_bootstrap_password(account):
         return None
 
-    # Password reset and bootstrap password rotation use the same User-row lock.
-    # Acquire the lock only after verification passes so failed logins cannot
-    # hold User row locks during bcrypt, then refresh via populate_existing()
-    # and re-verify if the hash rotated concurrently so an old password can
-    # never succeed or overwrite a newer password with a legacy-hash upgrade.
-    locked_user = (
-        db.query(User)
-        .filter(User.id == user.id)
-        .populate_existing()
-        .with_for_update()
-        .first()
+    # Password reset, invite acceptance, and bootstrap password rotation share
+    # canonical ascending User.id lock ordering. Acquire the lock(s) only after
+    # verification passes so failed logins cannot hold User row locks during
+    # bcrypt, then refresh via populate_existing() and re-verify if the hash
+    # rotated concurrently so an old password can never succeed or overwrite a
+    # newer password with a legacy-hash upgrade.
+    lock_user_ids = sorted(
+        {account.id, *(uid for uid in extra_lock_user_ids if uid is not None)}
     )
+    locked_users = {
+        candidate.id: candidate
+        for candidate in (
+            db.query(User)
+            .filter(User.id.in_(lock_user_ids))
+            .order_by(User.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+    }
+    locked_user = locked_users.get(account.id)
     if locked_user is None or not locked_user.is_active:
         return None
-    if locked_user.password_hash != verified_hash:
+    if locked_user.password_hash != account.password_hash:
         valid, updated_hash = verify_password_and_update(
             password, locked_user.password_hash
         )
@@ -116,13 +179,15 @@ def _username_fingerprint(username: str) -> str:
     log in the clear, so unresolvable attempts are recorded only as a digest.
     """
 
-    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(username.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
 
 
 def _lock_login_identity(db: Session, username: str) -> None:
     # Unknown accounts have no User row to serialize failure accounting.
     if db.get_bind().dialect.name == "postgresql":
-        digest = hashlib.sha256(f"al-medlit:login:{username}".encode()).digest()
+        digest = hashlib.sha256(
+            f"al-medlit:login:{username}".encode("utf-8", errors="surrogatepass")
+        ).digest()
         identity_key = int.from_bytes(digest[:8], "big", signed=True)
         db.execute(
             text("SELECT pg_advisory_xact_lock(:identity_key)"),
@@ -130,16 +195,14 @@ def _lock_login_identity(db: Session, username: str) -> None:
         )
 
 
-def _recent_login_failure_count(db: Session, username: str) -> int:
+def _failure_streak_start(db: Session, fingerprint: str) -> datetime:
     # Imported lazily: the administration package imports this module, so a
     # module-level import would close a cycle.
     from al_medlit.administration.models import AdminAuditEvent
 
-    fingerprint = _username_fingerprint(username.strip())
     cutoff = datetime.now(UTC) - timedelta(
         minutes=settings.login_failure_window_minutes
     )
-    window_start = cutoff
     # A successful login is the owner demonstrating control of the account, so
     # it retires the failures that preceded it. The audit table is append-only,
     # which makes "count since the last success" the only way to clear a streak.
@@ -152,18 +215,31 @@ def _recent_login_failure_count(db: Session, username: str) -> int:
         )
         .scalar()
     )
-    if last_success is not None:
-        window_start = max(window_start, _aware(last_success))
+    return cutoff if last_success is None else max(cutoff, _aware(last_success))
+
+
+def _count_login_events_in_streak(db: Session, username: str, event_type: str) -> int:
+    from al_medlit.administration.models import AdminAuditEvent
+
+    fingerprint = _username_fingerprint(username.strip())
     return (
         db.query(func.count(AdminAuditEvent.id))
         .filter(
-            AdminAuditEvent.event_type == LOGIN_FAILED_EVENT,
+            AdminAuditEvent.event_type == event_type,
             AdminAuditEvent.subject_fingerprint == fingerprint,
-            AdminAuditEvent.created_at > window_start,
+            AdminAuditEvent.created_at > _failure_streak_start(db, fingerprint),
         )
         .scalar()
         or 0
     )
+
+
+def _recent_login_failure_count(db: Session, username: str) -> int:
+    return _count_login_events_in_streak(db, username, LOGIN_FAILED_EVENT)
+
+
+def _throttling_already_audited(db: Session, username: str) -> bool:
+    return _count_login_events_in_streak(db, username, LOGIN_THROTTLED_EVENT) > 0
 
 
 def _assert_failed_login_not_throttled(db: Session, username: str) -> None:
@@ -255,7 +331,13 @@ def record_login_success(db: Session, user: User) -> None:
     )
 
 
-def authenticate_login(db: Session, username: str, password: str) -> User:
+def authenticate_login(
+    db: Session,
+    username: str,
+    password: str,
+    *,
+    extra_lock_user_ids: Iterable[int] = (),
+) -> User:
     """Apply password-login controls before any other request mutations.
 
     Rejected credentials commit their failure audit before raising. Successful
@@ -264,13 +346,27 @@ def authenticate_login(db: Session, username: str, password: str) -> User:
     """
 
     username = username.strip()
+    extra_lock_ids = tuple(extra_lock_user_ids)
+    if extra_lock_ids:
+        user = authenticate_user(
+            db,
+            username,
+            password,
+            extra_lock_user_ids=extra_lock_ids,
+        )
+    else:
+        user = authenticate_user(db, username, password)
+    # Taken only after bcrypt, so attempts on one name queue for the few audit
+    # queries below and not for each other's password hashing.
     _lock_login_identity(db, username)
-    user = authenticate_user(db, username, password)
     if user is None:
         try:
             _assert_failed_login_not_throttled(db, username)
         except RateLimitedError:
-            record_login_throttled(db, username)
+            # One row marks the throttled streak. A row per attempt would let
+            # an unauthenticated caller grow the append-only log without bound.
+            if not _throttling_already_audited(db, username):
+                record_login_throttled(db, username)
             db.commit()
             raise
         record_login_failure(db, username)
@@ -300,7 +396,7 @@ def _hash_matches_forbidden_bootstrap_password(password_hash: str) -> bool:
     )
 
 
-def user_has_forbidden_bootstrap_password(user: User) -> bool:
+def user_has_forbidden_bootstrap_password(user: User | _LoginAccount) -> bool:
     # Every authenticated request reaches this check, so the cheap identity
     # guards run before the deliberately expensive password comparison.
     if user.username != settings.bootstrap_admin_username.strip():

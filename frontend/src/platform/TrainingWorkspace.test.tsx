@@ -1573,3 +1573,178 @@ it("keeps run detail stable across projects identity changes and finishes cancel
   expect(screen.getByText("Cancelled")).toBeTruthy();
   expect(screen.queryByText("Running")).toBeNull();
 });
+
+it("keeps a cancel error visible across background polling in run details", async () => {
+  vi.useFakeTimers();
+  try {
+    mocks.findWorkspaceTrainingRun.mockResolvedValue({
+      ...workspaceRun(151, 7, "Baseline"),
+      status: "running",
+    });
+    mocks.cancelTrainingRun.mockRejectedValueOnce(new Error("Cancel rejected by worker"));
+    render(<TrainingWorkspace {...baseProps} view="run-detail" runId={151} />);
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    fireEvent.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel run" }),
+    );
+    await act(async () => undefined);
+    expect(
+      screen.getAllByRole("alert").some((node) => node.textContent?.includes("Cancel rejected by worker")),
+    ).toBe(true);
+
+    const callsBeforePoll = mocks.findWorkspaceTrainingRun.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(mocks.findWorkspaceTrainingRun.mock.calls.length).toBeGreaterThan(callsBeforePoll);
+    expect(
+      screen.getAllByRole("alert").some((node) => node.textContent?.includes("Cancel rejected by worker")),
+    ).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("offers a Retry button in Training Data when loading contexts fails", async () => {
+  const user = userEvent.setup();
+  mocks.listWorkspaceTrainingContexts
+    .mockRejectedValueOnce(new Error("Contexts unavailable"))
+    .mockResolvedValueOnce({ items: [trainingContext(project)], next_cursor: null });
+  mocks.loadPlatformProject.mockResolvedValue(trainingProjectData(7, "Recovered training data"));
+
+  render(<TrainingWorkspace {...baseProps} view="data" initialProjectId={7} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("Contexts unavailable");
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Recovered training data")).toBeTruthy();
+});
+
+it("offers a Retry button in Training Data when loading project data fails", async () => {
+  const user = userEvent.setup();
+  mocks.listWorkspaceTrainingContexts.mockResolvedValue({
+    items: [trainingContext(project)],
+    next_cursor: null,
+  });
+  mocks.loadPlatformProject
+    .mockRejectedValueOnce(new Error("Project data offline"))
+    .mockRejectedValueOnce(new Error("Project data offline"))
+    .mockResolvedValue(trainingProjectData(7, "Recovered project dataset"));
+
+  render(<TrainingWorkspace {...baseProps} view="data" initialProjectId={7} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("Project data offline");
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Recovered project dataset")).toBeTruthy();
+});
+
+it("offers a Retry button in New Training and Training Runtimes when loading fails", async () => {
+  const user = userEvent.setup();
+  mocks.listWorkspaceTrainingContexts
+    .mockRejectedValueOnce(new Error("New contexts offline"))
+    .mockResolvedValueOnce({
+      items: [{
+        ...trainingContext(project),
+        training_only: false,
+        effective_modules: ["data", "annotate", "train", "models", "activity"],
+      }],
+      next_cursor: null,
+    });
+
+  const mounted = render(<TrainingWorkspace {...baseProps} view="new" />);
+  expect((await screen.findByRole("alert")).textContent).toContain("New contexts offline");
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("option", { name: /Evidence classification/ })).toBeTruthy();
+  mounted.unmount();
+
+  const runtimeData = trainingProjectData(7, "Ready data");
+  runtimeData.environments = [{
+    id: 501,
+    project_id: 7,
+    name: "Recovered CPU",
+    environment_class: "classical-cpu",
+    image_digest: `sha256:${"a".repeat(64)}`,
+    package_manifest: {},
+    hardware_constraints: {},
+    status: "available",
+    verification_report: {},
+    verified_at: "2026-07-28T12:00:00Z",
+  }];
+  mocks.listWorkspaceTrainingContexts.mockResolvedValue({
+    items: [trainingContext(project)],
+    next_cursor: null,
+  });
+  mocks.loadPlatformProject
+    .mockRejectedValueOnce(new Error("Runtimes unavailable"))
+    .mockResolvedValueOnce(runtimeData);
+
+  render(<TrainingWorkspace {...baseProps} view="runtimes" initialProjectId={7} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("Runtimes unavailable");
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Recovered CPU")).toBeTruthy();
+});
+
+it("keeps the dataset builder closed after Cancel and on explicit tab URLs even when initialDatasetId is set", async () => {
+  const user = userEvent.setup();
+  mocks.listWorkspaceTrainingContexts.mockResolvedValue({
+    items: [trainingContext(project)],
+    next_cursor: null,
+  });
+  const data = trainingProjectData(7, "Existing training data");
+  data.datasets = [{ id: 11, project_id: 7, name: "Corpus", description: null, source_type: "upload" }];
+  data.datasetVersions = [{
+    id: 12,
+    project_id: 7,
+    dataset_id: 11,
+    version_number: 1,
+    item_count: 5,
+    source_uri: null,
+    source_revision: "1",
+    source_format: "json",
+    data_schema: { properties: { label: { type: "string" } } },
+    provenance: {},
+    license_info: {},
+    content_hash: "hash",
+    artifact_package_id: null,
+  }];
+  mocks.loadPlatformProject.mockResolvedValue(data);
+
+  // Explicit tab= without flow=prepare keeps builder closed even if initialDatasetId is passed.
+  const first = render(
+    <TrainingWorkspace
+      {...baseProps}
+      view="data"
+      initialProjectId={7}
+      initialDatasetId={11}
+      search="?projectId=7&tab=training"
+    />,
+  );
+  expect(await screen.findByText("Existing training data")).toBeTruthy();
+  expect(screen.queryByLabelText("Training dataset name")).toBeNull();
+  first.unmount();
+
+  // Opening with flow=prepare + initialDatasetId and clicking Cancel closes the builder and keeps it closed.
+  const second = render(
+    <TrainingWorkspace
+      {...baseProps}
+      view="data"
+      initialProjectId={7}
+      initialDatasetId={11}
+      search="?projectId=7&datasetId=11&flow=prepare"
+    />,
+  );
+  await screen.findByLabelText("Training dataset name");
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(baseProps.onNavigate).toHaveBeenLastCalledWith("/training/data?projectId=7&tab=training");
+  expect(screen.queryByLabelText("Training dataset name")).toBeNull();
+
+  second.rerender(
+    <TrainingWorkspace
+      {...baseProps}
+      view="data"
+      initialProjectId={7}
+      initialDatasetId={11}
+      search="?projectId=7&tab=training"
+    />,
+  );
+  expect(screen.queryByLabelText("Training dataset name")).toBeNull();
+  expect(screen.getByText("Existing training data")).toBeTruthy();
+});

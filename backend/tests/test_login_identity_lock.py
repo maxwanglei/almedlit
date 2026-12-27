@@ -1,4 +1,4 @@
-"""The login identity lock precedes user lookup and remains transaction scoped."""
+"""The login identity lock covers failure accounting, never password hashing."""
 
 import hashlib
 from types import SimpleNamespace
@@ -10,7 +10,7 @@ from al_medlit.core.exceptions import UnauthorizedError
 
 
 @pytest.mark.parametrize("account", ["known_valid", "known_invalid", "unknown"])
-def test_postgres_login_locks_normalized_identity_before_verifying(monkeypatch, account):
+def test_postgres_login_locks_normalized_identity_after_verifying(monkeypatch, account):
     events = []
 
     class Session:
@@ -42,20 +42,23 @@ def test_postgres_login_locks_normalized_identity_before_verifying(monkeypatch, 
     else:
         with pytest.raises(UnauthorizedError):
             service.authenticate_login(Session(), "  Alice  ", "password")
-    assert events[0][0] == "sql", events
-    assert "pg_advisory_xact_lock" in events[0][1]
+    assert events[0] == ("verify", "Alice")
+    assert events[1][0] == "sql", events
+    assert "pg_advisory_xact_lock" in events[1][1]
     key = int.from_bytes(hashlib.sha256(b"al-medlit:login:Alice").digest()[:8], "big", signed=True)
-    assert events[0][2] == {"identity_key": key}
-    assert events[1] == ("verify", "Alice")
+    assert events[1][2] == {"identity_key": key}
     assert [event[0] for event in events] == [
-        "sql",
         "verify",
+        "sql",
         "audit",
         "flush" if account == "known_valid" else "commit",
     ]
 
 
-def test_postgres_login_audits_throttled_attempt_and_commits_before_raising(monkeypatch):
+@pytest.mark.parametrize("already_audited", [False, True])
+def test_postgres_login_audits_throttled_streak_once_and_commits_before_raising(
+    monkeypatch, already_audited
+):
     from al_medlit.core.config import settings
 
     events = []
@@ -79,6 +82,7 @@ def test_postgres_login_audits_throttled_attempt_and_commits_before_raising(monk
     monkeypatch.setattr(settings, "login_failure_threshold", 2)
     monkeypatch.setattr(service, "authenticate_user", lambda *_a: None)
     monkeypatch.setattr(service, "_recent_login_failure_count", lambda *_a: 2)
+    monkeypatch.setattr(service, "_throttling_already_audited", lambda *_a: already_audited)
     monkeypatch.setattr(
         service,
         "record_login_throttled",
@@ -88,8 +92,9 @@ def test_postgres_login_audits_throttled_attempt_and_commits_before_raising(monk
     with pytest.raises(service.RateLimitedError):
         service.authenticate_login(Session(), "  Alice  ", "wrong-password")
 
-    assert [event[0] for event in events] == ["sql", "throttled_audit", "commit"]
-    assert events[1] == ("throttled_audit", "Alice")
+    audits = [] if already_audited else [("throttled_audit", "Alice")]
+    assert events[0][0] == "sql"
+    assert events[1:] == [*audits, ("commit",)]
 
 
 @pytest.mark.parametrize(
@@ -145,6 +150,43 @@ def test_authenticate_user_does_not_lock_user_row_on_failed_auth(db, monkeypatch
 
     assert service.authenticate_user(db, username, password) is None
     assert lock_calls == 0
+
+
+@pytest.mark.parametrize("account", ["valid", "wrong_password", "inactive", "unknown"])
+def test_password_hashing_holds_no_database_transaction(db, monkeypatch, account):
+    from al_medlit.auth.models import User
+    from al_medlit.auth.security import hash_password
+
+    db.add(
+        User(
+            username="hashing-target",
+            password_hash=hash_password("correct-password"),
+            display_name="Hashing Target",
+            is_active=account != "inactive",
+        )
+    )
+    db.commit()
+    in_transaction = []
+
+    def observed(verify):
+        def wrapper(*args):
+            in_transaction.append(db.in_transaction())
+            return verify(*args)
+
+        return wrapper
+
+    for name in ("verify_password", "verify_password_and_update"):
+        monkeypatch.setattr(service, name, observed(getattr(service, name)))
+    username = "missing-target" if account == "unknown" else "hashing-target"
+    password = "wrong-password" if account == "wrong_password" else "correct-password"
+
+    if account == "valid":
+        assert service.authenticate_login(db, username, password).username == username
+    else:
+        with pytest.raises(UnauthorizedError):
+            service.authenticate_login(db, username, password)
+
+    assert in_transaction == [False]
 
 
 def test_authenticate_user_catches_concurrent_password_rotation_before_hash_upgrade(

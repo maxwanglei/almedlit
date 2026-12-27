@@ -318,3 +318,119 @@ it("rejects saved entity offsets that split a UTF-16 surrogate pair", async () =
   await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/surrogate|boundary|saved entity/i));
   expect(screen.queryByText("Shared paper editor")).toBeNull();
 });
+
+describe("closed and non-open paper rounds (Phase 6)", () => {
+  it("selects only the closed primary round without open siblings and excludes closed siblings for open primary", () => {
+    const openClass = fixture().context;
+    const openNer = fixture(true).context;
+    const closedClass: RoundWorkContext = {
+      ...openClass,
+      round: { ...openClass.round, status: "closed", closed_at: "2026-12-27T00:00:00Z" },
+    };
+    const closedNer: RoundWorkContext = {
+      ...openNer,
+      round: { ...openNer.round, status: "closed", closed_at: "2026-12-27T00:00:00Z" },
+    };
+    const cancelledClass: RoundWorkContext = {
+      ...openClass,
+      round: { ...openClass.round, status: "cancelled" },
+    };
+    const closedAssisted: RoundWorkContext = {
+      ...closedClass,
+      round: { ...closedClass.round, assistance_policy: "immediate_suggestions" },
+    };
+
+    expect(selectPaperRoundContexts(closedClass, [closedClass, openNer]).map((item) => item.round.id)).toEqual([101]);
+    expect(selectPaperRoundContexts(openClass, [openClass, closedNer]).map((item) => item.round.id)).toEqual([101]);
+    expect(selectPaperRoundContexts(cancelledClass, [cancelledClass, openNer])).toEqual([]);
+    expect(selectPaperRoundContexts(closedAssisted, [closedAssisted])).toEqual([]);
+  });
+
+  it("projects non-open round assignments as submitted/completed/withdrawn and rejects mutations", async () => {
+    const closed = fixture();
+    closed.context = {
+      ...closed.context,
+      round: { ...closed.context.round, status: "closed", closed_at: "2026-12-27T00:00:00Z" },
+    };
+    closed.work.decisions = [
+      { id: 10, project_id: 9, round_item_id: 1010, output: "Relevant", supersedes_decision_id: null, decision_kind: "annotation", is_initial_checkpoint: false, rationale: null, annotator_user_id: 5, content_hash: "d10" },
+      { id: 11, project_id: 9, round_item_id: 1011, output: "Not relevant", supersedes_decision_id: null, decision_kind: "annotation", is_initial_checkpoint: false, rationale: null, annotator_user_id: 5, content_hash: "d11" },
+    ];
+    closed.work.submissions = [
+      { id: 50, project_id: 9, annotation_round_id: 101, decision_ids: [10], annotator_user_id: 5, sequence: 1, content_hash: "s50", submitted_at: "2026-12-26T00:00:00Z" },
+    ];
+
+    const closedSubject = harness([closed]);
+    expect(
+      closedSubject.projection().assignments.map((assignment) => [assignment.id, assignment.status]),
+    ).toEqual([
+      [1010, "submitted"],
+      [1011, "completed"],
+    ]);
+
+    await expect(closedSubject.api.setDocumentLabel(31, "Not relevant")).rejects.toThrow(/closed/i);
+    await expect(closedSubject.api.setDocumentLabel(31, "Relevant")).rejects.toThrow(/closed/i);
+    await expect(closedSubject.api.createSubmission(9, 32, { assignment_id: 1011 })).rejects.toThrow(/closed/i);
+    await expect(closedSubject.api.reopenPersonalTaskAssignment(9, 1010)).rejects.toThrow(/closed/i);
+    expect(addRoundDecision).not.toHaveBeenCalled();
+    expect(submitRoundDecisions).not.toHaveBeenCalled();
+
+    const cancelled = fixture();
+    cancelled.context = {
+      ...cancelled.context,
+      round: { ...cancelled.context.round, status: "cancelled" },
+    };
+    const cancelledSubject = harness([cancelled]);
+    expect(
+      cancelledSubject.projection().assignments.map((assignment) => [assignment.id, assignment.status]),
+    ).toEqual([
+      [1010, "withdrawn"],
+      [1011, "withdrawn"],
+    ]);
+  });
+
+  it("renders a closed blind paper round read-only and falls back to RoundWorkbench for closed non-blind rounds", async () => {
+    const closedBlind = fixture();
+    closedBlind.context = {
+      ...closedBlind.context,
+      round: { ...closedBlind.context.round, status: "closed", closed_at: "2026-12-27T00:00:00Z" },
+    };
+    const openSibling = fixture(true);
+    vi.mocked(loadRoundWork).mockResolvedValue(closedBlind.work);
+
+    const { unmount } = render(
+      <PaperRoundWorkspace
+        context={closedBlind.context}
+        contexts={[closedBlind.context, openSibling.context]}
+        currentUserId={5}
+        annotatorId="researcher"
+        onClose={vi.fn()}
+        onOpenProjectTasks={vi.fn()}
+      />,
+    );
+    await screen.findByText("Shared paper editor");
+    expect(loadRoundWork).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+    unmount();
+
+    const closedAssisted: RoundWorkContext = {
+      ...closedBlind.context,
+      round: {
+        ...closedBlind.context.round,
+        assistance_policy: "immediate_suggestions",
+      },
+    };
+    render(
+      <PaperRoundWorkspace
+        context={closedAssisted}
+        contexts={[closedAssisted]}
+        currentUserId={5}
+        annotatorId="researcher"
+        onClose={vi.fn()}
+        onOpenProjectTasks={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("Generic annotation editor")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

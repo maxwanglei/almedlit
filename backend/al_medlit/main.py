@@ -2,8 +2,11 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from al_medlit.administration.router import (
@@ -39,6 +42,7 @@ from al_medlit.training.maintenance import (
     run_eager_scheduled_maintenance,
     run_training_reconciliation_loop,
 )
+from al_medlit.workflow.acquisition import load_external_acquisition_plugins
 from al_medlit.workflow.router import router as workflow_router
 from al_medlit.workspace import router as workspace_routes
 
@@ -49,6 +53,7 @@ API_PREFIX = "/api"
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings.validate_runtime_secrets()
     register_event_handlers()
+    load_external_acquisition_plugins()
     maintenance_tasks = (
         [
             asyncio.create_task(run_reclaim_loop()),
@@ -66,6 +71,29 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await asyncio.gather(*maintenance_tasks, return_exceptions=True)
 
 
+def _sanitize_for_utf8_json(value: Any) -> Any:
+    """Escape lone UTF-16 surrogates so 422 validation payloads always encode as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            return "".join(
+                f"\\u{ord(ch):04x}" if 0xD800 <= ord(ch) <= 0xDFFF else ch
+                for ch in value
+            )
+    if isinstance(value, list):
+        return [_sanitize_for_utf8_json(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_for_utf8_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _sanitize_for_utf8_json(k): _sanitize_for_utf8_json(v)
+            for k, v in value.items()
+        }
+    return value
+
+
 def create_app() -> FastAPI:
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(item, ActionTokenAccessFilter) for item in access_logger.filters):
@@ -80,6 +108,15 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         dependencies=[Depends(enforce_authentication)],
     )
+
+    @application.exception_handler(RequestValidationError)
+    async def _handle_request_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_for_utf8_json(jsonable_encoder(exc.errors()))},
+        )
 
     @application.exception_handler(APIError)
     async def _handle_api_error(_request: Request, exc: APIError) -> JSONResponse:

@@ -166,6 +166,16 @@ def test_compose_requires_jwt_secret_for_backend_python_services():
         )
 
 
+def test_control_plane_celery_services_are_bounded_and_preflighted():
+    services = yaml.safe_load((ROOT_DIR / "infra/docker-compose.yml").read_text())["services"]
+
+    worker = services["worker-control"]["command"].split()
+    assert worker[:4] == ["python", "-m", "scripts.start_celery", "worker"]
+    assert "--concurrency=${AL_MEDLIT_CONTROL_WORKER_CONCURRENCY:-2}" in worker
+    scheduler = services["scheduler"]["command"].split()
+    assert scheduler[:4] == ["python", "-m", "scripts.start_celery", "beat"]
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Compose CLI is unavailable")
 @pytest.mark.parametrize("threshold", ["0", "3"])
 def test_compose_passes_configured_login_backoff_to_backend(threshold):
@@ -478,3 +488,49 @@ def test_celery_config_sets_visibility_timeout_above_max_runtime_and_prefetch_on
         settings.training_max_runtime_seconds + 3600
     )
     assert celery_app.conf.worker_prefetch_multiplier == 1
+
+
+def test_compose_and_env_example_pass_through_ssh_and_error_learning_settings():
+    compose_data = yaml.safe_load(
+        (ROOT_DIR / "infra" / "docker-compose.yml").read_text()
+    )
+    services = compose_data["services"]
+    expected_services = (
+        "backend",
+        "worker-control",
+        "worker-classical",
+        "worker-torch",
+        "worker-transformer",
+        "worker-peft",
+        "worker-qlora",
+        "scheduler",
+    )
+    python_services = tuple(
+        name
+        for name, cfg in services.items()
+        if isinstance(cfg.get("build"), dict)
+        and cfg["build"].get("dockerfile")
+        in {"infra/docker/backend.Dockerfile", "infra/docker/worker.Dockerfile"}
+    )
+    assert set(python_services) == set(expected_services)
+
+    expected_env = {
+        "AL_MEDLIT_SSH_CONFIG_ROOT": "${AL_MEDLIT_SSH_CONFIG_ROOT:-}",
+        "AL_MEDLIT_ERROR_PATTERN_MIN_EXAMPLES": (
+            "${AL_MEDLIT_ERROR_PATTERN_MIN_EXAMPLES:-3}"
+        ),
+        "AL_MEDLIT_CONFIDENT_DISAGREEMENT_THRESHOLD": (
+            "${AL_MEDLIT_CONFIDENT_DISAGREEMENT_THRESHOLD:-0.85}"
+        ),
+    }
+    for service_name in expected_services:
+        env = services[service_name]["environment"]
+        for key, expected_value in expected_env.items():
+            assert env.get(key) == expected_value, (
+                f"Service '{service_name}' missing or mismatched {key}: {env.get(key)!r}"
+            )
+
+    example = (ROOT_DIR / ".env.example").read_text()
+    assert "AL_MEDLIT_SSH_CONFIG_ROOT=" in example
+    assert "AL_MEDLIT_ERROR_PATTERN_MIN_EXAMPLES=3" in example
+    assert "AL_MEDLIT_CONFIDENT_DISAGREEMENT_THRESHOLD=0.85" in example

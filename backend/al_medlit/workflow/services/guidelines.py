@@ -8,15 +8,19 @@ from sqlalchemy.orm import Session
 from al_medlit.auth.models import User
 from al_medlit.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     NotFoundError,
     ValidationError,
 )
 from al_medlit.workflow import models, schemas
 
 from .common import (
+    _actor_has_role,
     _canonical_hash,
+    _chunked,
     _commit,
     _next_version,
+    _persist,
     _project,
     _scoped,
     _task_output_hash,
@@ -74,8 +78,72 @@ def create_guideline(db: Session, data: schemas.GuidelineCreate, actor: User) ->
     return guideline
 
 
-def list_guidelines(db: Session, project_id: int) -> list[models.Guideline]:
+def _accessible_pinned_guideline_revision_ids(
+    db: Session,
+    project_id: int,
+    actor: User,
+) -> list[int]:
+    rows = (
+        db.query(
+            models.AnnotationRound.guideline_revision_id,
+            models.AnnotationRound.open_to_all_annotators,
+            models.AnnotationRound.annotator_user_ids,
+        )
+        .filter(
+            models.AnnotationRound.project_id == project_id,
+            models.AnnotationRound.status.in_(("open", "closed")),
+            models.AnnotationRound.guideline_revision_id.is_not(None),
+        )
+        .all()
+    )
+    return sorted({
+        revision_id
+        for revision_id, open_to_all, annotator_user_ids in rows
+        if revision_id is not None
+        and (open_to_all or actor.id in (annotator_user_ids or []))
+    })
+
+
+def list_guidelines(
+    db: Session,
+    project_id: int,
+    *,
+    actor: User | None = None,
+) -> list[models.Guideline]:
     _project(db, project_id)
+    if actor is not None and not _actor_has_role(
+        db,
+        project_id=project_id,
+        actor=actor,
+        minimum_role="manager",
+    ):
+        revision_ids = _accessible_pinned_guideline_revision_ids(db, project_id, actor)
+        if not revision_ids:
+            raise ForbiddenError("Insufficient workspace role")
+        guideline_ids: set[int] = set()
+        for batch in _chunked(revision_ids):
+            guideline_ids.update(
+                guideline_id
+                for (guideline_id,) in db.query(models.GuidelineRevision.guideline_id)
+                .filter(
+                    models.GuidelineRevision.project_id == project_id,
+                    models.GuidelineRevision.id.in_(batch),
+                )
+                .all()
+            )
+        if not guideline_ids:
+            raise ForbiddenError("Insufficient workspace role")
+        guidelines: list[models.Guideline] = []
+        for batch in _chunked(sorted(guideline_ids)):
+            guidelines.extend(
+                db.query(models.Guideline)
+                .filter(
+                    models.Guideline.project_id == project_id,
+                    models.Guideline.id.in_(batch),
+                )
+                .all()
+            )
+        return sorted(guidelines, key=lambda item: (item.name, item.id))
     return (
         db.query(models.Guideline)
         .filter(models.Guideline.project_id == project_id)
@@ -129,7 +197,7 @@ def create_guideline_revision(
         created_by_user_id=actor.id,
     )
     db.add(revision)
-    db.flush()
+    _persist(db, "This exact guideline revision already exists", commit=False)
     for proposal in proposals:
         proposal.resulting_revision_id = revision.id
     _commit(db, "This exact guideline revision already exists")
@@ -138,8 +206,36 @@ def create_guideline_revision(
 
 
 def list_guideline_revisions(
-    db: Session, project_id: int, guideline_id: int
+    db: Session,
+    project_id: int,
+    guideline_id: int,
+    *,
+    actor: User | None = None,
 ) -> list[models.GuidelineRevision]:
+    if actor is not None and not _actor_has_role(
+        db,
+        project_id=project_id,
+        actor=actor,
+        minimum_role="manager",
+    ):
+        _project(db, project_id)
+        revision_ids = _accessible_pinned_guideline_revision_ids(db, project_id, actor)
+        if not revision_ids:
+            raise ForbiddenError("Insufficient workspace role")
+        revisions: list[models.GuidelineRevision] = []
+        for batch in _chunked(revision_ids):
+            revisions.extend(
+                db.query(models.GuidelineRevision)
+                .filter(
+                    models.GuidelineRevision.project_id == project_id,
+                    models.GuidelineRevision.guideline_id == guideline_id,
+                    models.GuidelineRevision.id.in_(batch),
+                )
+                .all()
+            )
+        if not revisions:
+            raise ForbiddenError("Insufficient workspace role")
+        return sorted(revisions, key=lambda item: (item.version_number, item.id))
     _scoped(db, models.Guideline, guideline_id, project_id, "Guideline")
     return (
         db.query(models.GuidelineRevision)

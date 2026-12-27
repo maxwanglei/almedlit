@@ -14,6 +14,8 @@ HOST_KEYS = (
     "AL_MEDLIT_JWT_SECRET",
     "AL_MEDLIT_AUTH_COOKIE_SECURE",
     "AL_MEDLIT_STORAGE_SECRET_KEY",
+    "POSTGRES_PORT",
+    "AL_MEDLIT_STORAGE_ENDPOINT",
 )
 
 
@@ -91,6 +93,37 @@ def test_host_laptop_without_config_gets_local_jwt_default(tmp_path):
     environment = _host_environment(tmp_path, "")
     assert environment["AL_MEDLIT_JWT_SECRET"]
     assert len(environment["AL_MEDLIT_JWT_SECRET"].encode()) >= 32
+    assert environment["POSTGRES_PORT"] == "5432"
+    assert environment["AL_MEDLIT_STORAGE_ENDPOINT"] == "localhost:9000"
+
+
+def test_host_laptop_treats_blank_dotenv_entries_as_unset(tmp_path):
+    environment = _host_environment(
+        tmp_path,
+        "AL_MEDLIT_JWT_SECRET=\nPOSTGRES_USER=\nAL_MEDLIT_POSTGRES_HOST_PORT=\n",
+    )
+    assert len(environment["AL_MEDLIT_JWT_SECRET"].encode()) >= 32
+    assert environment["POSTGRES_USER"] == "al_medlit"
+    assert environment["POSTGRES_PORT"] == "5432"
+
+
+def test_host_commands_use_the_published_datastore_ports(tmp_path):
+    environment = _host_environment(
+        tmp_path,
+        "AL_MEDLIT_POSTGRES_HOST_PORT=15432\nAL_MEDLIT_MINIO_HOST_PORT=19000\n",
+    )
+    assert environment["POSTGRES_PORT"] == "15432"
+    assert environment["AL_MEDLIT_STORAGE_ENDPOINT"] == "localhost:19000"
+
+
+def test_explicit_host_endpoints_win_over_published_ports(tmp_path):
+    environment = _host_environment(
+        tmp_path,
+        "AL_MEDLIT_POSTGRES_HOST_PORT=15432\nPOSTGRES_PORT=6432\n"
+        "AL_MEDLIT_MINIO_HOST_PORT=19000\nAL_MEDLIT_STORAGE_ENDPOINT=storage.test:9443\n",
+    )
+    assert environment["POSTGRES_PORT"] == "6432"
+    assert environment["AL_MEDLIT_STORAGE_ENDPOINT"] == "storage.test:9443"
 
 
 @pytest.mark.parametrize(

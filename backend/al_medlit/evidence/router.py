@@ -28,8 +28,14 @@ from al_medlit.evidence.schemas import (
 from al_medlit.guideline import service as guideline_service
 from al_medlit.project import service as project_service
 from al_medlit.project.models import ProjectTask, TaskAssignment
+from al_medlit.workspace.capability_dependencies import require_capability
+from al_medlit.workspace.models import WorkspaceMember
 
-router = APIRouter(prefix="/projects", tags=["evidence-blocks"])
+router = APIRouter(
+    prefix="/projects",
+    tags=["evidence-blocks"],
+    dependencies=[Depends(require_capability("annotation"))],
+)
 
 
 @router.get(
@@ -173,7 +179,7 @@ def _authorize_review_scope(
     structure_version_id: int,
     guideline_version_id: int | None,
     require_mutable_assignment: bool = False,
-) -> tuple[int | None, int | None]:
+) -> tuple[int | None, int | None, WorkspaceMember]:
     if require_mutable_assignment:
         member = lock_document_resource_for_mutation(
             db,
@@ -207,6 +213,7 @@ def _authorize_review_scope(
             assignment.id
             if require_mutable_assignment and not has_assignment_bypass(current_user, member)
             else None,
+            member,
         )
 
     # Managers retain assignment-bypass behavior, but when they also have an
@@ -230,12 +237,12 @@ def _authorize_review_scope(
             guideline_version_id is not None
             and manager_assignment.guideline_version_id != guideline_version_id
         ):
-            return guideline_version_id, None
-        return manager_assignment.guideline_version_id, None
+            return guideline_version_id, None, member
+        return manager_assignment.guideline_version_id, None, member
     if guideline_version_id is not None:
-        return guideline_version_id, None
+        return guideline_version_id, None, member
     active_guideline = guideline_service.get_active_guideline(db, project_id)
-    return (active_guideline.id if active_guideline is not None else None), None
+    return (active_guideline.id if active_guideline is not None else None), None, member
 
 
 @router.get(
@@ -251,14 +258,16 @@ def get_evidence_review_coverage(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    resolved_guideline_version_id, _required_assignment_id = _authorize_review_scope(
-        db,
-        current_user,
-        project_id=project_id,
-        document_id=document_id,
-        target_version_id=target_version_id,
-        structure_version_id=structure_version_id,
-        guideline_version_id=guideline_version_id,
+    resolved_guideline_version_id, _required_assignment_id, _member = (
+        _authorize_review_scope(
+            db,
+            current_user,
+            project_id=project_id,
+            document_id=document_id,
+            target_version_id=target_version_id,
+            structure_version_id=structure_version_id,
+            guideline_version_id=guideline_version_id,
+        )
     )
     return service.get_review_coverage(
         db,
@@ -282,15 +291,17 @@ def mark_evidence_reviewed(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    payload.guideline_version_id, required_assignment_id = _authorize_review_scope(
-        db,
-        current_user,
-        project_id=project_id,
-        document_id=document_id,
-        target_version_id=payload.target_version_id,
-        structure_version_id=payload.structure_version_id,
-        guideline_version_id=payload.guideline_version_id,
-        require_mutable_assignment=True,
+    payload.guideline_version_id, required_assignment_id, member = (
+        _authorize_review_scope(
+            db,
+            current_user,
+            project_id=project_id,
+            document_id=document_id,
+            target_version_id=payload.target_version_id,
+            structure_version_id=payload.structure_version_id,
+            guideline_version_id=payload.guideline_version_id,
+            require_mutable_assignment=True,
+        )
     )
     return service.mark_reviewed(
         db,
@@ -299,6 +310,7 @@ def mark_evidence_reviewed(
         reviewer_user_id=current_user.id,
         data=payload,
         required_assignment_id=required_assignment_id,
+        include_protected_predictions=has_assignment_bypass(current_user, member),
     )
 
 
@@ -313,15 +325,17 @@ def reopen_evidence_reviewed(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    payload.guideline_version_id, required_assignment_id = _authorize_review_scope(
-        db,
-        current_user,
-        project_id=project_id,
-        document_id=document_id,
-        target_version_id=payload.target_version_id,
-        structure_version_id=payload.structure_version_id,
-        guideline_version_id=payload.guideline_version_id,
-        require_mutable_assignment=True,
+    payload.guideline_version_id, required_assignment_id, _member = (
+        _authorize_review_scope(
+            db,
+            current_user,
+            project_id=project_id,
+            document_id=document_id,
+            target_version_id=payload.target_version_id,
+            structure_version_id=payload.structure_version_id,
+            guideline_version_id=payload.guideline_version_id,
+            require_mutable_assignment=True,
+        )
     )
     return service.reopen_reviewed(
         db,

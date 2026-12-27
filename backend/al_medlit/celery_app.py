@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.signals import worker_init, worker_process_init
 from kombu import Queue
 
 from al_medlit.core.config import settings
@@ -71,3 +72,19 @@ celery_app = app
 @app.task(name="al_medlit.tasks.ping")
 def ping() -> str:
     return "pong"
+
+
+def _load_acquisition_plugins_on_worker_start(**_kwargs: object) -> None:
+    from al_medlit.workflow.acquisition import load_external_acquisition_plugins
+
+    load_external_acquisition_plugins()
+
+
+worker_init.connect(
+    _load_acquisition_plugins_on_worker_start,
+    dispatch_uid="al_medlit.load_external_acquisition_plugins",
+)
+worker_process_init.connect(
+    _load_acquisition_plugins_on_worker_start,
+    dispatch_uid="al_medlit.load_external_acquisition_plugins",
+)

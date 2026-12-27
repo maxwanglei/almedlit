@@ -409,6 +409,15 @@ def test_login_audit_events_are_append_only(client, db, monkeypatch, event_type)
     db.rollback()
 
 
+def test_invite_login_rejects_an_oversized_password_with_422(client, db):
+    invite = _open_invite(db)
+
+    response = _invite_login(client, invite.token, "invite-target", "p" * 257)
+
+    assert response.status_code == 422
+    assert _events(db, "auth.login_failed") == []
+
+
 @pytest.mark.parametrize(
     ("username", "password"),
     [
@@ -428,7 +437,7 @@ def test_login_request_accepts_maximum_length_fields(client):
 
 
 @pytest.mark.parametrize("known", [True, False])
-def test_throttled_login_attempts_emit_audit_events_with_subject_fingerprint(
+def test_throttled_login_streak_emits_one_audit_event_with_subject_fingerprint(
     client, db, monkeypatch, known
 ):
     from al_medlit.auth.service import _username_fingerprint
@@ -448,7 +457,7 @@ def test_throttled_login_attempts_emit_audit_events_with_subject_fingerprint(
     failed = _events(db, "auth.login_failed")
     throttled = _events(db, "auth.login_throttled")
     assert len(failed) == 2
-    assert len(throttled) == 2
+    assert len(throttled) == 1
     for row in failed + throttled:
         assert row.actor_user_id is None
         assert row.target_user_id == (user.id if known else None)
@@ -464,6 +473,11 @@ def test_throttled_login_attempts_emit_audit_events_with_subject_fingerprint(
         succeeded = _events(db, "auth.login_succeeded")
         assert len(succeeded) == 1
         assert succeeded[0].subject_fingerprint == expected_fp
+
+        # A later streak is a separate incident and leaves its own marker.
+        statuses = [_login(client, username, "wrong").status_code for _ in range(4)]
+        assert statuses == [401, 401, 429, 429]
+        assert len(_events(db, "auth.login_throttled")) == 2
 
 
 def test_recent_login_failure_count_uses_indexed_subject_fingerprint(db, monkeypatch):

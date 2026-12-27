@@ -15,7 +15,7 @@ import pytest
 from al_medlit.auth.models import User
 from al_medlit.auth.security import create_access_token
 from al_medlit.core.exceptions import ConflictError, ValidationError
-from al_medlit.core.storage import ObjectNotFoundError, StoredObject
+from al_medlit.core.storage import ObjectNotFoundError, StorageInventoryObject, StoredObject
 from al_medlit.lineage.models import ImmutableRecordError
 from al_medlit.model_artifacts import service as artifact_service
 from al_medlit.model_artifacts.models import (
@@ -143,6 +143,11 @@ class MemoryObjectStorage:
             checksum_sha256=hashlib.sha256(data).hexdigest(),
             content_type="application/octet-stream",
         )
+
+    def list_objects(self, prefix: str):
+        for key in sorted(self.objects):
+            if key.startswith(prefix):
+                yield StorageInventoryObject(key=key, last_modified=datetime.now(UTC))
 
     def delete(self, key: str) -> None:
         self.objects.pop(key, None)

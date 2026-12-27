@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from al_medlit.annotation.models import Annotation
 from al_medlit.core.database import begin_savepoint
@@ -306,26 +306,149 @@ def _derive_frozen_annotation_contents(
     regions: list[AnnotationSetReviewRegionCreate] = []
     pending_source_ids: set[int] = set()
 
+    doc_batches = list(_chunked(sorted(snapshot_documents), 300))
+    target_batches = list(_chunked(sorted(requested_targets), 300))
+    guideline_batches = (
+        list(_chunked(sorted(requested_guidelines), 300))
+        if requested_guidelines
+        else [None]
+    )
+
+    assignments_by_id: dict[int, TaskAssignment] = {}
+    for doc_batch in doc_batches:
+        for target_batch in target_batches:
+            for guideline_batch in guideline_batches:
+                assignment_query = db.query(TaskAssignment).filter(
+                    TaskAssignment.project_id == project_id,
+                    TaskAssignment.document_id.in_(doc_batch),
+                    TaskAssignment.target_version_id.in_(target_batch),
+                    TaskAssignment.status.in_(_FROZEN_ASSIGNMENT_STATUSES),
+                )
+                if guideline_batch is not None:
+                    assignment_query = assignment_query.filter(
+                        TaskAssignment.guideline_version_id.in_(guideline_batch)
+                    )
+                for assignment in assignment_query.all():
+                    snapshot_doc = snapshot_documents.get(assignment.document_id)
+                    if (
+                        snapshot_doc is not None
+                        and assignment.structure_version_id
+                        == snapshot_doc.structure_version_id
+                    ):
+                        assignments_by_id[assignment.id] = assignment
+
+    assignments_by_scope: dict[tuple[int, int, int], list[TaskAssignment]] = {}
+    active_doc_ids: set[int] = set()
+    active_target_ids: set[int] = set()
+    pending_doc_ids: set[int] = set()
+    pending_target_ids: set[int] = set()
+    for assignment in sorted(assignments_by_id.values(), key=lambda row: row.id):
+        scope = (
+            assignment.document_id,
+            assignment.structure_version_id,
+            assignment.target_version_id,
+        )
+        assignments_by_scope.setdefault(scope, []).append(assignment)
+        active_doc_ids.add(assignment.document_id)
+        active_target_ids.add(assignment.target_version_id)
+        if assignment.status in _PENDING_ADJUDICATION_STATUSES:
+            pending_doc_ids.add(assignment.document_id)
+            pending_target_ids.add(assignment.target_version_id)
+
+    coverage_by_key: dict[
+        tuple[int, int, int, int, int | None], list[tuple[int, int]]
+    ] = {}
+    if active_doc_ids and active_target_ids:
+        for doc_batch in _chunked(sorted(active_doc_ids), 300):
+            for target_batch in _chunked(sorted(active_target_ids), 300):
+                for guideline_batch in guideline_batches:
+                    coverage_query = db.query(EvidenceReviewCoverage).filter(
+                        EvidenceReviewCoverage.project_id == project_id,
+                        EvidenceReviewCoverage.document_id.in_(doc_batch),
+                        EvidenceReviewCoverage.target_version_id.in_(target_batch),
+                    )
+                    if guideline_batch is not None:
+                        coverage_query = coverage_query.filter(
+                            EvidenceReviewCoverage.guideline_version_id.in_(
+                                guideline_batch
+                            )
+                        )
+                    for row in coverage_query.all():
+                        snapshot_doc = snapshot_documents.get(row.document_id)
+                        if (
+                            snapshot_doc is None
+                            or row.structure_version_id
+                            != snapshot_doc.structure_version_id
+                        ):
+                            continue
+                        cov_key = (
+                            row.document_id,
+                            row.structure_version_id,
+                            row.target_version_id,
+                            row.reviewer_user_id,
+                            row.guideline_version_id,
+                        )
+                        coverage_by_key.setdefault(cov_key, []).append(
+                            (row.start_sentence_ordinal, row.end_sentence_ordinal)
+                        )
+
+    pending_blocks_by_key: dict[
+        tuple[int, int, int, int | None, int | None], list[Annotation]
+    ] = {}
+    if pending_doc_ids and pending_target_ids:
+        seen_pending_ids: set[int] = set()
+        for doc_batch in _chunked(sorted(pending_doc_ids), 300):
+            for target_batch in _chunked(sorted(pending_target_ids), 300):
+                for guideline_batch in guideline_batches:
+                    pending_query = (
+                        db.query(Annotation)
+                        .join(EvidenceBlockAnnotation)
+                        .options(joinedload(Annotation.evidence_block))
+                        .filter(
+                            Annotation.project_id == project_id,
+                            Annotation.document_id.in_(doc_batch),
+                            Annotation.annotation_type == "evidence_block",
+                            Annotation.source == "human",
+                            Annotation.status.in_(("draft", "accepted")),
+                            EvidenceBlockAnnotation.target_version_id.in_(target_batch),
+                        )
+                    )
+                    if guideline_batch is not None:
+                        pending_query = pending_query.filter(
+                            Annotation.guideline_version_id.in_(guideline_batch)
+                        )
+                    for annotation in pending_query.all():
+                        if annotation.id in seen_pending_ids:
+                            continue
+                        seen_pending_ids.add(annotation.id)
+                        block = annotation.evidence_block
+                        snapshot_doc = snapshot_documents.get(annotation.document_id)
+                        if (
+                            block is None
+                            or snapshot_doc is None
+                            or block.structure_version_id
+                            != snapshot_doc.structure_version_id
+                        ):
+                            continue
+                        block_key = (
+                            annotation.document_id,
+                            block.structure_version_id,
+                            block.target_version_id,
+                            annotation.annotator_user_id,
+                            annotation.guideline_version_id,
+                        )
+                        pending_blocks_by_key.setdefault(block_key, []).append(
+                            annotation
+                        )
+
     for snapshot_document in snapshot_documents.values():
         for target_version_id in sorted(requested_targets):
-            base_assignment_query = db.query(TaskAssignment).filter(
-                TaskAssignment.project_id == project_id,
-                TaskAssignment.document_id == snapshot_document.document_id,
-                TaskAssignment.structure_version_id
-                == snapshot_document.structure_version_id,
-                TaskAssignment.target_version_id == target_version_id,
-                TaskAssignment.status.in_(_FROZEN_ASSIGNMENT_STATUSES),
+            scope = (
+                snapshot_document.document_id,
+                snapshot_document.structure_version_id,
+                target_version_id,
             )
-            if requested_guidelines:
-                assignments = []
-                for guideline_batch in _chunked(sorted(requested_guidelines), 400):
-                    assignments.extend(
-                        base_assignment_query.filter(
-                            TaskAssignment.guideline_version_id.in_(guideline_batch)
-                        ).all()
-                    )
-            else:
-                assignments = base_assignment_query.all()
+            assignments = assignments_by_scope.get(scope, [])
             reviewer_ids = sorted({assignment.assignee_user_id for assignment in assignments})
             if not reviewer_ids:
                 continue
@@ -335,47 +458,28 @@ def _derive_frozen_annotation_contents(
             # Combine only finalized guideline rounds for each reviewer before
             # intersecting reviewers, including reviewers with no scoped coverage.
             for assignment in assignments:
-                rows = (
-                    db.query(EvidenceReviewCoverage)
-                    .filter(
-                        EvidenceReviewCoverage.project_id == project_id,
-                        EvidenceReviewCoverage.document_id
-                        == snapshot_document.document_id,
-                        EvidenceReviewCoverage.structure_version_id
-                        == snapshot_document.structure_version_id,
-                        EvidenceReviewCoverage.target_version_id == target_version_id,
-                        EvidenceReviewCoverage.reviewer_user_id == assignment.assignee_user_id,
-                        EvidenceReviewCoverage.guideline_version_id
-                        == assignment.guideline_version_id,
-                    )
-                    .all()
+                cov_key = (
+                    snapshot_document.document_id,
+                    snapshot_document.structure_version_id,
+                    target_version_id,
+                    assignment.assignee_user_id,
+                    assignment.guideline_version_id,
                 )
                 reviewer_intervals[assignment.assignee_user_id].extend(
-                    (row.start_sentence_ordinal, row.end_sentence_ordinal)
-                    for row in rows
+                    coverage_by_key.get(cov_key, ())
                 )
             effective = _intersect_interval_sets(list(reviewer_intervals.values()))
             for assignment in assignments:
                 if assignment.status not in _PENDING_ADJUDICATION_STATUSES:
                     continue
-                reviewer_blocks = (
-                    db.query(Annotation)
-                    .join(EvidenceBlockAnnotation)
-                    .filter(
-                        Annotation.project_id == project_id,
-                        Annotation.document_id == snapshot_document.document_id,
-                        Annotation.annotation_type == "evidence_block",
-                        Annotation.source == "human",
-                        Annotation.status.in_(("draft", "accepted")),
-                        Annotation.annotator_user_id == assignment.assignee_user_id,
-                        Annotation.guideline_version_id
-                        == assignment.guideline_version_id,
-                        EvidenceBlockAnnotation.structure_version_id
-                        == snapshot_document.structure_version_id,
-                        EvidenceBlockAnnotation.target_version_id == target_version_id,
-                    )
-                    .all()
+                block_key = (
+                    snapshot_document.document_id,
+                    snapshot_document.structure_version_id,
+                    target_version_id,
+                    assignment.assignee_user_id,
+                    assignment.guideline_version_id,
                 )
+                reviewer_blocks = pending_blocks_by_key.get(block_key, ())
                 pending_source_ids.update(
                     annotation.id
                     for annotation in reviewer_blocks
@@ -385,11 +489,6 @@ def _derive_frozen_annotation_contents(
                         for start, end in effective
                     )
                 )
-            scope = (
-                snapshot_document.document_id,
-                snapshot_document.structure_version_id,
-                target_version_id,
-            )
             reviewed_by_scope[scope] = effective
             regions.extend(
                 AnnotationSetReviewRegionCreate(
@@ -408,17 +507,13 @@ def _derive_frozen_annotation_contents(
 
     items: list[AnnotationSetItemCreate] = []
     gold_by_id: dict[int, Annotation] = {}
-    doc_batches = list(_chunked(sorted(snapshot_documents), 300))
-    target_batches = list(_chunked(sorted(requested_targets), 300))
-    guideline_batches = (
-        list(_chunked(sorted(requested_guidelines), 300)) if requested_guidelines else [None]
-    )
     for doc_batch in doc_batches:
         for target_batch in target_batches:
             for guideline_batch in guideline_batches:
                 gold_query = (
                     db.query(Annotation)
                     .join(EvidenceBlockAnnotation)
+                    .options(joinedload(Annotation.evidence_block))
                     .filter(
                         Annotation.project_id == project_id,
                         Annotation.annotation_type == "evidence_block",

@@ -40,17 +40,85 @@ it("identifies opaque pinned-version IDs without presenting them as version numb
   expect(screen.getByRole("option").textContent).not.toContain("v101");
 });
 
-it("retains labels for a solo custom block after deselecting its source", async () => {
+it("clears gold labels when deselecting the last source block and recomputes labels from remaining sources", async () => {
   const result = await api.getEvidenceAdjudication();
-  api.getEvidenceAdjudication.mockResolvedValue({ ...result, blocks: [{ ...result.blocks[0], labels: ["support"] }] });
+  api.getEvidenceAdjudication.mockResolvedValue({
+    ...result,
+    blocks: [
+      { ...result.blocks[0], annotation_id: 4, labels: ["support", "shared"] },
+      {
+        ...result.blocks[0],
+        annotation_id: 5,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 2,
+        labels: ["context", "shared"],
+      },
+    ],
+  });
   const user = await openPanel();
+  const labelsInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Gold labels" });
+
   await user.click(screen.getByLabelText("Use evidence block 4"));
+  expect(labelsInput.value).toBe("support, shared");
+
+  await user.click(screen.getByLabelText("Use evidence block 5"));
+  expect(labelsInput.value).toBe("support, shared, context");
+
+  // Deselecting block 5 removes its exclusive label while keeping block 4's labels.
+  await user.click(screen.getByLabelText("Use evidence block 5"));
+  expect(labelsInput.value).toBe("support, shared");
+
+  // Deselecting the final remaining block clears Gold labels to empty.
   await user.click(screen.getByLabelText("Use evidence block 4"));
-  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Gold labels" }).value).toBe("support");
+  expect(labelsInput.value).toBe("");
+
   await user.type(screen.getByLabelText("Start sentence ordinal"), "0");
   await user.type(screen.getByLabelText("End sentence ordinal"), "2");
   await user.click(screen.getByRole("button", { name: "Create gold block" }));
-  await waitFor(() => expect(api.adjudicateEvidence).toHaveBeenCalledWith(1, 41, expect.objectContaining({ strategy: "custom", source_annotation_ids: [], labels: ["support"] })));
+  await waitFor(() =>
+    expect(api.adjudicateEvidence).toHaveBeenCalledWith(
+      1,
+      41,
+      expect.objectContaining({ strategy: "custom", source_annotation_ids: [], labels: [] }),
+    ),
+  );
+});
+
+it("preserves manual gold label edits while selected blocks remain and resets when selection empties", async () => {
+  const result = await api.getEvidenceAdjudication();
+  api.getEvidenceAdjudication.mockResolvedValue({
+    ...result,
+    blocks: [
+      { ...result.blocks[0], annotation_id: 4, labels: ["support"] },
+      {
+        ...result.blocks[0],
+        annotation_id: 5,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 2,
+        labels: ["context"],
+      },
+    ],
+  });
+  const user = await openPanel();
+  const labelsInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Gold labels" });
+
+  await user.click(screen.getByLabelText("Use evidence block 4"));
+  await user.click(screen.getByLabelText("Use evidence block 5"));
+  expect(labelsInput.value).toBe("support, context");
+
+  // Manually edit labels: deselecting one block while another remains keeps the manual edit.
+  await user.clear(labelsInput);
+  await user.type(labelsInput, "curated-gold");
+  await user.click(screen.getByLabelText("Use evidence block 5"));
+  expect(labelsInput.value).toBe("curated-gold");
+
+  // Deselecting the last block clears the field and resets manual-edit tracking.
+  await user.click(screen.getByLabelText("Use evidence block 4"));
+  expect(labelsInput.value).toBe("");
+
+  // Re-selecting a block auto-populates again because the manual-edit flag was reset.
+  await user.click(screen.getByLabelText("Use evidence block 5"));
+  expect(labelsInput.value).toBe("context");
 });
 
 it("rejects blank boundaries instead of treating them as sentence zero", async () => {

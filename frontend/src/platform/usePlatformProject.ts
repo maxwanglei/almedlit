@@ -33,8 +33,10 @@ export function usePlatformProject(
 ): {
   data: PlatformProjectData;
   loading: boolean;
+  refreshing: boolean;
   busy: boolean;
   error: string | null;
+  mutationError: string | null;
   reload: () => Promise<void>;
   addDataset: (draft: DatasetDraft) => Promise<void>;
   addRound: (draft: RoundDraft) => Promise<void>;
@@ -52,21 +54,32 @@ export function usePlatformProject(
     contextKey: string;
     message: string;
   } | null>(null);
+  const [mutationErrorState, setMutationError] = useState<{
+    contextKey: string;
+    message: string;
+  } | null>(null);
   const loadRequestIdRef = useRef(0);
   const mutationRequestIdRef = useRef(0);
   const roundCreation = useRef<{ contextKey: string; intentId: string; draftKey: string; progress: RoundCreationProgress } | null>(null);
   const rolesKey = effectiveRoles?.join(",") ?? "";
   const contextKey = `${enabled}:${workspaceId ?? "none"}:${projectId ?? "none"}:${scope}:${rolesKey}`;
-  const loading = enabled && projectId !== null && workspaceId !== null &&
+  const hasData = loadedData?.contextKey === contextKey;
+  const isFetching = enabled && projectId !== null && workspaceId !== null &&
     (loadState?.contextKey !== contextKey || loadState.loading);
+  const loading = isFetching && !hasData;
+  const refreshing = isFetching && hasData;
   const contextKeyRef = useRef(contextKey);
   contextKeyRef.current = contextKey;
   const effectiveRolesRef = useRef(effectiveRoles);
   effectiveRolesRef.current = effectiveRoles;
-  const data = loadedData?.contextKey === contextKey
+  const data = hasData
     ? loadedData.data
     : EMPTY_PLATFORM_PROJECT_DATA;
   const error = loadError?.contextKey === contextKey ? loadError.message : null;
+  const mutationError =
+    mutationErrorState?.contextKey === contextKey
+      ? mutationErrorState.message
+      : null;
   const resourceCreation = useResourceCreation(projectId, workspaceId);
 
   const reload = useCallback(async (): Promise<void> => {
@@ -126,7 +139,7 @@ export function usePlatformProject(
         requestId === mutationRequestIdRef.current &&
         contextKey === contextKeyRef.current;
       setBusy(true);
-      setError(null);
+      setMutationError(null);
       try {
         await operation(projectId);
         if (contextKey !== contextKeyRef.current) throw new Error("The active project changed while saving. The update may have been saved in the previous project. Review it before trying again.");
@@ -138,7 +151,7 @@ export function usePlatformProject(
         const message =
           caught instanceof Error ? caught.message : "The project update could not be completed.";
         if (isCurrentRequest()) {
-          setError({ contextKey, message });
+          setMutationError({ contextKey, message });
         }
         throw caught;
       } finally {
@@ -161,7 +174,7 @@ export function usePlatformProject(
         requestId === mutationRequestIdRef.current &&
         contextKey === contextKeyRef.current;
       setBusy(true);
-      setError(null);
+      setMutationError(null);
       try {
         const configuration = await updateProjectModules(projectId, selected);
         if (contextKey !== contextKeyRef.current) throw new Error("The active project changed while saving. Review the previous project's modules before trying again.");
@@ -176,7 +189,7 @@ export function usePlatformProject(
             ? caught.message
             : "The project modules could not be updated.";
         if (isCurrentRequest()) {
-          setError({ contextKey, message });
+          setMutationError({ contextKey, message });
         }
         throw caught;
       } finally {
@@ -191,13 +204,16 @@ export function usePlatformProject(
   useEffect(() => {
     mutationRequestIdRef.current += 1;
     setBusy(false);
+    setMutationError(null);
   }, [contextKey]);
 
   return {
     data,
     loading,
+    refreshing,
     busy,
     error,
+    mutationError,
     reload,
     addDataset: (draft) => mutate(() => resourceCreation.createDataset(draft)),
     addRound: (draft) => mutate(async (id) => {

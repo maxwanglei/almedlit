@@ -248,6 +248,9 @@ def test_zero_span_submissions_require_pins_when_rounds_differ(
         _add_entity_annotation(
             db, project.id, document.id, "alice", 0, 5, "Drug", **current_pins
         )
+        _add_task_submission(
+            db, project.id, document.id, "alice", annotation_count=1, **current_pins
+        )
     else:
         _add_zero_span_submission(db, project.id, document.id, "alice", **current_pins)
     _add_zero_span_submission(db, project.id, document.id, "bob", **historical_pins)
@@ -260,7 +263,7 @@ def test_zero_span_submissions_require_pins_when_rounds_differ(
     )
     assert report.status == "insufficient_annotators"
     assert report.annotator_ids == ["alice"]
-    assert report.item_count == int(first_has_spans)
+    assert report.item_count == 0
     assert report.percent_agreement is None
 
 
@@ -272,6 +275,7 @@ def test_zero_span_submission_in_same_round_counts_as_review(
     project, document = _make_project_and_document(db, "iaa-zero-span-same-round")
     pins = _iaa_version_pins(db, project, document, version_kind)
     _add_entity_annotation(db, project.id, document.id, "alice", 0, 5, "Drug", **pins)
+    _add_task_submission(db, project.id, document.id, "alice", annotation_count=1, **pins)
     _add_zero_span_submission(db, project.id, document.id, "bob", **pins)
 
     report = service.compute_iaa(
@@ -775,7 +779,7 @@ def test_compute_iaa_excluded_rows_cannot_supply_missing_second_annotator(db, so
 
     assert report.status == "insufficient_annotators"
     assert report.annotator_ids == ["alice"]
-    assert report.item_count == 1
+    assert report.item_count == 0
     assert report.percent_agreement is None
 
 
@@ -1146,3 +1150,541 @@ def test_compute_evidence_iaa_eager_loads_evidence_blocks_without_n_plus_one(db)
     assert report.status == "ok"
     eb_queries = [s for s in statements if "FROM evidence_block_annotations" in s]
     assert eb_queries == [], f"Unexpected lazy loads on evidence_block_annotations: {eb_queries}"
+
+
+def test_compute_table_cell_iaa_aligns_offsetless_cells_by_locator_without_collapsing(db):
+    project, document = _make_project_and_document(db, "iaa-offsetless-table-cells")
+    # Cell (1, 1): alice and bob agree ("Measurement")
+    # Cell (1, 2): only alice marks ("Condition")
+    # Cell (2, 1): alice marks "Measurement", bob marks "Footnote"
+    cell_specs = [
+        ("alice", "tbl_1", 1, 1, "Measurement"),
+        ("bob", "tbl_1", 1, 1, "Measurement"),
+        ("alice", "tbl_1", 1, 2, "Condition"),
+        ("alice", "tbl_1", 2, 1, "Measurement"),
+        ("bob", "tbl_1", 2, 1, "Footnote"),
+    ]
+    for annotator_id, table_id, row_idx, col_idx, label in cell_specs:
+        db.add(
+            Annotation(
+                project_id=project.id,
+                document_id=document.id,
+                annotation_type="table_cell",
+                label=label,
+                start_offset=None,
+                end_offset=None,
+                annotator_id=annotator_id,
+                source="human",
+                status="draft",
+                attributes={
+                    "cell_locator": {
+                        "table_id": table_id,
+                        "row_index": row_idx,
+                        "col_index": col_idx,
+                    }
+                },
+            )
+        )
+    db.commit()
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="table_cell")
+
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob"]
+    assert report.item_count == 3
+    assert report.percent_agreement == pytest.approx(1 / 3)
+    assert report.cohens_kappa is not None
+    assert report.fleiss_kappa is not None
+
+
+def test_compute_relation_iaa_supports_offsetless_table_cell_endpoints(db, client):
+    from al_medlit.auth.security import create_access_token
+    from al_medlit.workspace import capability_service
+
+    owner = User(username="iaa-tbl-rel-mgr", password_hash="x", display_name="Mgr")
+    db.add(owner)
+    db.flush()
+    ws = workspace_service.create_team_workspace(db, owner, "IAA Table Cell WS")
+    capability_service.set_capability(db, ws.id, preset="full", actor_user_id=owner.id)
+    project, document = _make_project_and_document(
+        db, "iaa-relation-table-cells", workspace_id=ws.id
+    )
+
+    for annotator_id, header_rel_label in (("alice", "has_header"), ("bob", "has_unit")):
+        entity = Annotation(
+            project_id=project.id,
+            document_id=document.id,
+            annotation_type="entity",
+            label="Drug",
+            start_offset=19,
+            end_offset=26,
+            annotator_id=annotator_id,
+            source="human",
+            status="draft",
+        )
+        data_cell = Annotation(
+            project_id=project.id,
+            document_id=document.id,
+            annotation_type="table_cell",
+            label="Measurement",
+            start_offset=None,
+            end_offset=None,
+            annotator_id=annotator_id,
+            source="human",
+            status="draft",
+            attributes={
+                "cell_locator": {"table_id": "tbl_1", "row_index": 1, "col_index": 1}
+            },
+        )
+        header_cell = Annotation(
+            project_id=project.id,
+            document_id=document.id,
+            annotation_type="table_cell",
+            label="ColHeader",
+            start_offset=None,
+            end_offset=None,
+            annotator_id=annotator_id,
+            source="human",
+            status="draft",
+            attributes={
+                "cell_locator": {"table_id": "tbl_1", "row_index": 0, "col_index": 1}
+            },
+        )
+        db.add_all([entity, data_cell, header_cell])
+        db.flush()
+
+        db.add_all(
+            [
+                Annotation(
+                    project_id=project.id,
+                    document_id=document.id,
+                    annotation_type="relation",
+                    label="measured_in",
+                    head_annotation_id=entity.id,
+                    tail_annotation_id=data_cell.id,
+                    annotator_id=annotator_id,
+                    source="human",
+                    status="draft",
+                ),
+                Annotation(
+                    project_id=project.id,
+                    document_id=document.id,
+                    annotation_type="relation",
+                    label=header_rel_label,
+                    head_annotation_id=data_cell.id,
+                    tail_annotation_id=header_cell.id,
+                    annotator_id=annotator_id,
+                    source="human",
+                    status="draft",
+                ),
+            ]
+        )
+    db.commit()
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="relation")
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob"]
+    assert report.item_count == 2
+    assert report.percent_agreement == pytest.approx(0.5)
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(owner.id))}"}
+    resp = client.get(
+        f"/api/projects/{project.id}/iaa",
+        params={"annotation_type": "relation"},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["item_count"] == 2
+    assert resp.json()["percent_agreement"] == pytest.approx(0.5)
+
+    cell_resp = client.get(
+        f"/api/projects/{project.id}/iaa",
+        params={"annotation_type": "table_cell"},
+        headers=headers,
+    )
+    assert cell_resp.status_code == 200, cell_resp.text
+    assert cell_resp.json()["item_count"] == 2
+    assert cell_resp.json()["percent_agreement"] == pytest.approx(1.0)
+
+
+def _add_task_submission(
+    db,
+    project_id,
+    document_id,
+    annotator_id,
+    *,
+    annotation_type="entity",
+    annotation_count=0,
+    assignment_status="submitted",
+    create_submission=True,
+    **version_pins,
+):
+    user = db.query(User).filter_by(username=annotator_id).first()
+    if user is None:
+        user = User(
+            username=annotator_id,
+            password_hash="test-only",
+            display_name=annotator_id,
+        )
+        db.add(user)
+    task = (
+        db.query(ProjectTask)
+        .filter_by(project_id=project_id, annotation_type=annotation_type)
+        .first()
+    )
+    if task is None:
+        task = ProjectTask(
+            project_id=project_id,
+            display_name=annotation_type.title(),
+            annotation_type=annotation_type,
+        )
+        db.add(task)
+    db.flush()
+    assignment = TaskAssignment(
+        project_id=project_id,
+        task_id=task.id,
+        document_id=document_id,
+        assignee_user_id=user.id,
+        annotator_id=annotator_id,
+        status=assignment_status,
+        **version_pins,
+    )
+    db.add(assignment)
+    db.flush()
+    if create_submission:
+        db.add(
+            AnnotationSubmission(
+                project_id=project_id,
+                document_id=document_id,
+                assignment_id=assignment.id,
+                annotator_user_id=user.id,
+                annotator_id=annotator_id,
+                kind="submission",
+                storage_key=f"sub-{project_id}-{document_id}-{annotator_id}-{assignment.id}",
+                file_name=f"{annotator_id}-{document_id}.json",
+                size_bytes=1,
+                checksum_sha256="a" * 64,
+                annotation_count=annotation_count,
+            )
+        )
+    db.commit()
+    return assignment
+
+
+@pytest.mark.parametrize("with_submissions", [False, True])
+def test_compute_iaa_disjoint_documents_returns_insufficient_annotators(
+    db, with_submissions
+):
+    project, doc1 = _make_project_and_document(db, f"iaa-disjoint-{with_submissions}")
+    doc2 = Document(
+        project_id=project.id,
+        external_id="doc-2",
+        text="Patients receiving ibuprofen improved.",
+    )
+    db.add(doc2)
+    db.commit()
+
+    _add_entity_annotation(db, project.id, doc1.id, "alice", 0, 5, "Drug")
+    _add_entity_annotation(db, project.id, doc2.id, "bob", 0, 5, "Drug")
+    if with_submissions:
+        _add_task_submission(db, project.id, doc1.id, "alice", annotation_count=1)
+        _add_task_submission(db, project.id, doc2.id, "bob", annotation_count=1)
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="entity")
+
+    assert report.status == "insufficient_annotators"
+    assert report.item_count == 0
+    assert report.percent_agreement is None
+    assert report.cohens_kappa is None
+    assert report.fleiss_kappa is None
+    assert report.span_detection_f1 is None
+
+
+@pytest.mark.parametrize("with_submissions", [False, True])
+def test_compute_iaa_scores_only_shared_documents(db, with_submissions):
+    project, shared_doc = _make_project_and_document(
+        db, f"iaa-partial-overlap-{with_submissions}"
+    )
+    alice_doc = Document(
+        project_id=project.id,
+        external_id="alice-only",
+        text="Patients receiving aspirin improved.",
+    )
+    bob_doc = Document(
+        project_id=project.id,
+        external_id="bob-only",
+        text="Patients receiving aspirin improved.",
+    )
+    db.add_all([alice_doc, bob_doc])
+    db.commit()
+
+    for annotator in ("alice", "bob"):
+        _add_entity_annotation(db, project.id, shared_doc.id, annotator, 0, 5, "Drug")
+        _add_entity_annotation(db, project.id, shared_doc.id, annotator, 6, 9, "Dose")
+    _add_entity_annotation(db, project.id, alice_doc.id, "alice", 0, 5, "Drug")
+    _add_entity_annotation(db, project.id, bob_doc.id, "bob", 0, 5, "Drug")
+
+    if with_submissions:
+        _add_task_submission(db, project.id, shared_doc.id, "alice", annotation_count=2)
+        _add_task_submission(db, project.id, alice_doc.id, "alice", annotation_count=1)
+        _add_task_submission(db, project.id, shared_doc.id, "bob", annotation_count=2)
+        _add_task_submission(db, project.id, bob_doc.id, "bob", annotation_count=1)
+
+    project_report = service.compute_iaa(
+        db, project_id=project.id, annotation_type="entity"
+    )
+    shared_doc_report = service.compute_iaa(
+        db,
+        project_id=project.id,
+        annotation_type="entity",
+        document_id=shared_doc.id,
+    )
+
+    assert project_report.status == "ok"
+    assert project_report.annotator_ids == ["alice", "bob"]
+    assert project_report.item_count == 2
+    assert project_report.percent_agreement == pytest.approx(1.0)
+    assert project_report.cohens_kappa == pytest.approx(1.0)
+    assert project_report.fleiss_kappa == pytest.approx(1.0)
+    assert project_report.span_detection_f1 == pytest.approx(1.0)
+    assert project_report.item_count == shared_doc_report.item_count
+    assert project_report.percent_agreement == pytest.approx(
+        shared_doc_report.percent_agreement
+    )
+    assert project_report.cohens_kappa == pytest.approx(shared_doc_report.cohens_kappa)
+    assert project_report.span_detection_f1 == pytest.approx(
+        shared_doc_report.span_detection_f1
+    )
+
+
+def test_compute_iaa_excludes_draft_only_rater_when_others_submitted(db):
+    project, document = _make_project_and_document(db, "iaa-exclude-draft-submitted")
+    guideline_round1 = GuidelineVersion(project_id=project.id, version_label="r1")
+    guideline_round2 = GuidelineVersion(project_id=project.id, version_label="r2")
+    db.add_all([guideline_round1, guideline_round2])
+    db.commit()
+
+    for annotator in ("alice", "bob"):
+        _add_entity_annotation(
+            db,
+            project.id,
+            document.id,
+            annotator,
+            0,
+            5,
+            "Drug",
+            guideline_version_id=guideline_round1.id,
+        )
+        _add_task_submission(
+            db,
+            project.id,
+            document.id,
+            annotator,
+            annotation_count=1,
+            guideline_version_id=guideline_round1.id,
+        )
+
+    # Carol has unsubmitted draft annotations (even in another round) and must be excluded.
+    _add_entity_annotation(
+        db,
+        project.id,
+        document.id,
+        "carol",
+        0,
+        5,
+        "Gene",
+        guideline_version_id=guideline_round2.id,
+    )
+    _add_entity_annotation(
+        db,
+        project.id,
+        document.id,
+        "carol",
+        6,
+        9,
+        "Dose",
+        guideline_version_id=guideline_round2.id,
+    )
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="entity")
+
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob"]
+    assert report.item_count == 1
+    assert report.percent_agreement == pytest.approx(1.0)
+    assert report.cohens_kappa == pytest.approx(1.0)
+    assert report.fleiss_kappa == pytest.approx(1.0)
+    assert report.span_detection_f1 == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("open_status", ["assigned", "in_progress", "blocked"])
+def test_compute_iaa_excludes_rater_with_open_assignment_in_submissionless_mode(
+    db, open_status
+):
+    project, document = _make_project_and_document(db, f"iaa-open-assign-{open_status}")
+    for annotator in ("alice", "bob"):
+        _add_entity_annotation(db, project.id, document.id, annotator, 0, 5, "Drug")
+
+    _add_entity_annotation(db, project.id, document.id, "carol", 0, 5, "Gene")
+    _add_task_submission(
+        db,
+        project.id,
+        document.id,
+        "carol",
+        assignment_status=open_status,
+        create_submission=False,
+    )
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="entity")
+
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob"]
+    assert report.item_count == 1
+    assert report.percent_agreement == pytest.approx(1.0)
+    assert report.cohens_kappa == pytest.approx(1.0)
+    assert report.span_detection_f1 == pytest.approx(1.0)
+
+
+def test_compute_iaa_one_submitted_and_one_draft_rater_is_insufficient(db):
+    project, document = _make_project_and_document(db, "iaa-one-submitted-one-draft")
+    _add_entity_annotation(db, project.id, document.id, "alice", 0, 5, "Drug")
+    _add_task_submission(db, project.id, document.id, "alice", annotation_count=1)
+    _add_entity_annotation(db, project.id, document.id, "bob", 0, 5, "Drug")
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="entity")
+
+    assert report.status == "insufficient_annotators"
+    assert report.annotator_ids == ["alice"]
+    assert report.item_count == 0
+    assert report.percent_agreement is None
+    assert report.cohens_kappa is None
+    assert report.fleiss_kappa is None
+    assert report.span_detection_f1 is None
+
+
+def test_fleiss_kappa_variable_raters_and_fixed_rater_equivalence():
+    variable_items = [
+        {"a": "X", "b": "X", "c": "Y"},  # n=3, P_1 = 1/3
+        {"a": "X", "b": "X"},            # n=2, P_2 = 1.0
+        {"b": "Y", "c": "Y"},            # n=2, P_3 = 1.0
+        {"a": "X"},                      # n=1, ignored
+    ]
+    # P_bar = (1/3 + 1 + 1) / 3 = 7/9; totals X=4, Y=3, N=7 -> P_e = 25/49
+    # kappa = (7/9 - 25/49) / (1 - 25/49) = 59/108
+    assert metrics.fleiss_kappa(variable_items, ["a", "b", "c"]) == pytest.approx(
+        59 / 108
+    )
+
+    fixed_items = [
+        {"a": "X", "b": "X", "c": "X"},  # P_1 = 1.0
+        {"a": "X", "b": "X", "c": "Y"},  # P_2 = 1/3
+        {"a": "Y", "b": "Y", "c": "Y"},  # P_3 = 1.0
+        {"a": "Y", "b": "X", "c": "Y"},  # P_4 = 1/3
+    ]
+    # Fixed-rater reference: P_bar = 2/3; totals X=6, Y=6, N=12 -> P_e = 0.5
+    # kappa = (2/3 - 1/2) / (1 - 1/2) = 1/3
+    assert metrics.fleiss_kappa(fixed_items, ["a", "b", "c"]) == pytest.approx(1 / 3)
+
+
+def test_compute_iaa_three_raters_partial_document_overlap(db):
+    project, d1 = _make_project_and_document(db, "iaa-three-raters-partial")
+    d2 = Document(project_id=project.id, external_id="d2", text=d1.text)
+    d3 = Document(project_id=project.id, external_id="d3", text=d1.text)
+    d4 = Document(project_id=project.id, external_id="d4", text=d1.text)
+    db.add_all([d2, d3, d4])
+    db.commit()
+
+    # d1: rated by alice, bob, carol (alice=Drug, bob=Drug, carol=Gene -> n=3, P_1=1/3)
+    _add_entity_annotation(db, project.id, d1.id, "alice", 0, 5, "Drug")
+    _add_entity_annotation(db, project.id, d1.id, "bob", 0, 5, "Drug")
+    _add_entity_annotation(db, project.id, d1.id, "carol", 0, 5, "Gene")
+    # d2: rated by alice, bob (both Drug -> n=2, P_2=1.0)
+    _add_entity_annotation(db, project.id, d2.id, "alice", 0, 5, "Drug")
+    _add_entity_annotation(db, project.id, d2.id, "bob", 0, 5, "Drug")
+    # d3: rated by bob, carol (both Gene -> n=2, P_3=1.0)
+    _add_entity_annotation(db, project.id, d3.id, "bob", 0, 5, "Gene")
+    _add_entity_annotation(db, project.id, d3.id, "carol", 0, 5, "Gene")
+    # d4: rated only by alice (excluded from items and span F1)
+    _add_entity_annotation(db, project.id, d4.id, "alice", 0, 5, "Dose")
+
+    for doc_id, annotators_on_doc in (
+        (d1.id, ("alice", "bob", "carol")),
+        (d2.id, ("alice", "bob")),
+        (d3.id, ("bob", "carol")),
+        (d4.id, ("alice",)),
+    ):
+        for annotator in annotators_on_doc:
+            _add_task_submission(db, project.id, doc_id, annotator, annotation_count=1)
+
+    report = service.compute_iaa(db, project_id=project.id, annotation_type="entity")
+
+    assert report.status == "ok"
+    assert report.annotator_ids == ["alice", "bob", "carol"]
+    assert report.item_count == 3
+    assert report.percent_agreement == pytest.approx(3 / 5)
+    assert report.fleiss_kappa == pytest.approx(59 / 108)
+    assert report.cohens_kappa is None
+    assert report.span_detection_f1 == pytest.approx(1.0)
+
+
+def test_alignment_item_document_id_and_pairwise_span_f1_shared_docs():
+    assert alignment.item_document_id((7, 0, 5)) == 7
+    assert alignment.item_document_id((8, "table_cell", "tbl_1", 0, 1)) == 8
+    assert alignment.item_document_id(("relation", (9, 0, 5), (9, 6, 9))) == 9
+
+    spans_by_annotator = {
+        "alice": {(1, 0, 5), (2, 0, 5)},
+        "bob": {(1, 0, 5), (3, 0, 5)},
+        "carol": {(4, 0, 5)},
+    }
+    rated_documents = {"alice": {1, 2}, "bob": {1, 3}, "carol": {4}}
+    assert metrics.pairwise_span_f1(
+        spans_by_annotator,
+        ["alice", "bob", "carol"],
+        rated_documents=rated_documents,
+    ) == pytest.approx(1.0)
+    assert (
+        metrics.pairwise_span_f1(
+            spans_by_annotator,
+            ["alice", "carol"],
+            rated_documents=rated_documents,
+        )
+        is None
+    )
+
+
+def test_build_rating_matrix_with_rated_documents_drops_unrated_and_single_rater_items():
+    annotations = [
+        _fake_annotation("alice", 1, 0, 5, "Drug"),
+        _fake_annotation("bob", 1, 0, 5, "Drug"),
+        _fake_annotation("alice", 1, 6, 9, "Dose"),
+        _fake_annotation("alice", 2, 0, 5, "Gene"),  # single-rater doc 2
+        _fake_annotation("carol", 1, 0, 5, "Other"),  # not in rated_documents
+    ]
+    rated_documents = {"alice": {1, 2}, "bob": {1}, "carol": set()}
+
+    annotators, items, spans_by_annotator = alignment.build_rating_matrix(
+        annotations, rated_documents=rated_documents
+    )
+
+    assert annotators == ["alice", "bob"]
+    assert len(items) == 2
+    assert {"alice": "Drug", "bob": "Drug"} in items
+    assert {"alice": "Dose", "bob": alignment.NONE_LABEL} in items
+    assert spans_by_annotator == {
+        "alice": {(1, 0, 5), (1, 6, 9), (2, 0, 5)},
+        "bob": {(1, 0, 5)},
+    }
+
+
+def test_percent_agreement_and_cohens_kappa_compare_only_shared_rows():
+    items = [
+        {"a": "X", "b": "X"},
+        {"a": "Y", "b": "Y"},
+        {"a": "X", "c": "Y"},
+        {"b": "Y", "c": "Y"},
+    ]
+    # Pairs present: (a,b) agrees 2/2, (a,c) agrees 0/1, (b,c) agrees 1/1 -> 3/4
+    assert metrics.percent_agreement(items, ["a", "b", "c"]) == pytest.approx(3 / 4)
+    assert metrics.cohens_kappa(items, "a", "b") == pytest.approx(1.0)
+    assert metrics.cohens_kappa([{"a": "X"}, {"b": "X"}], "a", "b") is None

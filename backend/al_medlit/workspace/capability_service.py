@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 
+from al_medlit.administration.events import record_admin_event
 from al_medlit.core import capabilities as cap
 from al_medlit.core.config import settings
 from al_medlit.core.exceptions import NotFoundError, ValidationError
@@ -47,7 +48,21 @@ def set_capability(
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
 
+    previous_preset = ws.capability_preset
+    previous_overrides = list(ws.capability_overrides or [])
     ws.capability_preset = preset
     ws.capability_overrides = validated_overrides
+    record_admin_event(
+        db,
+        event_type="workspace.capability_updated",
+        actor_user_id=actor_user_id,
+        workspace_id=ws.id,
+        details={
+            "previous_preset": previous_preset,
+            "previous_overrides": previous_overrides,
+            "preset": preset,
+            "overrides": validated_overrides,
+        },
+    )
     db.flush()
     return ws

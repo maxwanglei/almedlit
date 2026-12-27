@@ -34,10 +34,13 @@ export function paperRoundAnnotationType(context: RoundWorkContext): PaperTaskTy
 
 /** One current round per task; opening an older round deliberately keeps that round. */
 export function selectPaperRoundContexts(context: RoundWorkContext, contexts: RoundWorkContext[]): RoundWorkContext[] {
-  const eligible = (item: RoundWorkContext) => item.project.id === context.project.id &&
-    item.round.dataset_version_id === context.round.dataset_version_id && item.round.status === "open" &&
+  const isBlindPaper = (item: RoundWorkContext) => item.project.id === context.project.id &&
+    item.round.dataset_version_id === context.round.dataset_version_id &&
     item.round.assistance_policy === "blind" && paperRoundAnnotationType(item) !== null;
-  if (!eligible(context)) return [];
+  if (!isBlindPaper(context)) return [];
+  if (context.round.status === "closed") return [context];
+  if (context.round.status !== "open") return [];
+  const eligible = (item: RoundWorkContext) => isBlindPaper(item) && item.round.status === "open";
   const byTask = new Map<number, RoundWorkContext>();
   for (const candidate of [...contexts].filter(eligible).sort((left, right) => left.round.sequence - right.round.sequence || left.round.id - right.round.id)) {
     byTask.set(candidate.task.id, candidate);
@@ -97,9 +100,15 @@ function projectedTask(round: LoadedPaperRound, index: number): AnnotationWorkbe
 
 function projectedAssignment(round: LoadedPaperRound, item: RoundWorkItemIdentity, userId: number, annotatorId: string): TaskAssignment {
   const latest = ownLatest(round, item.id, userId);
+  const roundStatus = round.context.round.status;
+  const isSubmitted = Boolean(submissionFor(round, latest, userId));
+  const status: TaskAssignment["status"] =
+    roundStatus === "open"
+      ? isSubmitted ? "submitted" : latest ? "in_progress" : "assigned"
+      : isSubmitted ? "submitted" : roundStatus === "cancelled" ? "withdrawn" : "completed";
   return { id: item.id, project_id: round.context.project.id, task_id: round.context.task_version.id,
     document_id: sourceDocument(round, item).id, assignee_user_id: userId, annotator_id: annotatorId,
-    status: submissionFor(round, latest, userId) ? "submitted" : latest ? "in_progress" : "assigned",
+    status,
     assigned_by_user_id: null, assigned_by: null, notes: null, target_version_id: null, structure_version_id: null, guideline_version_id: null,
     assignment_scope_key: `round:${round.context.round.id}:item:${item.id}`, metadata_: { round_id: round.context.round.id, dataset_item_id: item.dataset_item_id } };
 }
@@ -199,6 +208,7 @@ export function createPaperRoundAnnotationApi(options: {
   };
   const save = async (itemId: number, output: unknown, reopen = false): Promise<AnnotationDecision> => {
     const { round, item } = locate(itemId);
+    if (round.context.round.status !== "open") throw new Error("This annotation round is closed and cannot be modified.");
     const latest = ownLatest(round, item.id, userId);
     if (!reopen && submissionFor(round, latest, userId)) throw new Error("Reopen this submitted paper task before changing its annotations.");
     const decision = await addRoundDecision(round.context.project.id, { roundItemId: item.id, output,
@@ -228,6 +238,7 @@ export function createPaperRoundAnnotationApi(options: {
     const { item } = findTask(documentId, "doc_label");
     return serial(item.id, async () => {
       const { round } = locate(item.id);
+      if (round.context.round.status !== "open") throw new Error("This annotation round is closed and cannot be modified.");
       const values = taskLabels(round.context);
       if (!label.trim() || (values.length && !values.includes(label))) throw new Error("Choose a classification label configured for this task.");
       const latest = ownLatest(round, item.id, userId);
@@ -283,6 +294,7 @@ export function createPaperRoundAnnotationApi(options: {
     return serial(payload.assignment_id, async () => {
       let { round, item } = locate(payload.assignment_id!);
       validateProject(projectId, round);
+      if (round.context.round.status !== "open") throw new Error("This annotation round is closed and cannot be submitted.");
       if (sourceDocument(round, item).id !== documentId) throw new Error("The selected paper does not match this annotation task.");
       let latest = ownLatest(round, item.id, userId);
       if (!latest && paperRoundAnnotationType(round.context) === "entity") {
@@ -302,6 +314,7 @@ export function createPaperRoundAnnotationApi(options: {
   const reopenPersonalTaskAssignment: PaperAnnotationApi["reopenPersonalTaskAssignment"] = async (projectId, itemId) => serial(itemId, async () => {
     const { round } = locate(itemId);
     validateProject(projectId, round);
+    if (round.context.round.status !== "open") throw new Error("This annotation round is closed and cannot be reopened.");
     const latest = ownLatest(round, itemId, userId);
     if (!latest || !submissionFor(round, latest, userId)) throw new Error("Only a submitted paper task can be reopened.");
     await save(itemId, latest.output, true);
@@ -318,18 +331,23 @@ export default function PaperRoundWorkspace({ context, contexts, currentUserId, 
   overviewControls?: React.ReactNode;
   taskInventory?: React.ReactNode;
 }): React.ReactElement {
+  const fallbackNonPaperClosed =
+    context.round.status !== "open" &&
+    (context.round.assistance_policy !== "blind" || paperRoundAnnotationType(context) === null);
   const selectedContexts = selectPaperRoundContexts(context, contexts);
-  const loadKey = selectedContexts.map((item) => `${item.round.id}:${item.task_version.content_hash}`).join(",");
+  const loadKey = fallbackNonPaperClosed
+    ? `fallback:${context.round.id}:${context.round.status}`
+    : selectedContexts.map((item) => `${item.round.id}:${item.round.status}:${item.task_version.content_hash}`).join(",");
   const selectedContextsRef = useRef(selectedContexts);
   selectedContextsRef.current = selectedContexts;
   const [rounds, setRounds] = useState<LoadedPaperRound[]>([]);
   const roundsRef = useRef(rounds);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!fallbackNonPaperClosed);
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
-  const [genericRound, setGenericRound] = useState(false);
+  const [genericRound, setGenericRound] = useState(fallbackNonPaperClosed);
   const [searchParams, updateSearch] = useSearchState();
   const requestedDocumentRef = useRef(Number(searchParams.get("document")));
   requestedDocumentRef.current = Number(searchParams.get("document"));
@@ -340,6 +358,12 @@ export default function PaperRoundWorkspace({ context, contexts, currentUserId, 
   const mutationRevision = useRef(0);
   const updateRounds = useCallback((next: LoadedPaperRound[]) => { mutationRevision.current += 1; roundsRef.current = next; setRounds(next); }, []);
   const reload = useCallback(async () => {
+    if (fallbackNonPaperClosed) {
+      setGenericRound(true);
+      setLoadError(null);
+      setLoading(false);
+      return;
+    }
     const startedAt = ++loadRevision.current;
     const mutationsAtStart = mutationRevision.current;
     try {
@@ -372,8 +396,22 @@ export default function PaperRoundWorkspace({ context, contexts, currentUserId, 
       }
     } catch (caught) { if (startedAt === loadRevision.current) setLoadError(caught instanceof Error ? caught.message : "Could not load saved paper annotations."); }
     finally { if (startedAt === loadRevision.current) setLoading(false); }
-  }, [annotationId, annotatorId, currentUserId, context.project.id, context.round.id, context.round.dataset_version_id]);
-  useEffect(() => { setEditorError(null); setLoading(true); setRounds([]); roundsRef.current = []; setGenericRound(false); void reload(); return () => { loadRevision.current += 1; }; }, [loadKey, reload]);
+  }, [annotationId, annotatorId, currentUserId, context.project.id, context.round.id, context.round.dataset_version_id, fallbackNonPaperClosed]);
+  useEffect(() => {
+    setEditorError(null);
+    setRounds([]);
+    roundsRef.current = [];
+    if (fallbackNonPaperClosed) {
+      setGenericRound(true);
+      setLoadError(null);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setGenericRound(false);
+    void reload();
+    return () => { loadRevision.current += 1; };
+  }, [fallbackNonPaperClosed, loadKey, reload]);
 
   // The paper editor has one panel per annotation family. Extra tasks remain explicitly selectable.
   const visibleRounds = useMemo(() => (["doc_label", "entity"] as const).flatMap((type) => {
@@ -400,7 +438,7 @@ export default function PaperRoundWorkspace({ context, contexts, currentUserId, 
     getVisibleRounds: () => visibleRef.current.map((visible) => roundsRef.current.find((round) => round.context.round.id === visible.context.round.id)!).filter(Boolean),
     userId: currentUserId, annotatorId, annotationId }), [annotationId, annotatorId, currentUserId, updateRounds]);
 
-  if (genericRound && !loading) return <RoundWorkbench round={context.round} task={context.task_version} currentUserId={currentUserId} canManage={canManage} onClose={onClose} onRefresh={reload} />;
+  if (fallbackNonPaperClosed || (genericRound && !loading)) return <RoundWorkbench round={context.round} task={context.task_version} currentUserId={currentUserId} canManage={canManage} onClose={onClose} onRefresh={reload} />;
 
   return <div className="paper-round-workspace">
     {loadError ? <div role="alert" className="platform-error">{loadError}<button type="button" onClick={() => { setLoading(true); void reload(); }}>Retry loading papers</button></div> : null}

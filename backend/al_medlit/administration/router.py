@@ -19,7 +19,7 @@ from al_medlit.administration.schemas import (
     InstanceSettingsRead,
     InstanceSettingsUpdate,
 )
-from al_medlit.auth.cookies import set_session_cookies
+from al_medlit.auth.cookies import clear_session_cookies, set_session_cookies
 from al_medlit.auth.models import User
 from al_medlit.auth.schemas import ActionTokenRequest
 from al_medlit.core.database import get_db
@@ -53,7 +53,7 @@ def patch_settings(
 
 @admin_router.get("/users", response_model=AdminUserList)
 def list_users(
-    search: str | None = None,
+    search: str | None = Query(default=None, max_length=255),
     is_active: bool | None = None,
     status_filter: Literal["active", "inactive"] | None = Query(
         default=None,
@@ -196,12 +196,15 @@ def complete_account_action(
         password=payload.password,
     )
     db.commit()
+    if not result.authenticated:
+        # Whoever was signed in here before is not the account just completed.
+        clear_session_cookies(response)
+        return result
     user = db.get(User, result.user_id)
     assert user is not None
-    if user.is_active:
-        set_session_cookies(
-            response,
-            user_id=user.id,
-            session_version=user.session_version,
-        )
+    set_session_cookies(
+        response,
+        user_id=user.id,
+        session_version=user.session_version,
+    )
     return result

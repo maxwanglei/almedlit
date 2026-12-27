@@ -1,7 +1,14 @@
+from collections.abc import Mapping
+from typing import Any
+
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from al_medlit.annotation.models import Annotation, AnnotationCorrection
+from al_medlit.co_learning.error_guideline_learning.error_schema import (
+    describe_taxonomy_error_type,
+    diff_prediction_and_decision,
+)
 from al_medlit.co_learning.error_guideline_learning.guideline_writer import (
     draft_guideline_atom_from_pattern,
 )
@@ -24,7 +31,11 @@ from al_medlit.core.database import begin_savepoint
 from al_medlit.core.exceptions import ConflictError, ValidationError
 from al_medlit.corpus.models import Document
 from al_medlit.lineage.models import CorpusSnapshot, CorpusSnapshotDocument
+from al_medlit.workflow import models as wf_models
+from al_medlit.workflow.acquisition.pool_governance import protected_pool_splits
+from al_medlit.workflow.acquisition.producers import _resolve_item_document_id
 from al_medlit.workflow.services.holdout_queries import workflow_protected_document_exists
+from al_medlit.workflow.services.holdouts import protected_dataset_item_ids
 
 
 def create_error_pattern(db: Session, data: ErrorPatternCreate) -> ErrorPattern:
@@ -38,6 +49,8 @@ def create_error_pattern(db: Session, data: ErrorPatternCreate) -> ErrorPattern:
         task_type=data.task_type,
         error_type=data.error_type,
         label_type=data.label_type,
+        causal_stage=data.causal_stage,
+        field_role=data.field_role,
     ) is not None:
         raise ConflictError("An active error pattern already exists for this scope")
 
@@ -56,6 +69,8 @@ def create_error_pattern(db: Session, data: ErrorPatternCreate) -> ErrorPattern:
             task_type=data.task_type,
             error_type=data.error_type,
             label_type=data.label_type,
+            causal_stage=data.causal_stage,
+            field_role=data.field_role,
         ) is not None:
             raise ConflictError("An active error pattern already exists for this scope") from None
         raise
@@ -126,7 +141,12 @@ def _assert_document_not_holdout_protected(
         )
 
 
-def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection) -> ErrorPattern:
+def upsert_pattern_from_correction(
+    db: Session,
+    correction: AnnotationCorrection,
+    *,
+    commit: bool = True,
+) -> ErrorPattern:
     """Create or increment an ErrorPattern from an AnnotationCorrection.
 
     This is the first production hook: every adjudication/correction can feed the
@@ -151,11 +171,49 @@ def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection
     source_annotation = corrected or original
     task_type = source_annotation.annotation_type if source_annotation else "unknown"
     label_type = source_annotation.label if source_annotation else None
+    original_offsets = (
+        (original.start_offset, original.end_offset)
+        if original is not None
+        and (original.start_offset is not None or original.end_offset is not None)
+        else None
+    )
+    corrected_offsets = (
+        (corrected.start_offset, corrected.end_offset)
+        if corrected is not None
+        and (corrected.start_offset is not None or corrected.end_offset is not None)
+        else None
+    )
+    original_endpoints = (
+        (original.head_annotation_id, original.tail_annotation_id)
+        if original is not None and original.annotation_type == "relation"
+        else None
+    )
+    corrected_endpoints = (
+        (corrected.head_annotation_id, corrected.tail_annotation_id)
+        if corrected is not None and corrected.annotation_type == "relation"
+        else None
+    )
+    evidence_changed = bool(
+        original is not None
+        and corrected is not None
+        and (original.evidence or {}) != (corrected.evidence or {})
+    )
     error_type = correction.error_type or infer_error_type_from_correction(
         original_span=original.text_span if original else None,
         corrected_span=corrected.text_span if corrected else None,
         original_label=original.label if original else None,
         corrected_label=corrected.label if corrected else None,
+        evidence_changed=evidence_changed,
+        original_offsets=original_offsets,
+        corrected_offsets=corrected_offsets,
+        original_type=original.annotation_type if original else None,
+        corrected_type=corrected.annotation_type if corrected else None,
+        original_relation_endpoints=original_endpoints,
+        corrected_relation_endpoints=corrected_endpoints,
+        original_attributes=original.attributes if original else None,
+        corrected_attributes=corrected.attributes if corrected else None,
+        original_present=original is not None,
+        corrected_present=corrected is not None,
     )
 
     pattern = _find_active_error_pattern(
@@ -168,7 +226,10 @@ def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection
     )
 
     if pattern:
-        _append_correction_example(pattern, correction)
+        if _append_correction_example(pattern, correction) and _has_accepted_repair(
+            db, pattern.id
+        ):
+            pattern.repeat_count_after_repair = int(pattern.repeat_count_after_repair or 0) + 1
     else:
         pattern = ErrorPattern(
             project_id=correction.project_id,
@@ -196,11 +257,410 @@ def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection
             )
             if pattern is None:
                 raise
-            _append_correction_example(pattern, correction)
+            if _append_correction_example(pattern, correction) and _has_accepted_repair(
+                db, pattern.id
+            ):
+                pattern.repeat_count_after_repair = (
+                    int(pattern.repeat_count_after_repair or 0) + 1
+                )
 
-    db.commit()
-    db.refresh(pattern)
+    if commit:
+        db.commit()
+        db.refresh(pattern)
+    else:
+        db.flush()
     return pattern
+
+
+def _has_accepted_repair(db: Session, pattern_id: int) -> bool:
+    has_atom = (
+        db.query(GuidelineAtom.id)
+        .filter(
+            GuidelineAtom.error_pattern_id == pattern_id,
+            GuidelineAtom.status == "accepted",
+        )
+        .first()
+        is not None
+    )
+    if has_atom:
+        return True
+    return (
+        db.query(TrainingAction.id)
+        .filter(
+            TrainingAction.error_pattern_id == pattern_id,
+            TrainingAction.status.in_(("completed", "applied")),
+        )
+        .first()
+        is not None
+    )
+
+
+def _is_round_item_holdout_or_protected(
+    db: Session,
+    *,
+    project_id: int,
+    dataset_item: wf_models.DatasetItem,
+    task_version_id: int,
+) -> bool:
+    if dataset_item.id in protected_dataset_item_ids(db, [dataset_item], task_version_id):
+        return True
+
+    for split_map in (
+        db.query(wf_models.SplitMap)
+        .filter(
+            wf_models.SplitMap.project_id == project_id,
+            wf_models.SplitMap.dataset_version_id == dataset_item.dataset_version_id,
+        )
+        .all()
+    ):
+        assigned = (split_map.assignments or {}).get(dataset_item.stable_key)
+        if assigned in (protected_pool_splits(split_map) | {"test", "check", "reserve"}):
+            return True
+
+    doc_id = _resolve_item_document_id(dataset_item)
+    if doc_id is not None:
+        try:
+            _assert_document_not_holdout_protected(
+                db,
+                project_id=project_id,
+                document_id=doc_id,
+            )
+        except ValidationError:
+            return True
+    return False
+
+
+def _resolve_reference_candidate_for_decision(
+    db: Session,
+    *,
+    decision: wf_models.RoundAnnotationDecision,
+    round_item: wf_models.RoundItem,
+    annotation_round: wf_models.AnnotationRound,
+) -> wf_models.FeedbackCandidate | None:
+    linked_fb_dec = (
+        db.query(wf_models.FeedbackDecision)
+        .filter(
+            wf_models.FeedbackDecision.project_id == decision.project_id,
+            wf_models.FeedbackDecision.round_annotation_decision_id == decision.id,
+        )
+        .first()
+    )
+    if linked_fb_dec is not None:
+        exposure = db.get(wf_models.FeedbackExposure, linked_fb_dec.feedback_exposure_id)
+        if exposure is not None:
+            cand = db.get(wf_models.FeedbackCandidate, exposure.feedback_candidate_id)
+            if (
+                cand is not None
+                and cand.project_id == decision.project_id
+                and not cand.output_is_placeholder
+            ):
+                return cand
+
+    if annotation_round.feedback_set_version_id is None:
+        return None
+    candidates = (
+        db.query(wf_models.FeedbackCandidate)
+        .filter(
+            wf_models.FeedbackCandidate.project_id == decision.project_id,
+            wf_models.FeedbackCandidate.feedback_set_version_id
+            == annotation_round.feedback_set_version_id,
+            wf_models.FeedbackCandidate.dataset_item_id == round_item.dataset_item_id,
+        )
+        .order_by(wf_models.FeedbackCandidate.id)
+        .all()
+    )
+    # Placeholders are not predictions, so they cannot be the reference for an error.
+    candidates = [cand for cand in candidates if not cand.output_is_placeholder]
+    for cand in candidates:
+        if cand.candidate_key == "primary":
+            return cand
+    return candidates[0] if candidates else None
+
+
+def _extract_error_entries_for_round_decision(
+    *,
+    task: wf_models.TaskVersion,
+    decision: wf_models.RoundAnnotationDecision,
+    candidate: wf_models.FeedbackCandidate | None,
+) -> list[dict[str, Any]]:
+    tags = decision.error_tags if isinstance(decision.error_tags, Mapping) else {}
+    default_stage = tags.get("causal_stage", tags.get("attribution"))
+    clean_default_stage = (
+        default_stage.strip()
+        if isinstance(default_stage, str) and default_stage.strip()
+        else None
+    )
+    default_role = tags.get("field_role")
+    clean_default_role = (
+        default_role.strip()
+        if isinstance(default_role, str) and default_role.strip()
+        else None
+    )
+    default_label = tags.get("label_type")
+    clean_default_label = (
+        default_label.strip()
+        if isinstance(default_label, str) and default_label.strip()
+        else None
+    )
+    default_severity = (
+        tags["severity"].strip()
+        if isinstance(tags.get("severity"), str) and tags["severity"].strip()
+        else "medium"
+    )
+    default_method = (
+        tags["attribution_method"].strip()
+        if isinstance(tags.get("attribution_method"), str) and tags["attribution_method"].strip()
+        else ("human_tagged" if tags else "rule_diff")
+    )
+
+    explicit_entries: list[dict[str, Any]] = []
+    if isinstance(tags.get("errors"), list):
+        for raw_err in tags["errors"]:
+            if isinstance(raw_err, Mapping) and isinstance(raw_err.get("error_type"), str):
+                et = raw_err["error_type"].strip()
+                if not et:
+                    continue
+                st = raw_err.get("causal_stage", raw_err.get("attribution", clean_default_stage))
+                fr = raw_err.get("field_role", clean_default_role)
+                lt = raw_err.get("label_type", clean_default_label)
+                sev = raw_err.get("severity", default_severity)
+                meth = raw_err.get("attribution_method", "human_tagged")
+                explicit_entries.append(
+                    {
+                        "error_type": et,
+                        "causal_stage": st.strip() if isinstance(st, str) and st.strip() else None,
+                        "field_role": fr.strip() if isinstance(fr, str) and fr.strip() else None,
+                        "label_type": lt.strip() if isinstance(lt, str) and lt.strip() else None,
+                        "severity": (
+                            sev.strip() if isinstance(sev, str) and sev.strip() else "medium"
+                        ),
+                        "attribution_method": (
+                            meth.strip()
+                            if isinstance(meth, str) and meth.strip()
+                            else "human_tagged"
+                        ),
+                    }
+                )
+    elif isinstance(tags.get("error_types"), list):
+        for raw_et in tags["error_types"]:
+            if isinstance(raw_et, str) and raw_et.strip():
+                explicit_entries.append(
+                    {
+                        "error_type": raw_et.strip(),
+                        "causal_stage": clean_default_stage,
+                        "field_role": clean_default_role,
+                        "label_type": clean_default_label,
+                        "severity": default_severity,
+                        "attribution_method": "human_tagged",
+                    }
+                )
+    elif isinstance(tags.get("error_type"), str) and tags["error_type"].strip():
+        explicit_entries.append(
+            {
+                "error_type": tags["error_type"].strip(),
+                "causal_stage": clean_default_stage,
+                "field_role": clean_default_role,
+                "label_type": clean_default_label,
+                "severity": default_severity,
+                "attribution_method": "human_tagged",
+            }
+        )
+
+    if explicit_entries:
+        return explicit_entries
+
+    if candidate is None:
+        return []
+
+    diffed = diff_prediction_and_decision(
+        task.task_kind,
+        candidate.output,
+        decision.output,
+        output_schema=task.output_schema if isinstance(task.output_schema, dict) else None,
+    )
+    resolved: list[dict[str, Any]] = []
+    for entry in diffed:
+        resolved.append(
+            {
+                "error_type": entry["error_type"],
+                "causal_stage": clean_default_stage or entry.get("causal_stage"),
+                "field_role": entry.get("field_role") or clean_default_role,
+                "label_type": entry.get("label_type") or clean_default_label,
+                "severity": default_severity,
+                "attribution_method": (
+                    default_method
+                    if clean_default_stage is not None
+                    else entry.get("attribution_method", "rule_diff")
+                ),
+            }
+        )
+    return resolved
+
+
+def _append_decision_example(
+    pattern: ErrorPattern,
+    *,
+    decision: wf_models.RoundAnnotationDecision,
+    round_item: wf_models.RoundItem,
+    dataset_item: wf_models.DatasetItem,
+) -> bool:
+    example_ids = list(pattern.example_ids or [])
+    if any(
+        isinstance(ex, Mapping) and ex.get("decision_id") == decision.id
+        for ex in example_ids
+    ):
+        return False
+    example_ids.append(
+        {
+            "decision_id": decision.id,
+            "round_item_id": round_item.id,
+            "dataset_item_id": dataset_item.id,
+            "stable_key": dataset_item.stable_key,
+        }
+    )
+    pattern.example_count = int(pattern.example_count or 0) + 1
+    pattern.example_ids = example_ids
+    return True
+
+
+def upsert_patterns_from_round_decision(
+    db: Session,
+    decision: wf_models.RoundAnnotationDecision,
+    *,
+    commit: bool = True,
+) -> list[ErrorPattern]:
+    """Record or increment stage-aware ErrorPatterns from a RoundAnnotationDecision.
+
+    Strictly skips any holdout, protected, check, or reserve dataset items.
+    """
+    round_item = db.get(wf_models.RoundItem, decision.round_item_id)
+    if round_item is None or round_item.project_id != decision.project_id:
+        return []
+    annotation_round = db.get(wf_models.AnnotationRound, round_item.annotation_round_id)
+    if annotation_round is None or annotation_round.project_id != decision.project_id:
+        return []
+    dataset_item = db.get(wf_models.DatasetItem, round_item.dataset_item_id)
+    if dataset_item is None or dataset_item.project_id != decision.project_id:
+        return []
+    task = db.get(wf_models.TaskVersion, annotation_round.task_version_id)
+    if task is None or task.project_id != decision.project_id:
+        return []
+
+    if _is_round_item_holdout_or_protected(
+        db,
+        project_id=decision.project_id,
+        dataset_item=dataset_item,
+        task_version_id=task.id,
+    ):
+        return []
+
+    candidate = _resolve_reference_candidate_for_decision(
+        db,
+        decision=decision,
+        round_item=round_item,
+        annotation_round=annotation_round,
+    )
+    entries = _extract_error_entries_for_round_decision(
+        task=task,
+        decision=decision,
+        candidate=candidate,
+    )
+    if not entries:
+        return []
+
+    deduped_entries: dict[tuple[str, str | None, str | None, str | None], dict[str, Any]] = {}
+    for entry in entries:
+        scope_key = (
+            entry["error_type"],
+            entry["label_type"],
+            entry["causal_stage"],
+            entry["field_role"],
+        )
+        deduped_entries.setdefault(scope_key, entry)
+
+    upserted: list[ErrorPattern] = []
+    task_type = task.task_kind
+    for entry in deduped_entries.values():
+        pattern = _find_active_error_pattern(
+            db,
+            project_id=decision.project_id,
+            task_type=task_type,
+            error_type=entry["error_type"],
+            label_type=entry["label_type"],
+            causal_stage=entry["causal_stage"],
+            field_role=entry["field_role"],
+            for_update=True,
+        )
+        if pattern is not None:
+            added = _append_decision_example(
+                pattern,
+                decision=decision,
+                round_item=round_item,
+                dataset_item=dataset_item,
+            )
+            if added and _has_accepted_repair(db, pattern.id):
+                pattern.repeat_count_after_repair = (
+                    int(pattern.repeat_count_after_repair or 0) + 1
+                )
+        else:
+            pattern = ErrorPattern(
+                project_id=decision.project_id,
+                task_type=task_type,
+                error_type=entry["error_type"],
+                label_type=entry["label_type"],
+                causal_stage=entry["causal_stage"],
+                field_role=entry["field_role"],
+                attribution_method=entry["attribution_method"],
+                repeat_count_after_repair=0,
+                description=describe_taxonomy_error_type(entry["error_type"]),
+                example_count=1,
+                severity=entry["severity"],
+                detected_from=f"round_{decision.decision_kind}",
+                example_ids=[
+                    {
+                        "decision_id": decision.id,
+                        "round_item_id": round_item.id,
+                        "dataset_item_id": dataset_item.id,
+                        "stable_key": dataset_item.stable_key,
+                    }
+                ],
+            )
+            try:
+                with begin_savepoint(db):
+                    db.add(pattern)
+                    db.flush()
+            except IntegrityError:
+                pattern = _find_active_error_pattern(
+                    db,
+                    project_id=decision.project_id,
+                    task_type=task_type,
+                    error_type=entry["error_type"],
+                    label_type=entry["label_type"],
+                    causal_stage=entry["causal_stage"],
+                    field_role=entry["field_role"],
+                    for_update=True,
+                )
+                if pattern is None:
+                    raise
+                added = _append_decision_example(
+                    pattern,
+                    decision=decision,
+                    round_item=round_item,
+                    dataset_item=dataset_item,
+                )
+                if added and _has_accepted_repair(db, pattern.id):
+                    pattern.repeat_count_after_repair = (
+                        int(pattern.repeat_count_after_repair or 0) + 1
+                    )
+        upserted.append(pattern)
+
+    if commit:
+        db.commit()
+        for pattern in upserted:
+            db.refresh(pattern)
+    else:
+        db.flush()
+    return upserted
 
 
 def _find_active_error_pattern(
@@ -210,15 +670,19 @@ def _find_active_error_pattern(
     task_type: str,
     error_type: str,
     label_type: str | None,
+    causal_stage: str | None = None,
+    field_role: str | None = None,
     for_update: bool = False,
 ) -> ErrorPattern | None:
     query = db.query(ErrorPattern).filter(
         ErrorPattern.project_id == project_id,
         ErrorPattern.task_type == task_type,
         ErrorPattern.error_type == error_type,
-        ErrorPattern.label_type == label_type,
         ErrorPattern.status == "active",
     )
+    query = _filter_optional_value(query, ErrorPattern.label_type, label_type)
+    query = _filter_optional_value(query, ErrorPattern.causal_stage, causal_stage)
+    query = _filter_optional_value(query, ErrorPattern.field_role, field_role)
     if for_update:
         query = query.populate_existing().with_for_update()
     return query.one_or_none()
@@ -323,6 +787,27 @@ def approve_guideline_atom(db: Session, atom_id: int, approved_by: str) -> Guide
     # When a guideline atom is accepted, create a default micro-question and training action.
     _ensure_default_micro_question_template(db, atom)
     _ensure_default_training_action(db, atom)
+
+    db.commit()
+    db.refresh(atom)
+    return atom
+
+
+def reject_guideline_atom(db: Session, atom_id: int) -> GuidelineAtom:
+    atom = (
+        db.query(GuidelineAtom)
+        .filter(GuidelineAtom.id == atom_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if atom is None:
+        raise ValueError("GuidelineAtom not found")
+
+    if atom.status == "accepted":
+        raise ConflictError("Accepted guideline atoms cannot be rejected")
+    if atom.status != "rejected":
+        atom.status = "rejected"
 
     db.commit()
     db.refresh(atom)
@@ -527,6 +1012,8 @@ def _find_matching_error_pattern(
         .order_by(ErrorPattern.created_at.desc())
     )
     query = _filter_optional_value(query, ErrorPattern.label_type, data.label_type)
+    query = _filter_optional_value(query, ErrorPattern.causal_stage, data.causal_stage)
+    query = _filter_optional_value(query, ErrorPattern.field_role, data.field_role)
 
     for pattern in query.all():
         if (
@@ -534,6 +1021,8 @@ def _find_matching_error_pattern(
             and pattern.example_count == data.example_count
             and pattern.severity == data.severity
             and pattern.detected_from == data.detected_from
+            and pattern.attribution_method == data.attribution_method
+            and pattern.repeat_count_after_repair == data.repeat_count_after_repair
             and pattern.example_ids == data.example_ids
             and pattern.metadata_ == data.metadata_
         ):

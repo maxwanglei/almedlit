@@ -94,8 +94,12 @@ class EvidenceVocabulary:
         sentence_tokens = list(self.tokenize(sentence))
         if self.payload.target_conditioning:
             target_tokens = list(self.tokenize(target_text))
-            # Always reserve a position for the sentence when it is non-empty.
-            target_budget = max(0, max_tokens - 3)
+            # Cap target length to at most half the non-marker budget so long targets
+            # cannot crowd out the sentence tokens.
+            content_budget = max(0, max_tokens - 2)
+            target_budget = content_budget // 2
+            if sentence_tokens and content_budget >= 2:
+                target_budget = min(target_budget, content_budget - 1)
             tokens = [TARGET_TOKEN, *target_tokens[:target_budget], SEPARATOR_TOKEN]
             tokens.extend(sentence_tokens[: max(0, max_tokens - len(tokens))])
         else:

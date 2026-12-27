@@ -2,9 +2,11 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from al_medlit.administration.events import record_admin_event
 from al_medlit.administration.policy import get_effective_policy
 from al_medlit.auth import service
 from al_medlit.auth.cookies import (
+    CSRF_COOKIE_NAME,
     SESSION_COOKIE_NAME,
     clear_session_cookies,
     set_session_cookies,
@@ -44,13 +46,24 @@ def register(
     try:
         user = service.register_user(db, payload)
         if payload.workspace_kind == "team":
-            workspace_service.create_team_workspace(
+            workspace = workspace_service.create_team_workspace(
                 db,
                 user,
                 payload.workspace_name or "",
             )
         else:
-            workspace_service.create_personal_workspace(db, user)
+            workspace = workspace_service.create_personal_workspace(db, user)
+        record_admin_event(
+            db,
+            event_type="account.self_registered",
+            actor_user_id=user.id,
+            target_user_id=user.id,
+            workspace_id=workspace.id,
+            details={
+                "username": user.username[:120],
+                "workspace_kind": payload.workspace_kind,
+            },
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -90,14 +103,21 @@ def login(
 
 @router.post("/logout", response_model=SessionResponse)
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
-    if request.cookies.get(SESSION_COOKIE_NAME):
+    clear_session_cookies(response)
+    authorization = request.headers.get("authorization")
+    # A bearer token takes precedence over the cookie, and another site cannot
+    # attach one, so the cookie CSRF check does not apply to it.
+    bearer = (authorization or "").lower().startswith("bearer ")
+    if not bearer and request.cookies.get(SESSION_COOKIE_NAME):
+        if not request.cookies.get(CSRF_COOKIE_NAME):
+            # The browser dropped the readable half of the pair. Script cannot
+            # delete the HttpOnly half, so an error here would leave the user
+            # signed in for good. Forget the cookie, but do not revoke other
+            # sessions on an unverified request.
+            return SessionResponse(authenticated=False)
         validate_cookie_csrf(request)
     try:
-        user = get_current_user(
-            request=request,
-            authorization=request.headers.get("authorization"),
-            db=db,
-        )
+        user = get_current_user(request=request, authorization=authorization, db=db)
     except UnauthorizedError:
         user = None
     if user is not None:
@@ -110,7 +130,6 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
         )
         user.session_version += 1
         db.commit()
-    clear_session_cookies(response)
     return SessionResponse(authenticated=False)
 
 

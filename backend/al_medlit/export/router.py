@@ -9,8 +9,8 @@ from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_project_member, lock_project_member_for_mutation
 from al_medlit.core.database import get_db
-from al_medlit.core.exceptions import UnauthorizedError
-from al_medlit.core.storage import ObjectStorage, get_object_storage
+from al_medlit.core.exceptions import NotFoundError, UnauthorizedError
+from al_medlit.core.storage import ObjectNotFoundError, ObjectStorage, get_object_storage
 from al_medlit.export import service
 from al_medlit.export.registry import export_formats
 from al_medlit.export.schemas import ExportCreate, ExportFormatRead
@@ -123,12 +123,27 @@ def download_export(
         CorpusSnapshotDocument.split == "test",
     ).first() is not None:
         assert_project_member(db, current_user, export.project_id, min_role="manager")
+    artifact = export.artifact
+    storage_key = artifact.storage_key
+    content_type = artifact.content_type
+    content_hash = artifact.content_hash
+    _ = artifact.size_bytes
+    file_name = export.file_name
+    # Detach loaded export/artifact metadata and return the DB connection to
+    # the pool before storage checksum verification and body streaming.
+    db.expunge(artifact)
+    db.expunge(export)
+    db.close()
     service.verify_export(storage, export)
+    try:
+        stream = storage.iter_bytes(storage_key)
+    except ObjectNotFoundError as exc:
+        raise NotFoundError("Export object not found") from exc
     return StreamingResponse(
-        storage.iter_bytes(export.artifact.storage_key),
-        media_type=export.artifact.content_type,
+        stream,
+        media_type=content_type,
         headers={
-            "Content-Disposition": _download_content_disposition(export.file_name),
-            "X-Checksum-SHA256": export.artifact.content_hash,
+            "Content-Disposition": _download_content_disposition(file_name),
+            "X-Checksum-SHA256": content_hash,
         },
     )

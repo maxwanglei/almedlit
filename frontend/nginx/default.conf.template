@@ -19,7 +19,7 @@ server {
 
     # Reject encoded path separators on /api/ before URI normalization bypasses
     # edge rate-limiting or log-redaction rules.
-    if ($al_medlit_raw_path ~* "^/api/.*(?:%2f|%5c)") {
+    if ($al_medlit_encoded_api_separator) {
         return 400;
     }
 
@@ -37,7 +37,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $al_medlit_forwarded_for;
+        # The realip module already resolved $remote_addr to the client, so
+        # never append to the header the client sent.
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $al_medlit_forwarded_proto;
     }
 
@@ -45,6 +47,10 @@ server {
     index index.html;
 
     location ~ ^/api/projects/[0-9]+/base-models/upload/?$ {
+        limit_req zone=al_medlit_upload_req burst=5 nodelay;
+        limit_req_status 429;
+        limit_conn al_medlit_upload_conn 2;
+        limit_conn_status 429;
         client_max_body_size 65g;
         proxy_request_buffering off;
         proxy_read_timeout 3600s;
@@ -53,7 +59,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $al_medlit_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $al_medlit_forwarded_proto;
     }
 
@@ -66,7 +72,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $al_medlit_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $al_medlit_forwarded_proto;
     }
 

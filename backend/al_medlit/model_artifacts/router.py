@@ -5,10 +5,11 @@ from collections.abc import Iterator
 from json import JSONDecodeError
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.orm import Session, contains_eager, selectinload
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
@@ -44,9 +45,94 @@ from al_medlit.workspace.capability_dependencies import enforce_capability
 router = APIRouter(tags=["model-artifacts"])
 logger = logging.getLogger(__name__)
 
+MAX_BASE_MODEL_UPLOAD_BYTES = (
+    service.MAX_PACKAGE_TOTAL_BYTES
+    + service.MAX_MODEL_METADATA_JSON_BYTES
+    + 16 * 1024 * 1024
+)
+
+
+def require_base_model_upload_access(
+    request: Request,
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    assert_project_member(db, current_user, project_id, min_role="manager")
+    enforce_capability(db, project_id=project_id, key="training")
+    # Close the read transaction before streaming the multipart request body.
+    db.rollback()
+    content_lengths = request.headers.getlist("content-length")
+    if not content_lengths:
+        raise HTTPException(
+            status_code=status.HTTP_411_LENGTH_REQUIRED,
+            detail="Content-Length header is required for base-model uploads",
+        )
+    if len(content_lengths) != 1 or "transfer-encoding" in request.headers:
+        raise ValidationError("Invalid Content-Length header")
+    raw_content_length = content_lengths[0].strip()
+    if (
+        not raw_content_length
+        or not raw_content_length.isascii()
+        or not raw_content_length.isdigit()
+    ):
+        raise ValidationError("Invalid Content-Length header")
+    content_length = int(raw_content_length)
+    if content_length > MAX_BASE_MODEL_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                "Base-model upload exceeds maximum size of "
+                f"{MAX_BASE_MODEL_UPLOAD_BYTES} bytes"
+            ),
+        )
+    return current_user
+
+
+async def read_base_model_upload_form(
+    request: Request,
+    _authorized_user: User = Depends(require_base_model_upload_access),
+) -> tuple[str, list[StarletteUploadFile]]:
+    form = await request.form(max_part_size=MAX_BASE_MODEL_UPLOAD_BYTES)
+    try:
+        metadata = form.get("metadata")
+        if not isinstance(metadata, str):
+            raise ValidationError("Base-model upload requires metadata")
+        raw_files = form.getlist("files")
+        if not raw_files or not all(
+            isinstance(item, StarletteUploadFile) for item in raw_files
+        ):
+            raise ValidationError("Base-model upload requires at least one file")
+        files = [item for item in raw_files if isinstance(item, StarletteUploadFile)]
+        kept_ids = {id(item) for item in files}
+        for _key, value in form.multi_items():
+            if isinstance(value, StarletteUploadFile) and id(value) not in kept_ids:
+                await value.close()
+        return metadata, files
+    except BaseException:
+        await form.close()
+        raise
+
 
 def _manager_access(current_user: User, member) -> bool:
     return current_user.is_superuser or member.role in {"manager", "admin"}
+
+
+def _make_manager_training_write_guard(
+    db: Session,
+    current_user: User,
+    project_id: int,
+):
+    def _authorize() -> None:
+        lock_project_member_for_mutation(
+            db,
+            current_user,
+            project_id,
+            min_role="manager",
+        )
+        enforce_capability(db, project_id=project_id, key="training")
+
+    return _authorize
 
 
 def _package_or_404(db: Session, package_id: int) -> ArtifactPackage:
@@ -212,29 +298,39 @@ def download_artifact_package_file(
     if package_file is None or package_file.package_id != package.id:
         raise NotFoundError("Package file not found")
     byte_range = _parse_range(range_header, package_file.size_bytes)
-    stream = service.open_package_blob_stream(storage, package_file.blob)
+    blob = package_file.blob
+    if blob is None or blob.status == "purged":
+        raise ConflictError("Package file payload is no longer available")
+    blob_storage_key = blob.storage_key
+    size_bytes = package_file.size_bytes
+    checksum_sha256 = package_file.checksum_sha256
+    filename = package_file.relative_path.rsplit("/", 1)[-1]
+    content_type = package_file.content_type
+    # Release the DB connection back to the pool before any object-storage I/O
+    # or response body streaming begins.
+    db.close()
+    stream = service.open_package_blob_stream_by_key(storage, blob_storage_key)
     response_status = status.HTTP_200_OK
-    content_length = package_file.size_bytes
+    content_length = size_bytes
     headers = {
         "Accept-Ranges": "bytes",
-        "ETag": f'"sha256:{package_file.checksum_sha256}"',
-        "X-Checksum-SHA256": package_file.checksum_sha256,
+        "ETag": f'"sha256:{checksum_sha256}"',
+        "X-Checksum-SHA256": checksum_sha256,
         "Content-Disposition": (
-            "attachment; filename*=UTF-8''"
-            + quote(package_file.relative_path.rsplit("/", 1)[-1])
+            "attachment; filename*=UTF-8''" + quote(filename)
         ),
     }
     if byte_range is not None:
         start, end = byte_range
         response_status = status.HTTP_206_PARTIAL_CONTENT
         content_length = end - start + 1
-        headers["Content-Range"] = f"bytes {start}-{end}/{package_file.size_bytes}"
+        headers["Content-Range"] = f"bytes {start}-{end}/{size_bytes}"
         stream = _slice_stream(stream, start=start, end=end)
     headers["Content-Length"] = str(content_length)
     return StreamingResponse(
         stream,
         status_code=response_status,
-        media_type=package_file.content_type,
+        media_type=content_type,
         headers=headers,
     )
 
@@ -436,19 +532,24 @@ def import_base_model(
     db: Session = Depends(get_db),
     storage: ObjectStorage = Depends(get_object_storage),
 ):
-    lock_project_member_for_mutation(
+    actor_user_id = current_user.id
+    assert_project_member(
         db,
         current_user,
         project_id,
         min_role="manager",
     )
     enforce_capability(db, project_id=project_id, key="training")
+    db.rollback()
     asset = service.import_base_model_from_package(
         db,
         storage,
         project_id=project_id,
         data=data,
-        actor_user_id=current_user.id,
+        actor_user_id=actor_user_id,
+        authorize_write=_make_manager_training_write_guard(
+            db, current_user, project_id
+        ),
     )
     db.commit()
     db.refresh(asset)
@@ -459,34 +560,68 @@ def import_base_model(
     "/projects/{project_id}/base-models/upload",
     response_model=BaseModelAssetRead,
     status_code=status.HTTP_201_CREATED,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "metadata": {
+                                "type": "string",
+                                "title": "Metadata",
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "contentMediaType": "application/octet-stream",
+                                },
+                                "title": "Files",
+                            },
+                        },
+                        "required": ["metadata", "files"],
+                    }
+                }
+            },
+        }
+    },
 )
 def upload_base_model(
     project_id: int,
-    metadata: str = Form(...),
-    files: list[UploadFile] = File(...),
-    current_user: User = Depends(get_current_user),
+    upload_form: tuple[str, list[StarletteUploadFile]] = Depends(
+        read_base_model_upload_form
+    ),
+    current_user: User = Depends(require_base_model_upload_access),
     db: Session = Depends(get_db),
     storage: ObjectStorage = Depends(get_object_storage),
 ):
-    lock_project_member_for_mutation(
-        db,
-        current_user,
-        project_id,
-        min_role="manager",
-    )
-    enforce_capability(db, project_id=project_id, key="training")
+    metadata, files = upload_form
     try:
-        data = BaseModelUploadCreate.model_validate_json(metadata)
-    except (PydanticValidationError, JSONDecodeError, ValueError) as exc:
-        raise ValidationError("Invalid base-model upload metadata") from exc
-    try:
+        actor_user_id = current_user.id
+        assert_project_member(
+            db,
+            current_user,
+            project_id,
+            min_role="manager",
+        )
+        enforce_capability(db, project_id=project_id, key="training")
+        db.rollback()
+        try:
+            data = BaseModelUploadCreate.model_validate_json(metadata)
+        except (PydanticValidationError, JSONDecodeError, ValueError) as exc:
+            raise ValidationError("Invalid base-model upload metadata") from exc
         asset = service.publish_uploaded_base_model(
             db,
             storage,
             project_id=project_id,
             data=data,
             sources=[item.file for item in files],
-            actor_user_id=current_user.id,
+            actor_user_id=actor_user_id,
+            authorize_write=_make_manager_training_write_guard(
+                db, current_user, project_id
+            ),
         )
         db.commit()
         db.refresh(asset)
@@ -562,20 +697,25 @@ def migrate_legacy_checkpoint_packages(
     db: Session = Depends(get_db),
     storage: ObjectStorage = Depends(get_object_storage),
 ):
-    lock_project_member_for_mutation(
+    actor_user_id = current_user.id
+    assert_project_member(
         db,
         current_user,
         project_id,
         min_role="manager",
     )
     enforce_capability(db, project_id=project_id, key="training")
+    db.rollback()
     result = service.migrate_legacy_checkpoints(
         db,
         storage,
         project_id=project_id,
         checkpoint_id=checkpoint_id,
         limit=limit,
-        actor_user_id=current_user.id,
+        actor_user_id=actor_user_id,
+        authorize_write=_make_manager_training_write_guard(
+            db, current_user, project_id
+        ),
     )
     db.commit()
     return result

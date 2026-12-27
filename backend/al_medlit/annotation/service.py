@@ -1,3 +1,5 @@
+from collections.abc import Collection
+
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -15,11 +17,19 @@ from al_medlit.auth.tenancy import (
 )
 from al_medlit.core.database import begin_savepoint
 from al_medlit.core.events import event_bus
-from al_medlit.core.exceptions import ConflictError, ForbiddenError
-from al_medlit.corpus.models import Document, DocumentStructureVersion
+from al_medlit.core.exceptions import ConflictError, ForbiddenError, ValidationError
+from al_medlit.corpus.models import Document, DocumentSection, DocumentStructureVersion
 from al_medlit.evidence.models import EvidenceBlockAnnotation
 from al_medlit.guideline.models import GuidelineVersion
-from al_medlit.project.models import Project, ProjectTask
+from al_medlit.project.models import Project, ProjectTask, TaskAssignment
+from al_medlit.submission.models import AnnotationSubmission
+
+_FINALIZED_ASSIGNMENT_STATUSES = (
+    "submitted",
+    "adjudication_ready",
+    "adjudicated",
+    "completed",
+)
 
 
 class AnnotationInUseError(ConflictError):
@@ -253,9 +263,24 @@ def _validate_project_annotation_config(
         )
 
     label = values["label"]
-    allowed_labels = {label_def.get("name") for label_def in task.labels}
+    allowed_labels = {
+        label_def.get("name")
+        for label_def in (task.labels or [])
+        if isinstance(label_def, dict)
+    }
     if annotation_type == "evidence_block" and label == "evidence_block":
-        pass
+        evidence_block = values.get("evidence_block")
+        block_labels = (
+            evidence_block.get("labels")
+            if isinstance(evidence_block, dict)
+            else None
+        )
+        for block_label in block_labels or ():
+            if block_label not in allowed_labels:
+                raise ValidationError(
+                    f"Label '{block_label}' is not enabled for {annotation_type} "
+                    f"task in project {project.id}"
+                )
     elif label not in allowed_labels:
         raise annotation_types.AnnotationValidationError(
             f"Label '{label}' is not enabled for {annotation_type} task in project {project.id}"
@@ -374,6 +399,97 @@ def _validate_span(values: dict, document: Document) -> None:
         )
 
 
+def _document_table_locators(
+    db: Session,
+    document: Document,
+    structure_version_id: int | None,
+) -> dict[str, dict]:
+    resolved_sv_id = (
+        structure_version_id
+        if structure_version_id is not None
+        else document.active_structure_version_id
+    )
+    tables: dict[str, dict] = {}
+    if resolved_sv_id is not None:
+        rows = (
+            db.query(DocumentSection.locator)
+            .filter(
+                DocumentSection.structure_version_id == resolved_sv_id,
+                DocumentSection.kind == "table",
+            )
+            .all()
+        )
+        for (locator,) in rows:
+            if isinstance(locator, dict):
+                raw_id = locator.get("table_id")
+                if isinstance(raw_id, str) and raw_id.strip():
+                    tables[raw_id.strip()] = locator
+    if not tables:
+        metadata = document.metadata_ if isinstance(document.metadata_, dict) else {}
+        source = metadata.get("structure_source")
+        raw_tables = source.get("tables") if isinstance(source, dict) else None
+        if isinstance(raw_tables, list):
+            for raw_table in raw_tables:
+                if isinstance(raw_table, dict):
+                    raw_id = raw_table.get("table_id")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        tables[raw_id.strip()] = raw_table
+    return tables
+
+
+def _validate_table_cell_document_locator(
+    db: Session,
+    values: dict,
+    document: Document,
+) -> None:
+    if values.get("annotation_type") != "table_cell":
+        return
+    attributes = values.get("attributes")
+    if not isinstance(attributes, dict) or "cell_locator" not in attributes:
+        return
+    locator = attributes["cell_locator"]
+    if not isinstance(locator, dict):
+        return
+    table_id = str(locator["table_id"]).strip()
+    row_index = int(locator["row_index"])
+    col_index = int(locator["col_index"])
+
+    tables = _document_table_locators(
+        db,
+        document,
+        values.get("structure_version_id"),
+    )
+    table = tables.get(table_id)
+    if table is None:
+        raise annotation_types.AnnotationValidationError(
+            f"table_cell cell_locator.table_id '{table_id}' does not match any "
+            f"table on document {document.id}"
+        )
+
+    raw_headers = table.get("headers")
+    headers = raw_headers if isinstance(raw_headers, list) else []
+    raw_rows = table.get("rows")
+    rows = raw_rows if isinstance(raw_rows, list) else []
+    row_limit = len(rows) + (1 if headers else 0)
+    col_limit = max(
+        [
+            len(headers),
+            *(len(row) for row in rows if isinstance(row, (list, dict))),
+        ],
+        default=0,
+    )
+    if row_index < 0 or row_index >= row_limit:
+        raise annotation_types.AnnotationValidationError(
+            f"table_cell cell_locator.row_index {row_index} is out of bounds "
+            f"for table '{table_id}' (rows: {row_limit})"
+        )
+    if col_index < 0 or col_index >= col_limit:
+        raise annotation_types.AnnotationValidationError(
+            f"table_cell cell_locator.col_index {col_index} is out of bounds "
+            f"for table '{table_id}' (cols: {col_limit})"
+        )
+
+
 def _validate_correction_references(db: Session, values: dict) -> None:
     project_id = values["project_id"]
     document_id = values["document_id"]
@@ -444,7 +560,12 @@ def create_annotation(
             )
         payload["structure_version_id"] = evidence_payload["structure_version_id"]
         _validate_project_annotation_config(
-            db, {**payload, "label": "evidence_block"}
+            db,
+            {
+                **payload,
+                "label": "evidence_block",
+                "evidence_block": evidence_payload,
+            },
         )
         from al_medlit.evidence.schemas import EvidenceBlockPayloadV1
         from al_medlit.evidence.service import create_evidence_block
@@ -463,6 +584,7 @@ def create_annotation(
     _validate_annotation_values(db, payload)
     _validate_project_annotation_config(db, payload)
     _validate_span(payload, document)
+    _validate_table_cell_document_locator(db, payload, document)
 
     annotation = Annotation(**payload)
     db.add(annotation)
@@ -488,6 +610,7 @@ def list_annotations(
     filter_guideline_version: bool = False,
     annotation_type: str | None = None,
     *,
+    excluded_project_ids: Collection[int] = (),
     limit: int | None = None,
     offset: int = 0,
 ) -> list[Annotation]:
@@ -499,6 +622,8 @@ def list_annotations(
     )
     if project_id is not None:
         query = query.filter(Annotation.project_id == project_id)
+    if excluded_project_ids:
+        query = query.filter(Annotation.project_id.not_in(excluded_project_ids))
     if document_id is not None:
         query = query.filter(Annotation.document_id == document_id)
     if annotation_type is not None:
@@ -662,6 +787,81 @@ def _lock_annotation_with_related(
     )
 
 
+def _is_annotation_in_finalized_submission_scope(
+    db: Session, target: Annotation
+) -> bool:
+    if target.annotator_user_id is not None:
+        assignment_query = (
+            db.query(TaskAssignment.id)
+            .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
+            .filter(
+                TaskAssignment.project_id == target.project_id,
+                TaskAssignment.document_id == target.document_id,
+                TaskAssignment.assignee_user_id == target.annotator_user_id,
+                TaskAssignment.structure_version_id == target.structure_version_id,
+                TaskAssignment.guideline_version_id == target.guideline_version_id,
+                TaskAssignment.status.in_(_FINALIZED_ASSIGNMENT_STATUSES),
+                ProjectTask.project_id == target.project_id,
+                ProjectTask.annotation_type == target.annotation_type,
+            )
+        )
+        if (
+            target.annotation_type == "evidence_block"
+            and target.evidence_block is not None
+        ):
+            assignment_query = assignment_query.filter(
+                TaskAssignment.target_version_id
+                == target.evidence_block.target_version_id
+            )
+        if assignment_query.first() is not None:
+            return True
+
+    submission_query = db.query(AnnotationSubmission).filter(
+        AnnotationSubmission.project_id == target.project_id,
+        AnnotationSubmission.document_id == target.document_id,
+        AnnotationSubmission.kind == "submission",
+        AnnotationSubmission.assignment_id.is_(None),
+    )
+    if target.annotator_user_id is not None:
+        submission_query = submission_query.filter(
+            AnnotationSubmission.annotator_user_id == target.annotator_user_id
+        )
+    elif target.annotator_id is not None:
+        submission_query = submission_query.filter(
+            AnnotationSubmission.annotator_user_id.is_(None),
+            AnnotationSubmission.annotator_id == target.annotator_id,
+        )
+    else:
+        return False
+
+    for submission in submission_query.all():
+        if submission.annotation_count <= 0:
+            continue
+        meta_types = (submission.metadata_ or {}).get("annotation_types")
+        if meta_types is not None and target.annotation_type not in meta_types:
+            continue
+        return True
+    return False
+
+
+def _assert_not_in_finalized_submission_scope(
+    db: Session,
+    annotation: Annotation,
+    dependent_relations: Collection[Annotation] = (),
+    *,
+    action: str,
+) -> None:
+    if _is_annotation_in_finalized_submission_scope(db, annotation):
+        raise ConflictError(
+            f"Annotation belongs to a finalized submission and cannot be {action}"
+        )
+    for dependent in dependent_relations:
+        if _is_annotation_in_finalized_submission_scope(db, dependent):
+            raise ConflictError(
+                f"Annotation is referenced by a submitted relation and cannot be {action}"
+            )
+
+
 def update_annotation(
     db: Session,
     annotation_id: int,
@@ -715,6 +915,18 @@ def update_annotation(
             raise ForbiddenError("Annotation belongs to another annotator")
         if annotation.source != "human" or annotation.status == "gold":
             raise ConflictError("Model and gold annotations are read-only")
+    dependent_relations = (
+        [
+            locked_rows[rid]
+            for rid in sorted(actual_related_ids)
+            if rid in locked_rows
+        ]
+        if annotation.annotation_type != "relation"
+        else []
+    )
+    _assert_not_in_finalized_submission_scope(
+        db, annotation, dependent_relations, action="modified"
+    )
     if actor_user_id is not None or annotation.source == "human":
         if "confidence" in updates:
             updates["confidence"] = None
@@ -739,6 +951,8 @@ def update_annotation(
         "text_span": annotation.text_span,
         "head_annotation_id": annotation.head_annotation_id,
         "tail_annotation_id": annotation.tail_annotation_id,
+        "evidence": annotation.evidence,
+        "attributes": annotation.attributes,
         **updates,
     }
     _validate_annotation_values(
@@ -753,11 +967,6 @@ def update_annotation(
         prelocked_targets=locked_rows,
     )
     if annotation.annotation_type != "relation":
-        dependent_relations = [
-            locked_rows[rid]
-            for rid in sorted(actual_related_ids)
-            if rid in locked_rows
-        ]
         for dependent in dependent_relations:
             _validate_project_annotation_config(
                 db,
@@ -781,6 +990,7 @@ def update_annotation(
             )
             merged_values["text_span"] = updates["text_span"]
         _validate_span(merged_values, document)
+        _validate_table_cell_document_locator(db, merged_values, document)
 
     for field, value in updates.items():
         setattr(annotation, field, value)
@@ -813,12 +1023,11 @@ def delete_annotation(
             actor_user_id=actor_user_id,
             required_assignment_id=required_assignment_id,
         )
-    annotation = (
-        db.query(Annotation)
-        .filter(Annotation.id == annotation_id)
-        .populate_existing()
-        .with_for_update()
-        .first()
+    annotation, locked_rows, actual_related_ids = _lock_annotation_with_related(
+        db,
+        annotation_id=annotation_id,
+        candidate=candidate,
+        updates={},
     )
     if annotation is None:
         return False
@@ -827,6 +1036,18 @@ def delete_annotation(
             raise ForbiddenError("Annotation belongs to another annotator")
         if annotation.source != "human" or annotation.status == "gold":
             raise ConflictError("Model and gold annotations are read-only")
+    dependent_relations = (
+        [
+            locked_rows[rid]
+            for rid in sorted(actual_related_ids)
+            if rid in locked_rows
+        ]
+        if annotation.annotation_type != "relation"
+        else []
+    )
+    _assert_not_in_finalized_submission_scope(
+        db, annotation, dependent_relations, action="deleted"
+    )
     assert_annotations_deletable(db, (annotation_id,))
 
     db.delete(annotation)
@@ -974,8 +1195,10 @@ def create_correction(
             "document_id": correction.document_id,
             "created_by_user_id": correction.created_by_user_id,
             "error_type": correction.error_type,
+            "db": db,
         },
     )
+    db.refresh(correction)
     return correction
 
 
@@ -984,12 +1207,15 @@ def list_corrections(
     project_id: int | None = None,
     user: User | None = None,
     *,
+    excluded_project_ids: Collection[int] = (),
     limit: int = 100,
     offset: int = 0,
 ) -> list[AnnotationCorrection]:
     query = db.query(AnnotationCorrection)
     if project_id is not None:
         query = query.filter(AnnotationCorrection.project_id == project_id)
+    if excluded_project_ids:
+        query = query.filter(AnnotationCorrection.project_id.not_in(excluded_project_ids))
     if user is not None:
         query = query.join(
             Project,

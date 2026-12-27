@@ -273,6 +273,16 @@ const FALLBACK_TYPE_SPECS: Record<AnnotationType, AnnotationTypeSpec> = {
     relation_endpoint_allowed: false,
     handler_key: "evidence_block_v1",
   },
+  table_cell: {
+    name: "table_cell",
+    requires_span: false,
+    requires_head_tail: false,
+    description: "A label on a structured table cell.",
+    selection_mode: "table_cell",
+    renderer_key: "legacy",
+    relation_endpoint_allowed: true,
+    handler_key: "generic",
+  },
 };
 
 const TASK_DISPLAY_NAMES: Record<AnnotationType, string> = {
@@ -282,10 +292,27 @@ const TASK_DISPLAY_NAMES: Record<AnnotationType, string> = {
   sentence_label: "Sentence label",
   passage_label: "Passage label",
   evidence_block: "Evidence blocks",
+  table_cell: "Table cells",
 };
 
 function isAnnotationType(value: string): value is AnnotationType {
   return value in FALLBACK_TYPE_SPECS;
+}
+
+function fallbackTypeSpec(annotationType: string): AnnotationTypeSpec {
+  if (isAnnotationType(annotationType)) {
+    return FALLBACK_TYPE_SPECS[annotationType];
+  }
+  return {
+    name: annotationType as AnnotationType,
+    requires_span: false,
+    requires_head_tail: false,
+    description: "",
+    selection_mode: "none",
+    renderer_key: "legacy",
+    relation_endpoint_allowed: false,
+    handler_key: "generic",
+  };
 }
 
 function cx(...classes: Array<string | false | null | undefined>): string {
@@ -302,7 +329,7 @@ function toWorkbenchTask(
 ): AnnotationWorkbenchTask {
   return {
     ...task,
-    annotation_type_spec: annotationTypeSpec ?? FALLBACK_TYPE_SPECS[task.annotation_type],
+    annotation_type_spec: annotationTypeSpec ?? fallbackTypeSpec(task.annotation_type),
   };
 }
 
@@ -339,7 +366,11 @@ function effectiveWorkbenchTasks(
   if (workbench) {
     // The authenticated workbench already filters tasks by permission. An empty
     // response must not resurrect disabled or unauthorized schema tasks.
-    return sortTasks(workbench.tasks);
+    return sortTasks(
+      workbench.tasks.map((task) =>
+        task.annotation_type_spec ? task : toWorkbenchTask(task),
+      ),
+    );
   }
 
   const project = selectedProject;
@@ -484,9 +515,71 @@ function sentenceRangesFor(
   return length > 0 ? [{ index: 0, start: 0, end: length, text }] : [];
 }
 
-function hotkeyForLabel(label: string, index: number): string {
-  const letter = label.match(/[A-Za-z0-9]/)?.[0];
-  return (letter ?? String(index + 1)).toUpperCase();
+function assignLabelHotkeys(
+  labels: readonly Pick<LabelDef, "name">[],
+  reservedKeys: Iterable<string> = [],
+): Map<string, string> {
+  const used = new Set<string>();
+  for (const key of reservedKeys) {
+    const normalized = key.trim().toUpperCase();
+    if (normalized) {
+      used.add(normalized);
+    }
+  }
+  const assigned = new Map<string, string>();
+  const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+  for (const label of labels) {
+    let chosen: string | null = null;
+    for (const char of label.name) {
+      if (/[A-Za-z0-9]/.test(char)) {
+        const candidate = char.toUpperCase();
+        if (!used.has(candidate)) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+    if (chosen === null) {
+      for (const digit of digits) {
+        if (!used.has(digit)) {
+          chosen = digit;
+          break;
+        }
+      }
+    }
+    if (chosen !== null) {
+      used.add(chosen);
+      assigned.set(label.name, chosen);
+    }
+  }
+  return assigned;
+}
+
+function isEditableEventElement(target: EventTarget | null): boolean {
+  const element =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  if (!element) {
+    return false;
+  }
+  if (
+    element instanceof HTMLInputElement ||
+    element instanceof HTMLTextAreaElement ||
+    element instanceof HTMLSelectElement
+  ) {
+    return true;
+  }
+  if (element instanceof HTMLElement && element.isContentEditable) {
+    return true;
+  }
+  return Boolean(
+    element.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="combobox"], [role="searchbox"], [role="spinbutton"]',
+    ),
+  );
 }
 
 function isWordCharacter(character: string | undefined): boolean {
@@ -686,8 +779,25 @@ export default function AnnotatorWorkspace({
   const [activeSpanType, setActiveSpanType] = useState<AnnotationType | null>(null);
   const [activeSpanLabel, setActiveSpanLabel] = useState<string>("");
   const [customLabel, setCustomLabel] = useState<string>("");
-  const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
+  const [pendingSelection, setPendingSelectionState] = useState<PendingSelection | null>(null);
+  const pendingSelectionRef = useRef<PendingSelection | null>(null);
+  const setPendingSelection = useCallback((next: PendingSelection | null): void => {
+    pendingSelectionRef.current = next;
+    setPendingSelectionState(next);
+  }, []);
   const selectionOriginRef = useRef<HTMLElement | null>(null);
+  const [evidenceDirty, setEvidenceDirty] = useState(false);
+  const [pendingEvidenceGuard, setPendingEvidenceGuard] = useState<{
+    kind: "leave" | "submit";
+    action: () => void;
+  } | null>(null);
+  const mountedRef = useRef(true);
+  const setBusyRef = useRef(setBusy);
+  setBusyRef.current = setBusy;
+  const mutationInFlight = useRef(false);
+  const reopenInFlight = useRef(false);
+  const mutationGenerationRef = useRef(0);
+  const selfRefreshingStatusRef = useRef(false);
   const [pendingDeletion, setPendingDeletion] = useState<PendingDeletion | null>(null);
   const [deletionError, setDeletionError] = useState<string | null>(null);
   const [spanMenu, setSpanMenu] = useState<SpanMenuState | null>(null);
@@ -714,8 +824,29 @@ export default function AnnotatorWorkspace({
   const isMobileWorkspace = useMediaQuery("(max-width: 1120px)");
 
   const readPaneRef = useRef<HTMLDivElement | null>(null);
+  const selectingInPaneRef = useRef(false);
+  const handleSelectionRef = useRef<() => void>(() => undefined);
   const spanRefs = useRef<Map<number, Map<string, HTMLElement>>>(new Map());
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      mutationGenerationRef.current += 1;
+      if (mutationInFlight.current || reopenInFlight.current) {
+        mutationInFlight.current = false;
+        reopenInFlight.current = false;
+        setBusyRef.current(false);
+      }
+    };
+  }, []);
+  useEffect(() => {
+    if (annotationTool !== "evidence" || activeTab !== "annotate") {
+      setEvidenceDirty(false);
+      setPendingEvidenceGuard(null);
+    }
+  }, [activeTab, annotationTool]);
   const clearAnnotationInteractions = useCallback((): void => {
+    selectingInPaneRef.current = false;
     setPendingSelection(null);
     setSaveStatus("idle");
     setPendingDeletion(null);
@@ -729,7 +860,7 @@ export default function AnnotatorWorkspace({
     setSentenceMenu(null);
     setSelectedAnnotationId(null);
     setHoveredRelationId(null);
-  }, []);
+  }, [setPendingSelection]);
   const handleActiveEvidenceAssignmentChange = useCallback(
     (assignment: TaskAssignment | null): void => {
       setSubmissionAssignmentId(assignment?.id ?? null);
@@ -957,16 +1088,34 @@ export default function AnnotatorWorkspace({
       (selectedAssignmentTask !== null &&
         selectedAssignmentTask.annotation_type !== "evidence_block"));
 
-  const changeView = useCallback(
-    (view: AnnotatorTab, mode: "push" | "replace" = "push"): void => {
-      if (view === "progress" && onBackToMyWork) {
-        onBackToMyWork();
+  const guardEvidenceDirty = useCallback(
+    (kind: "leave" | "submit", action: () => void): void => {
+      if (annotationTool !== "evidence" || activeTab !== "annotate" || !evidenceDirty) {
+        action();
         return;
       }
-      setActiveTab(view);
-      updateSearch({ view }, mode);
+      setPendingEvidenceGuard({ kind, action });
     },
-    [onBackToMyWork, updateSearch],
+    [activeTab, annotationTool, evidenceDirty],
+  );
+
+  const changeView = useCallback(
+    (view: AnnotatorTab, mode: "push" | "replace" = "push"): void => {
+      const apply = (): void => {
+        if (view === "progress" && onBackToMyWork) {
+          onBackToMyWork();
+          return;
+        }
+        setActiveTab(view);
+        updateSearch({ view }, mode);
+      };
+      if (view === "progress") {
+        guardEvidenceDirty("leave", apply);
+        return;
+      }
+      apply();
+    },
+    [guardEvidenceDirty, onBackToMyWork, updateSearch],
   );
 
   const changeWorkspacePane = useCallback(
@@ -979,23 +1128,32 @@ export default function AnnotatorWorkspace({
 
   const chooseAnnotationTool = useCallback(
     (tool: AnnotationTool): void => {
-      const matchingAssignment = currentDocumentAssignments.find((assignment) => {
-        const task = tasks.find((item) => item.id === assignment.task_id);
-        return tool === "evidence"
-          ? task?.annotation_type === "evidence_block"
-          : task?.annotation_type !== "evidence_block";
-      });
-      if (matchingAssignment) {
-        setSubmissionAssignmentId(matchingAssignment.id);
-        updateSearch({ assignment: matchingAssignment.id }, "replace");
+      const apply = (): void => {
+        const matchingAssignment = currentDocumentAssignments.find((assignment) => {
+          const task = tasks.find((item) => item.id === assignment.task_id);
+          return tool === "evidence"
+            ? task?.annotation_type === "evidence_block"
+            : task?.annotation_type !== "evidence_block";
+        });
+        if (matchingAssignment) {
+          setSubmissionAssignmentId(matchingAssignment.id);
+          updateSearch({ assignment: matchingAssignment.id }, "replace");
+        }
+        setAnnotationTool(tool);
+        updateSearch({ tool }, "replace");
+        changeWorkspacePane("document");
+      };
+      if (annotationTool === "evidence" && tool !== "evidence") {
+        guardEvidenceDirty("leave", apply);
+        return;
       }
-      setAnnotationTool(tool);
-      updateSearch({ tool }, "replace");
-      changeWorkspacePane("document");
+      apply();
     },
     [
+      annotationTool,
       changeWorkspacePane,
       currentDocumentAssignments,
+      guardEvidenceDirty,
       tasks,
       updateSearch,
     ],
@@ -1214,6 +1372,39 @@ export default function AnnotatorWorkspace({
     legacyAnnotationEditable,
     selectedAnnotatorId,
   ].join(":");
+  const navigationScope = [
+    activeTab,
+    selectedProjectId,
+    selectedDocumentId,
+    activeWorkbench?.document.id,
+    annotationGuidelineVersionId,
+    annotationStructureVersionId,
+    annotationTool,
+    selectedAnnotatorId,
+  ].join(":");
+  const previousMutationScopeRef = useRef({ interactionScope, navigationScope });
+  useEffect(() => {
+    const previous = previousMutationScopeRef.current;
+    if (
+      previous.interactionScope === interactionScope &&
+      previous.navigationScope === navigationScope
+    ) {
+      return;
+    }
+    const navigationChanged = previous.navigationScope !== navigationScope;
+    previousMutationScopeRef.current = { interactionScope, navigationScope };
+    if (
+      (mutationInFlight.current || reopenInFlight.current) &&
+      (navigationChanged || !selfRefreshingStatusRef.current)
+    ) {
+      mutationGenerationRef.current += 1;
+      mutationInFlight.current = false;
+      reopenInFlight.current = false;
+      setBusyRef.current(false);
+      setSaveStatus("idle");
+    }
+  }, [interactionScope, navigationScope]);
+
   const [previousInteractionScope, setPreviousInteractionScope] = useState(interactionScope);
   if (
     previousInteractionScope !== interactionScope ||
@@ -1292,6 +1483,27 @@ export default function AnnotatorWorkspace({
     relationChoiceTail,
     relationConstraints,
   ]);
+
+  const activeReservedHotkeys = useMemo(() => {
+    const reserved: string[] = [];
+    if (!annotationApi) {
+      reserved.push("1", "2");
+    }
+    if (activeRelationTask !== null && isTaskEditable(activeRelationTask.id)) {
+      reserved.push("R");
+    }
+    return reserved;
+  }, [activeRelationTask, annotationApi, isTaskEditable]);
+
+  const activeSpanHotkeys = useMemo(
+    () => assignLabelHotkeys(activeSpanLabels, activeReservedHotkeys),
+    [activeReservedHotkeys, activeSpanLabels],
+  );
+
+  const relationChoiceHotkeys = useMemo(
+    () => assignLabelHotkeys(relationChoiceLabels, activeReservedHotkeys),
+    [activeReservedHotkeys, relationChoiceLabels],
+  );
 
   const sentenceLabelsByRange = useMemo(() => {
     const labels = new Map<string, Annotation>();
@@ -1521,15 +1733,14 @@ export default function AnnotatorWorkspace({
     }
   }, [activeSpanTask, displayLabelsForTask, strictLabelsOnly]);
 
-  const mutationInFlight = useRef(false);
   const runMutation = useCallback(
     async (
-      operation: () => Promise<void>,
+      operation: (isCurrent: () => boolean) => Promise<void>,
       failureMessage: string,
       taskId?: number | null,
       onError?: (message: string) => void,
     ): Promise<void> => {
-      if (busy || mutationInFlight.current) return;
+      if (busy || mutationInFlight.current || reopenInFlight.current) return;
       const reportError = onError ?? setError;
       if (!annotationEditable) {
         reportError("This annotation round is read-only because it has already been submitted or closed.");
@@ -1539,23 +1750,30 @@ export default function AnnotatorWorkspace({
         reportError("Select an open assignment for this annotation task before editing it.");
         return;
       }
+      const generation = ++mutationGenerationRef.current;
+      const isCurrent = (): boolean =>
+        mountedRef.current && mutationGenerationRef.current === generation;
       mutationInFlight.current = true;
-      setBusy(true);
+      setBusyRef.current(true);
       setSaveStatus("saving");
       setError(null);
       try {
-        await operation();
+        await operation(isCurrent);
+        if (!isCurrent()) return;
         setSaveStatus("saved");
       } catch (error) {
+        if (!isCurrent()) return;
         setSaveStatus("error");
         const message = error instanceof Error && error.message ? error.message : failureMessage;
         reportError(message);
       } finally {
-        mutationInFlight.current = false;
-        setBusy(false);
+        if (mutationGenerationRef.current === generation) {
+          mutationInFlight.current = false;
+          setBusyRef.current(false);
+        }
       }
     },
-    [annotationEditable, busy, isTaskEditable, setBusy, setError],
+    [annotationEditable, busy, isTaskEditable, setError],
   );
 
   const patchWorkbenchAnnotation = useCallback(
@@ -1688,51 +1906,65 @@ export default function AnnotatorWorkspace({
     const range = selection.getRangeAt(0);
     const startSection = sectionElFromNode(range.startContainer);
     const endSection = sectionElFromNode(range.endContainer);
-    if (!startSection || !endSection || startSection !== endSection) {
+    const allowCrossSentence = activeSpanTask.annotation_type === "passage_label";
+    if (!startSection || !endSection || (!allowCrossSentence && startSection !== endSection)) {
       setPendingSelection(null);
       return;
     }
 
-    const sentenceIndex = Number(startSection.dataset.sentenceIndex);
-    const sentence = sentenceRanges.find((item) => item.index === sentenceIndex);
-    if (!sentence) {
+    const startSentenceIndex = Number(startSection.dataset.sentenceIndex);
+    const endSentenceIndex = Number(endSection.dataset.sentenceIndex);
+    const startSentence = sentenceRanges.find((item) => item.index === startSentenceIndex);
+    const endSentence = sentenceRanges.find((item) => item.index === endSentenceIndex);
+    if (!startSentence || !endSentence) {
       setPendingSelection(null);
       return;
     }
 
     const localStart = charOffsetOf(startSection, range.startContainer, range.startOffset);
     const localEnd = charOffsetOf(endSection, range.endContainer, range.endOffset);
-    if (localStart === null || localEnd === null || localStart === localEnd) {
+    if (localStart === null || localEnd === null) {
       setPendingSelection(null);
       return;
     }
 
-    const sentenceStart = toTextOffset(sentence.start);
-    const sentenceEnd = toTextOffset(sentence.end);
-    let start = sentenceStart + Math.min(localStart, localEnd);
-    let end = sentenceStart + Math.max(localStart, localEnd);
+    const rawStart = toTextOffset(startSentence.start) + localStart;
+    const rawEnd = toTextOffset(endSentence.start) + localEnd;
+    if (rawStart === rawEnd) {
+      setPendingSelection(null);
+      return;
+    }
+
+    const orderedStartSentence =
+      startSentence.start <= endSentence.start ? startSentence : endSentence;
+    const orderedEndSentence =
+      startSentence.start <= endSentence.start ? endSentence : startSentence;
+    const boundStart = toTextOffset(orderedStartSentence.start);
+    const boundEnd = toTextOffset(orderedEndSentence.end);
+    let start = Math.min(rawStart, rawEnd);
+    let end = Math.max(rawStart, rawEnd);
     const text = activeWorkbench.document.text;
     const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
     const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
     if (
-      start > sentenceStart &&
-      start < sentenceEnd &&
+      start > boundStart &&
+      start < boundEnd &&
       isLowSurrogate(text.charCodeAt(start)) &&
       isHighSurrogate(text.charCodeAt(start - 1))
     ) {
       start -= 1;
-    } else if (start === sentenceStart && start < sentenceEnd && isLowSurrogate(text.charCodeAt(start))) {
+    } else if (start === boundStart && start < boundEnd && isLowSurrogate(text.charCodeAt(start))) {
       start += 1;
     }
     if (
-      end > sentenceStart &&
-      end < sentenceEnd &&
+      end > boundStart &&
+      end < boundEnd &&
       isLowSurrogate(text.charCodeAt(end)) &&
       isHighSurrogate(text.charCodeAt(end - 1))
     ) {
       end += 1;
     } else if (
-      end === sentenceEnd &&
+      end === boundEnd &&
       end > start &&
       isHighSurrogate(text.charCodeAt(end - 1))
     ) {
@@ -1762,18 +1994,18 @@ export default function AnnotatorWorkspace({
       if (!prev.char || !/\s/.test(prev.char) || end - prev.width < start) break;
       end -= prev.width;
     }
-    while (start > sentenceStart) {
+    while (start > boundStart) {
       const prev = codePointBefore(start);
       const curr = codePointAt(start);
-      if (start - prev.width < sentenceStart || !isWordCharacter(prev.char) || !isWordCharacter(curr.char)) {
+      if (start - prev.width < boundStart || !isWordCharacter(prev.char) || !isWordCharacter(curr.char)) {
         break;
       }
       start -= prev.width;
     }
-    while (end < sentenceEnd) {
+    while (end < boundEnd) {
       const prev = codePointBefore(end);
       const curr = codePointAt(end);
-      if (end + curr.width > sentenceEnd || !isWordCharacter(prev.char) || !isWordCharacter(curr.char)) {
+      if (end + curr.width > boundEnd || !isWordCharacter(prev.char) || !isWordCharacter(curr.char)) {
         break;
       }
       end += curr.width;
@@ -1801,6 +2033,21 @@ export default function AnnotatorWorkspace({
       top: rect.top,
     });
   }
+  handleSelectionRef.current = handleSelection;
+
+  useEffect(() => {
+    function onWindowMouseUp(): void {
+      if (!selectingInPaneRef.current) {
+        return;
+      }
+      selectingInPaneRef.current = false;
+      handleSelectionRef.current();
+    }
+    window.addEventListener("mouseup", onWindowMouseUp);
+    return () => {
+      window.removeEventListener("mouseup", onWindowMouseUp);
+    };
+  }, []);
 
   function handleTextSelectionKeyDown(event: ReactKeyboardEvent<HTMLElement>): void {
     if (event.target !== event.currentTarget || !isTaskEditable(activeSpanTask?.id)) return;
@@ -1834,7 +2081,8 @@ export default function AnnotatorWorkspace({
   }, []);
 
   const createSpan = useCallback(async (annotationType: AnnotationType, labelName: string): Promise<void> => {
-    if (!activeWorkbench || !pendingSelection || !labelName) {
+    const savedSelection = pendingSelectionRef.current ?? pendingSelection;
+    if (!activeWorkbench || !savedSelection || !labelName) {
       return;
     }
     if (!selectedAnnotatorId) {
@@ -1842,36 +2090,46 @@ export default function AnnotatorWorkspace({
       return;
     }
 
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       const created = await createAnnotationRecord({
         project_id: activeWorkbench.project.id,
         document_id: activeWorkbench.document.id,
         annotation_type: annotationType,
         label: labelName,
-        start_offset: pendingSelection.start,
-        end_offset: pendingSelection.end,
-        text_span: pendingSelection.text,
+        start_offset: savedSelection.start,
+        end_offset: savedSelection.end,
+        text_span: savedSelection.text,
         source: "human",
         status: "draft",
         annotator_id: selectedAnnotatorId,
         guideline_version_id: annotationGuidelineVersionId,
         structure_version_id: annotationStructureVersionId,
       });
+      if (!isCurrent()) return;
       addWorkbenchAnnotation(created);
       setSelectedAnnotationId(created.id);
       setActiveSpanType(annotationType);
       setActiveSpanLabel(labelName);
       setCustomLabel("");
-      setPendingSelection(null);
-      window.getSelection()?.removeAllRanges();
+      const currentSelection = pendingSelectionRef.current;
+      if (
+        currentSelection &&
+        currentSelection.annotationType === savedSelection.annotationType &&
+        currentSelection.start === savedSelection.start &&
+        currentSelection.end === savedSelection.end
+      ) {
+        setPendingSelection(null);
+        window.getSelection()?.removeAllRanges();
+      }
     }, "Unable to create annotation", tasksByType.get(annotationType)?.id ?? null);
-  }, [createAnnotationRecord, activeWorkbench, addWorkbenchAnnotation, annotationGuidelineVersionId, annotationStructureVersionId, pendingSelection, runMutation, selectedAnnotatorId, setError, tasksByType]);
+  }, [createAnnotationRecord, activeWorkbench, addWorkbenchAnnotation, annotationGuidelineVersionId, annotationStructureVersionId, pendingSelection, runMutation, selectedAnnotatorId, setError, setPendingSelection, tasksByType]);
 
   async function relabelSpan(annotationId: number, nextLabel: string): Promise<void> {
     const annotation = spanById.get(annotationId);
     const taskId = annotation ? tasksByType.get(annotation.annotation_type)?.id : null;
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       const updated = await updateAnnotationRecord(annotationId, { label: nextLabel });
+      if (!isCurrent()) return;
       patchWorkbenchAnnotation(updated);
       setActiveSpanLabel(nextLabel);
       setSpanMenu(null);
@@ -1890,8 +2148,9 @@ export default function AnnotatorWorkspace({
     const annotation = spanById.get(annotationId);
     const taskId = annotation ? tasksByType.get(annotation.annotation_type)?.id : null;
 
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       await deleteAnnotationRecord(annotationId);
+      if (!isCurrent()) return;
       removeWorkbenchAnnotations([annotationId]);
       setSpanMenu(null);
       setSelectedAnnotationId(null);
@@ -1904,8 +2163,9 @@ export default function AnnotatorWorkspace({
   }, [deleteAnnotationRecord, correctionLockedIds, relationLockedIds, removeWorkbenchAnnotations, runMutation, spanById, tasksByType]);
 
   async function deleteRelation(annotationId: number): Promise<void> {
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       await deleteAnnotationRecord(annotationId);
+      if (!isCurrent()) return;
       removeWorkbenchAnnotations([annotationId]);
       setRelationMenu(null);
       setPendingDeletion(null);
@@ -1917,8 +2177,9 @@ export default function AnnotatorWorkspace({
   }
 
   async function relabelRelation(annotationId: number, nextLabel: string): Promise<void> {
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       const updated = await updateAnnotationRecord(annotationId, { label: nextLabel });
+      if (!isCurrent()) return;
       patchWorkbenchAnnotation(updated);
       setRelationMenu(null);
     }, "Unable to update relation", activeRelationTask?.id ?? null);
@@ -1935,11 +2196,12 @@ export default function AnnotatorWorkspace({
       setError("The reversed relation does not satisfy this task's endpoint constraints.");
       return;
     }
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       const updated = await updateAnnotationRecord(relation.id, {
         head_annotation_id: relation.tail_annotation_id,
         tail_annotation_id: relation.head_annotation_id,
       });
+      if (!isCurrent()) return;
       patchWorkbenchAnnotation(updated);
       setRelationMenu(null);
     }, "Unable to swap relation direction", activeRelationTask?.id ?? null);
@@ -1957,7 +2219,7 @@ export default function AnnotatorWorkspace({
       return;
     }
 
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       const created = await createAnnotationRecord({
         project_id: activeWorkbench.project.id,
         document_id: activeWorkbench.document.id,
@@ -1971,6 +2233,7 @@ export default function AnnotatorWorkspace({
         guideline_version_id: annotationGuidelineVersionId,
         structure_version_id: annotationStructureVersionId,
       });
+      if (!isCurrent()) return;
       addWorkbenchAnnotation(created);
       setSelectedAnnotationId(relationChoice.toId);
       setRelationSourceId(null);
@@ -1988,9 +2251,10 @@ export default function AnnotatorWorkspace({
     }
 
     const active = docLabelAnnotations.find((annotation) => annotation.label === labelName);
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       if (annotationApi) {
         const created = await annotationApi.setDocumentLabel(activeWorkbench.document.id, labelName);
+        if (!isCurrent()) return;
         setWorkbench((current) => current && current.document.id === created.document_id ? {
           ...current,
           annotations: [created, ...current.annotations.filter((item) => item.annotation_type !== "doc_label")],
@@ -1999,6 +2263,7 @@ export default function AnnotatorWorkspace({
       }
       if (active) {
         await deleteAnnotationRecord(active.id);
+        if (!isCurrent()) return;
         removeWorkbenchAnnotations([active.id]);
         return;
       }
@@ -2006,6 +2271,7 @@ export default function AnnotatorWorkspace({
       const previous = docLabelAnnotations[0];
       if (previous) {
         const updated = await updateAnnotationRecord(previous.id, { label: labelName });
+        if (!isCurrent()) return;
         patchWorkbenchAnnotation(updated);
         return;
       }
@@ -2020,6 +2286,7 @@ export default function AnnotatorWorkspace({
         guideline_version_id: annotationGuidelineVersionId,
         structure_version_id: annotationStructureVersionId,
       });
+      if (!isCurrent()) return;
       setWorkbench((current) =>
         current && current.document.id === activeWorkbench.document.id
           ? {
@@ -2044,10 +2311,11 @@ export default function AnnotatorWorkspace({
     }
 
     const existing = sentenceLabelsByRange.get(`${range.start}:${range.end}`);
-    await runMutation(async () => {
+    await runMutation(async (isCurrent) => {
       if (labelName === null) {
         if (existing) {
           await deleteAnnotationRecord(existing.id);
+          if (!isCurrent()) return;
           removeWorkbenchAnnotations([existing.id]);
         }
         setSentenceMenu(null);
@@ -2056,6 +2324,7 @@ export default function AnnotatorWorkspace({
 
       if (existing) {
         const updated = await updateAnnotationRecord(existing.id, { label: labelName });
+        if (!isCurrent()) return;
         patchWorkbenchAnnotation(updated);
         setSentenceMenu(null);
         return;
@@ -2074,6 +2343,7 @@ export default function AnnotatorWorkspace({
         guideline_version_id: annotationGuidelineVersionId,
         structure_version_id: annotationStructureVersionId,
       });
+      if (!isCurrent()) return;
       setWorkbench((current) =>
         current && current.document.id === activeWorkbench.document.id
           ? {
@@ -2144,15 +2414,32 @@ export default function AnnotatorWorkspace({
     const finishedDocumentId = activeWorkbench.document.id;
     let submitted = false;
     await runMutation(
-      async () => {
+      async (isCurrent) => {
         await submitAnnotationRecord(selectedProjectId, activeWorkbench.document.id, {
           annotator_id: selectedAnnotatorId,
           assignment_id: finishedAssignmentId,
         });
+        if (!isCurrent()) return;
         submitted = true;
         closeSubmissionDialog();
-        await refreshProjectData(selectedProjectId);
-        await refreshWorkbench(activeWorkbench.document.id);
+        selfRefreshingStatusRef.current = true;
+        try {
+          await refreshProjectData(selectedProjectId);
+          if (!isCurrent()) return;
+          await refreshWorkbench(activeWorkbench.document.id);
+          if (!isCurrent()) return;
+        } catch (refreshError) {
+          if (!isCurrent()) return;
+          const message =
+            refreshError instanceof Error && refreshError.message
+              ? refreshError.message
+              : allowAssignmentlessSubmit
+                ? "Unable to finish task"
+                : "Unable to submit document";
+          setError(message);
+        } finally {
+          selfRefreshingStatusRef.current = false;
+        }
         if (allowAssignmentlessSubmit) {
           setSubmissionAssignmentId(finishedAssignmentId);
           setRecentlyFinished({
@@ -2175,6 +2462,9 @@ export default function AnnotatorWorkspace({
 
   async function reopenCurrentPaperTask(): Promise<void> {
     if (
+      busy ||
+      mutationInFlight.current ||
+      reopenInFlight.current ||
       !allowAssignmentlessSubmit ||
       selectedProjectId === null ||
       selectedSubmissionAssignment === null ||
@@ -2183,7 +2473,11 @@ export default function AnnotatorWorkspace({
     ) {
       return;
     }
-    setBusy(true);
+    const generation = ++mutationGenerationRef.current;
+    const isCurrent = (): boolean =>
+      mountedRef.current && mutationGenerationRef.current === generation;
+    reopenInFlight.current = true;
+    setBusyRef.current(true);
     setError(null);
     setReopenError(null);
     let reopened = false;
@@ -2192,13 +2486,22 @@ export default function AnnotatorWorkspace({
         selectedProjectId,
         selectedSubmissionAssignment.id,
       );
+      if (!isCurrent()) return;
       reopened = true;
       closeReopenDialog();
-      await refreshProjectData(selectedProjectId);
-      await refreshWorkbench(selectedDocumentId);
+      selfRefreshingStatusRef.current = true;
+      try {
+        await refreshProjectData(selectedProjectId);
+        if (!isCurrent()) return;
+        await refreshWorkbench(selectedDocumentId);
+        if (!isCurrent()) return;
+      } finally {
+        selfRefreshingStatusRef.current = false;
+      }
       setRecentlyFinished(null);
       setSubmissionAssignmentId(selectedSubmissionAssignment.id);
     } catch (error) {
+      if (!isCurrent()) return;
       const message =
         error instanceof Error && error.message
           ? error.message
@@ -2209,28 +2512,38 @@ export default function AnnotatorWorkspace({
         setReopenError(message);
       }
     } finally {
-      setBusy(false);
+      if (mutationGenerationRef.current === generation) {
+        reopenInFlight.current = false;
+        setBusyRef.current(false);
+      }
     }
   }
 
   function selectDocument(documentId: number, nextTab: AnnotatorTab = activeTab): void {
     if (busy || saveStatus === "saving") return;
-    setRecentlyFinished(null);
-    setSubmissionAssignmentId(null);
-    setSelectedDocumentId(documentId);
-    setActiveTab(nextTab);
-    setWorkspacePane("document");
-    updateSearch(
-      {
-        document: documentId,
-        assignment: null,
-        tool: null,
-        view: nextTab,
-        pane: "document",
-      },
-      "push",
-    );
-    clearAnnotationInteractions();
+    const apply = (): void => {
+      setRecentlyFinished(null);
+      setSubmissionAssignmentId(null);
+      setSelectedDocumentId(documentId);
+      setActiveTab(nextTab);
+      setWorkspacePane("document");
+      updateSearch(
+        {
+          document: documentId,
+          assignment: null,
+          tool: null,
+          view: nextTab,
+          pane: "document",
+        },
+        "push",
+      );
+      clearAnnotationInteractions();
+    };
+    if (documentId !== selectedDocumentId || nextTab !== activeTab) {
+      guardEvidenceDirty("leave", apply);
+      return;
+    }
+    apply();
   }
 
   function moveDocument(direction: 1 | -1): void {
@@ -2246,23 +2559,25 @@ export default function AnnotatorWorkspace({
   }
 
   function openNextPersonalWork(): void {
-    setRecentlyFinished(null);
-    if (nextOpenTaskAssignment) {
-      const task = tasks.find((item) => item.id === nextOpenTaskAssignment.task_id);
-      const tool = task?.annotation_type === "evidence_block" ? "evidence" : "legacy";
-      setSubmissionAssignmentId(nextOpenTaskAssignment.id);
-      setAnnotationTool(tool);
-      updateSearch(
-        { assignment: nextOpenTaskAssignment.id, tool },
-        "replace",
-      );
-      return;
-    }
-    if (nextPersonalDocument) {
-      selectDocument(nextPersonalDocument.id, "annotate");
-      return;
-    }
-    changeView("progress");
+    guardEvidenceDirty("leave", () => {
+      setRecentlyFinished(null);
+      if (nextOpenTaskAssignment) {
+        const task = tasks.find((item) => item.id === nextOpenTaskAssignment.task_id);
+        const tool = task?.annotation_type === "evidence_block" ? "evidence" : "legacy";
+        setSubmissionAssignmentId(nextOpenTaskAssignment.id);
+        setAnnotationTool(tool);
+        updateSearch(
+          { assignment: nextOpenTaskAssignment.id, tool },
+          "replace",
+        );
+        return;
+      }
+      if (nextPersonalDocument) {
+        selectDocument(nextPersonalDocument.id, "annotate");
+        return;
+      }
+      changeView("progress");
+    });
   }
 
   function runPersonalNextAction(): void {
@@ -2505,7 +2820,17 @@ export default function AnnotatorWorkspace({
         ? previous
         : { width: container.scrollWidth, height: container.scrollHeight },
     );
-  }, [layoutTick, relationAnnotations, selectedDocumentId, spanAnnotations, taskColor]);
+  }, [
+    activeTab,
+    annotationTool,
+    isMobileWorkspace,
+    layoutTick,
+    relationAnnotations,
+    selectedDocumentId,
+    spanAnnotations,
+    taskColor,
+    workspacePane,
+  ]);
 
   useEffect(() => {
     const container = readPaneRef.current;
@@ -2520,20 +2845,29 @@ export default function AnnotatorWorkspace({
       resizeObserver.disconnect();
       window.removeEventListener("resize", bump);
     };
-  }, [activeTab, selectedDocumentId]);
+  }, [activeTab, annotationTool, isMobileWorkspace, selectedDocumentId, workspacePane]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent): void {
       if (
-        busy || mutationInFlight.current || event.defaultPrevented || event.ctrlKey || event.metaKey ||
-        submissionDialogOpen || reopenDialogOpen || document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')
+        busy ||
+        mutationInFlight.current ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.ctrlKey ||
+        event.metaKey ||
+        annotationTool === "evidence" ||
+        submissionDialogOpen ||
+        reopenDialogOpen ||
+        pendingEvidenceGuard !== null ||
+        document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')
       ) {
         return;
       }
-      const activeElement = document.activeElement;
-      const tagName = activeElement?.tagName ?? "";
-      const inTextInput = tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT";
-      if (inTextInput || (activeElement instanceof HTMLElement && activeElement.isContentEditable)) {
+      if (
+        isEditableEventElement(event.target) ||
+        isEditableEventElement(document.activeElement)
+      ) {
         return;
       }
       const selectedSpan =
@@ -2599,8 +2933,9 @@ export default function AnnotatorWorkspace({
       }
 
       if (isTaskEditable(activeSpanTask?.id) && pendingSelection && activeSpanTask) {
-        const label = displayLabelsForTask(activeSpanTask).find(
-          (item, index) => hotkeyForLabel(item.name, index).toLowerCase() === event.key.toLowerCase(),
+        const pressedKey = event.key.toLowerCase();
+        const label = activeSpanLabels.find(
+          (item) => activeSpanHotkeys.get(item.name)?.toLowerCase() === pressedKey,
         );
         if (label) {
           event.preventDefault();
@@ -2610,8 +2945,9 @@ export default function AnnotatorWorkspace({
       }
 
       if (isTaskEditable(activeRelationTask?.id) && relationChoice && activeRelationTask) {
+        const pressedKey = event.key.toLowerCase();
         const label = relationChoiceLabels.find(
-          (item, index) => hotkeyForLabel(item.name, index).toLowerCase() === event.key.toLowerCase(),
+          (item) => relationChoiceHotkeys.get(item.name)?.toLowerCase() === pressedKey,
         );
         if (label) {
           event.preventDefault();
@@ -2635,15 +2971,19 @@ export default function AnnotatorWorkspace({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     activeRelationTask,
+    activeSpanHotkeys,
+    activeSpanLabels,
     activeSpanTask,
     activeTab,
     annotationApi,
+    annotationTool,
     busy,
     docLabelTask,
     sentenceMenu,
     sentenceTask,
     sentenceRanges,
     setDocumentLabel,
+    setPendingSelection,
     setSentenceLabel,
     changeView,
     createRelation,
@@ -2651,8 +2991,10 @@ export default function AnnotatorWorkspace({
     requestDeletion,
     displayLabelsForTask,
     isTaskEditable,
+    pendingEvidenceGuard,
     pendingSelection,
     relationChoice,
+    relationChoiceHotkeys,
     relationChoiceLabels,
     relationSourceId,
     reopenDialogOpen,
@@ -2759,7 +3101,7 @@ export default function AnnotatorWorkspace({
               <button
                 className="aw-tab"
                 type="button"
-                onClick={() => onBackToMyWork ? onBackToMyWork() : changeView("progress")}
+                onClick={() => changeView("progress")}
               >
                 Back to My Work
                 <span className="aw-tab-badge">{documentBadge}</span>
@@ -2818,16 +3160,18 @@ export default function AnnotatorWorkspace({
             value={selectedProjectId ?? ""}
             onChange={(event) => {
               const nextProjectId = Number(event.target.value);
-              if (Number.isFinite(nextProjectId)) {
-                updateSearch(
-                  {
-                    project: nextProjectId,
-                    document: null,
-                    assignment: null,
-                    tool: null,
-                  },
-                  "push",
-                );
+              if (Number.isFinite(nextProjectId) && nextProjectId !== selectedProjectId) {
+                guardEvidenceDirty("leave", () => {
+                  updateSearch(
+                    {
+                      project: nextProjectId,
+                      document: null,
+                      assignment: null,
+                      tool: null,
+                    },
+                    "push",
+                  );
+                });
               }
             }}
             disabled={projects.length === 0 || busy}
@@ -2895,14 +3239,17 @@ export default function AnnotatorWorkspace({
                     className="aw-submit-assignment"
                     value={submissionAssignmentId ?? ""}
                     onChange={(event) => {
-                      setRecentlyFinished(null);
                       const assignmentId = Number(event.target.value);
-                      const assignment = currentDocumentAssignments.find((item) => item.id === assignmentId);
-                      const task = tasks.find((item) => item.id === assignment?.task_id);
-                      const tool = task?.annotation_type === "evidence_block" ? "evidence" : "legacy";
-                      setSubmissionAssignmentId(assignmentId);
-                      setAnnotationTool(tool);
-                      updateSearch({ assignment: assignmentId, task: task?.id ?? null, tool }, "replace");
+                      if (assignmentId === submissionAssignmentId) return;
+                      guardEvidenceDirty("leave", () => {
+                        setRecentlyFinished(null);
+                        const assignment = currentDocumentAssignments.find((item) => item.id === assignmentId);
+                        const task = tasks.find((item) => item.id === assignment?.task_id);
+                        const tool = task?.annotation_type === "evidence_block" ? "evidence" : "legacy";
+                        setSubmissionAssignmentId(assignmentId);
+                        setAnnotationTool(tool);
+                        updateSearch({ assignment: assignmentId, task: task?.id ?? null, tool }, "replace");
+                      });
                     }}
                     disabled={busy}
                   >
@@ -2954,9 +3301,11 @@ export default function AnnotatorWorkspace({
                   className="primary"
                   type="button"
                   onClick={() => {
-                    setBlankSubmissionAcknowledged(false);
-                    setSubmissionError(null);
-                    setSubmissionDialogOpen(true);
+                    guardEvidenceDirty("submit", () => {
+                      setBlankSubmissionAcknowledged(false);
+                      setSubmissionError(null);
+                      setSubmissionDialogOpen(true);
+                    });
                   }}
                   disabled={busy || !canSubmitCurrentDocument}
                 >
@@ -3369,31 +3718,35 @@ export default function AnnotatorWorkspace({
               const labels = displayLabelsForTask(task);
               const heading = task.display_name || formatStatus(task.annotation_type);
               if (task.annotation_type_spec.requires_head_tail) {
+                const relationHotkeys = assignLabelHotkeys(labels, activeReservedHotkeys);
                 return (
                   <section className="aw-label-group" key={task.id}>
                     <h3>{heading}</h3>
                     {labels.length === 0 ? <p className="aw-label-hint">No labels configured.</p> : null}
-                    {labels.map((label, index) => (
-                      <button
-                        className="aw-label-row"
-                        key={label.name}
-                        type="button"
-                        onClick={() => {
-                          if (relationChoice) {
-                            void createRelation(label.name);
+                    {labels.map((label, index) => {
+                      const hotkey = relationHotkeys.get(label.name);
+                      return (
+                        <button
+                          className="aw-label-row"
+                          key={label.name}
+                          type="button"
+                          onClick={() => {
+                            if (relationChoice) {
+                              void createRelation(label.name);
+                            }
+                          }}
+                          disabled={
+                            !isTaskEditable(task.id) ||
+                            (relationChoice !== null &&
+                              !relationChoiceLabels.some((item) => item.name === label.name))
                           }
-                        }}
-                        disabled={
-                          !isTaskEditable(task.id) ||
-                          (relationChoice !== null &&
-                            !relationChoiceLabels.some((item) => item.name === label.name))
-                        }
-                      >
-                        <i style={{ backgroundColor: labelColor(label, index) }} />
-                        <span>{label.name}</span>
-                        <kbd>{hotkeyForLabel(label.name, index)}</kbd>
-                      </button>
-                    ))}
+                        >
+                          <i style={{ backgroundColor: labelColor(label, index) }} />
+                          <span>{label.name}</span>
+                          {hotkey ? <kbd>{hotkey}</kbd> : null}
+                        </button>
+                      );
+                    })}
                   </section>
                 );
               }
@@ -3438,43 +3791,47 @@ export default function AnnotatorWorkspace({
               }
 
               if (task.annotation_type_spec.requires_span) {
+                const spanHotkeys = assignLabelHotkeys(labels, activeReservedHotkeys);
                 return (
                   <section className="aw-label-group" key={task.id}>
                     <h3>{heading}</h3>
-                    {labels.map((label, index) => (
-                      <button
-                        className={cx(
-                          "aw-label-row",
-                          activeSpanTask?.annotation_type === task.annotation_type &&
-                            currentSpanLabel === label.name &&
-                            "active",
-                        )}
-                        key={label.name}
-                        type="button"
-                        aria-pressed={
-                          activeSpanTask?.annotation_type === task.annotation_type &&
-                          currentSpanLabel === label.name
-                        }
-                        onClick={() => {
-                          setActiveSpanType(task.annotation_type);
-                          setActiveSpanLabel(label.name);
-                          setCustomLabel("");
-                          if (pendingSelection) {
-                            void createSpan(task.annotation_type, label.name);
+                    {labels.map((label, index) => {
+                      const hotkey = spanHotkeys.get(label.name);
+                      return (
+                        <button
+                          className={cx(
+                            "aw-label-row",
+                            activeSpanTask?.annotation_type === task.annotation_type &&
+                              currentSpanLabel === label.name &&
+                              "active",
+                          )}
+                          key={label.name}
+                          type="button"
+                          aria-pressed={
+                            activeSpanTask?.annotation_type === task.annotation_type &&
+                            currentSpanLabel === label.name
                           }
-                        }}
-                        disabled={!isTaskEditable(task.id)}
-                      >
-                        <i style={{ backgroundColor: labelColor(label, index) }} />
-                        <span>{label.name}</span>
-                        <span className="aw-label-tail">
-                          <span className="aw-count">
-                            {labelCounts.get(`${task.annotation_type}:${label.name}`) ?? 0}
+                          onClick={() => {
+                            setActiveSpanType(task.annotation_type);
+                            setActiveSpanLabel(label.name);
+                            setCustomLabel("");
+                            if (pendingSelection) {
+                              void createSpan(task.annotation_type, label.name);
+                            }
+                          }}
+                          disabled={!isTaskEditable(task.id)}
+                        >
+                          <i style={{ backgroundColor: labelColor(label, index) }} />
+                          <span>{label.name}</span>
+                          <span className="aw-label-tail">
+                            <span className="aw-count">
+                              {labelCounts.get(`${task.annotation_type}:${label.name}`) ?? 0}
+                            </span>
+                            {hotkey ? <kbd>{hotkey}</kbd> : null}
                           </span>
-                          <kbd>{hotkeyForLabel(label.name, index)}</kbd>
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                     {!strictLabelsOnly ? (
                       <label className="aw-custom-label">
                         <span>+ Custom label</span>
@@ -3527,6 +3884,7 @@ export default function AnnotatorWorkspace({
                 onRefreshAnnotations={() => refreshWorkbench(activeWorkbench.document.id)}
                 onActiveAssignmentChange={handleActiveEvidenceAssignmentChange}
                 onSaveStatusChange={setSaveStatus}
+                onDirtyChange={setEvidenceDirty}
               />
             ) : (
               <>
@@ -3560,7 +3918,15 @@ export default function AnnotatorWorkspace({
                 !legacyAnnotationEditable && "read-only",
               )}
               ref={readPaneRef}
-              onMouseUp={handleSelection}
+              onMouseDown={(event) => {
+                if (event.button === 0) {
+                  selectingInPaneRef.current = true;
+                }
+              }}
+              onMouseUp={() => {
+                selectingInPaneRef.current = false;
+                handleSelection();
+              }}
               onKeyUp={(event) => {
                 if (event.shiftKey || event.key === "Shift") handleSelection();
               }}
@@ -3940,17 +4306,20 @@ export default function AnnotatorWorkspace({
           {isTaskEditable(activeSpanTask?.id) && pendingSelection ? (
             <div className="aw-popover" data-span-label-picker role="group" aria-label="Choose a span label" style={{ left: Math.max(8, Math.min(pendingSelection.left, window.innerWidth - 320)), top: Math.max(8, pendingSelection.top - 12) }}>
               <span>"{pendingSelection.text.length > 24 ? `${pendingSelection.text.slice(0, 24)}...` : pendingSelection.text}"</span>
-              {activeSpanLabels.map((label, index) => (
-                <button
-                  key={label.name}
-                  type="button"
-                  onClick={() => void createSpan(pendingSelection.annotationType, label.name)}
-                >
-                  <i style={{ backgroundColor: labelColor(label, index) }} />
-                  {label.name}
-                  <kbd>{hotkeyForLabel(label.name, index)}</kbd>
-                </button>
-              ))}
+              {activeSpanLabels.map((label, index) => {
+                const hotkey = activeSpanHotkeys.get(label.name);
+                return (
+                  <button
+                    key={label.name}
+                    type="button"
+                    onClick={() => void createSpan(pendingSelection.annotationType, label.name)}
+                  >
+                    <i style={{ backgroundColor: labelColor(label, index) }} />
+                    {label.name}
+                    {hotkey ? <kbd>{hotkey}</kbd> : null}
+                  </button>
+                );
+              })}
               {!strictLabelsOnly && currentSpanLabel && !activeSpanLabels.some((label) => label.name === currentSpanLabel) ? (
                 <button type="button" onClick={() => void createSpan(pendingSelection.annotationType, currentSpanLabel)}>
                   <i />
@@ -3979,19 +4348,26 @@ export default function AnnotatorWorkspace({
                   <code>{offsetText(currentSpanMenuAnnotation)}</code>
                 </header>
                 <span className="aw-menu-heading">Change label</span>
-                {displayLabelsForTask(spanMenuTask).map((label, index) => (
-                  <button role="menuitem"
-                    className={cx(currentSpanMenuAnnotation.label === label.name && "current")}
-                    key={label.name}
-                    type="button"
-                    disabled={busy || saveStatus === "saving"}
-                    onClick={() => void relabelSpan(currentSpanMenuAnnotation.id, label.name)}
-                  >
-                    <i style={{ backgroundColor: labelColor(label, index) }} />
-                    {label.name}
-                    {currentSpanMenuAnnotation.label === label.name ? <b>Selected</b> : <kbd>{hotkeyForLabel(label.name, index)}</kbd>}
-                  </button>
-                ))}
+                {(() => {
+                  const spanMenuLabels = displayLabelsForTask(spanMenuTask);
+                  const spanMenuHotkeys = assignLabelHotkeys(spanMenuLabels, activeReservedHotkeys);
+                  return spanMenuLabels.map((label, index) => {
+                    const hotkey = spanMenuHotkeys.get(label.name);
+                    return (
+                      <button role="menuitem"
+                        className={cx(currentSpanMenuAnnotation.label === label.name && "current")}
+                        key={label.name}
+                        type="button"
+                        disabled={busy || saveStatus === "saving"}
+                        onClick={() => void relabelSpan(currentSpanMenuAnnotation.id, label.name)}
+                      >
+                        <i style={{ backgroundColor: labelColor(label, index) }} />
+                        {label.name}
+                        {currentSpanMenuAnnotation.label === label.name ? <b>Selected</b> : hotkey ? <kbd>{hotkey}</kbd> : null}
+                      </button>
+                    );
+                  });
+                })()}
                 <hr />
                 <button role="menuitem"
                   type="button"
@@ -4049,13 +4425,16 @@ export default function AnnotatorWorkspace({
                     {relationChoiceTail?.label ?? "this tail"}.
                   </p>
                 ) : null}
-                {relationChoiceLabels.map((label, index) => (
-                  <button role="menuitem" key={label.name} type="button" onClick={() => void createRelation(label.name)}>
-                    <i style={{ backgroundColor: labelColor(label, index) }} />
-                    {label.name}
-                    <kbd>{hotkeyForLabel(label.name, index)}</kbd>
-                  </button>
-                ))}
+                {relationChoiceLabels.map((label, index) => {
+                  const hotkey = relationChoiceHotkeys.get(label.name);
+                  return (
+                    <button role="menuitem" key={label.name} type="button" onClick={() => void createRelation(label.name)}>
+                      <i style={{ backgroundColor: labelColor(label, index) }} />
+                      {label.name}
+                      {hotkey ? <kbd>{hotkey}</kbd> : null}
+                    </button>
+                  );
+                })}
               </div>
             </>
           ) : null}
@@ -4089,31 +4468,38 @@ export default function AnnotatorWorkspace({
                   <code>{relationMenuAnnotation.label}</code>
                 </header>
                 <span className="aw-menu-heading">Change relation type</span>
-                {(relationMenuHead && relationMenuTail
-                  ? filterRelationLabels(
-                      displayLabelsForTask(activeRelationTask),
-                      relationConstraints,
-                      relationMenuHead.label,
-                      relationMenuTail.label,
-                    )
-                  : displayLabelsForTask(activeRelationTask)
-                ).map((label, index) => (
-                  <button role="menuitem"
-                    className={cx(relationMenuAnnotation.label === label.name && "current")}
-                    key={label.name}
-                    type="button"
-                    disabled={busy || saveStatus === "saving"}
-                    onClick={() => void relabelRelation(relationMenuAnnotation.id, label.name)}
-                  >
-                    <i style={{ backgroundColor: labelColor(label, index) }} />
-                    {label.name}
-                    {relationMenuAnnotation.label === label.name ? (
-                      <b>Selected</b>
-                    ) : (
-                      <kbd>{hotkeyForLabel(label.name, index)}</kbd>
-                    )}
-                  </button>
-                ))}
+                {(() => {
+                  const menuLabels =
+                    relationMenuHead && relationMenuTail
+                      ? filterRelationLabels(
+                          displayLabelsForTask(activeRelationTask),
+                          relationConstraints,
+                          relationMenuHead.label,
+                          relationMenuTail.label,
+                        )
+                      : displayLabelsForTask(activeRelationTask);
+                  const menuHotkeys = assignLabelHotkeys(menuLabels, activeReservedHotkeys);
+                  return menuLabels.map((label, index) => {
+                    const hotkey = menuHotkeys.get(label.name);
+                    return (
+                      <button role="menuitem"
+                        className={cx(relationMenuAnnotation.label === label.name && "current")}
+                        key={label.name}
+                        type="button"
+                        disabled={busy || saveStatus === "saving"}
+                        onClick={() => void relabelRelation(relationMenuAnnotation.id, label.name)}
+                      >
+                        <i style={{ backgroundColor: labelColor(label, index) }} />
+                        {label.name}
+                        {relationMenuAnnotation.label === label.name ? (
+                          <b>Selected</b>
+                        ) : hotkey ? (
+                          <kbd>{hotkey}</kbd>
+                        ) : null}
+                      </button>
+                    );
+                  });
+                })()}
                 <hr />
                 <button role="menuitem" type="button" disabled={busy || saveStatus === "saving" || !canSwapRelationDirection(relationMenuAnnotation)} onClick={() => void swapRelationDirection(relationMenuAnnotation)}>
                   Swap direction
@@ -4178,6 +4564,33 @@ export default function AnnotatorWorkspace({
         </div>
       )}
       </div>
+
+      <ConfirmDialog
+        open={pendingEvidenceGuard !== null}
+        title={
+          pendingEvidenceGuard?.kind === "submit"
+            ? "Submit with unsaved evidence block edits?"
+            : "Discard unsaved evidence block edits?"
+        }
+        description={
+          pendingEvidenceGuard?.kind === "submit"
+            ? "Your unsaved evidence block edits have not been saved yet. Save them first, or continue to submit without those edits."
+            : "Leaving this evidence block view will discard your unsaved label, note, or boundary edits."
+        }
+        confirmLabel={
+          pendingEvidenceGuard?.kind === "submit"
+            ? "Discard edits and submit"
+            : "Discard edits"
+        }
+        destructive
+        onCancel={() => setPendingEvidenceGuard(null)}
+        onConfirm={() => {
+          const action = pendingEvidenceGuard?.action;
+          setPendingEvidenceGuard(null);
+          setEvidenceDirty(false);
+          action?.();
+        }}
+      />
 
       <ConfirmDialog
         open={pendingDeletion !== null}

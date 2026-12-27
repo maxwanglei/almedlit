@@ -1,8 +1,9 @@
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, contains_eager, joinedload
 
@@ -21,6 +22,9 @@ from al_medlit.workspace.models import (
     WorkspaceJoinRequest,
     WorkspaceMember,
 )
+
+if TYPE_CHECKING:
+    from al_medlit.administration.service import PendingRemoteInferenceCancel
 
 VALID_ROLES = ("annotator", "trainer", "manager", "admin")
 ROLE_RANK = {role: rank for rank, role in enumerate(VALID_ROLES)}
@@ -240,6 +244,14 @@ def create_team_workspace(db: Session, user: User, name: str) -> Workspace:
             f"You already have a team workspace named {workspace_name!r}"
         ) from exc
     add_member(db, ws.id, actor.id, role="admin")
+    _record_admin_event(
+        db,
+        event_type="workspace.team_created",
+        actor_user_id=actor.id,
+        workspace_id=ws.id,
+        details={"name": ws.name},
+    )
+    db.flush()
     return ws
 
 
@@ -382,16 +394,72 @@ def change_role(
         raise ConflictError("A team workspace must keep at least one admin")
     member.role = role
     if previous_role != role:
+        details: dict[str, object] = {"previous_role": previous_role, "role": role}
+        if ROLE_RANK[role] < min(ROLE_RANK[previous_role], ROLE_RANK["manager"]):
+            # Below manager, a member can neither see nor resolve review cases.
+            details["unassigned_review_case_count"] = _unassign_open_review_cases(
+                db, workspace_id, user_id
+            )
         _record_admin_event(
             db,
             event_type="workspace.member_role_changed",
             actor_user_id=actor_user_id,
             target_user_id=user_id,
             workspace_id=workspace_id,
-            details={"previous_role": previous_role, "role": role},
+            details=details,
         )
     db.flush()
     return member
+
+
+def _unassign_open_review_cases(db: Session, workspace_id: int, user_id: int) -> int:
+    from al_medlit.project.models import Project
+    from al_medlit.workflow.models import ReviewCase
+
+    cases = (
+        db.query(ReviewCase)
+        .filter(
+            ReviewCase.project_id.in_(
+                db.query(Project.id).filter(Project.workspace_id == workspace_id)
+            ),
+            ReviewCase.assigned_to_user_id == user_id,
+            ReviewCase.status != "resolved",
+        )
+        .order_by(ReviewCase.id)
+        .with_for_update()
+        .all()
+    )
+    for case in cases:
+        case.assigned_to_user_id = None
+    return len(cases)
+
+
+def _close_pending_join_requests(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    *,
+    status: str,
+    decided_by: int | None,
+    now: datetime,
+) -> int:
+    requests = (
+        db.query(WorkspaceJoinRequest)
+        .filter(
+            WorkspaceJoinRequest.workspace_id == workspace_id,
+            WorkspaceJoinRequest.user_id == user_id,
+            WorkspaceJoinRequest.status == "pending",
+        )
+        .order_by(WorkspaceJoinRequest.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    for request in requests:
+        request.status = status
+        request.decided_by = decided_by
+        request.decided_at = now
+    return len(requests)
 
 
 def remove_member(
@@ -400,7 +468,12 @@ def remove_member(
     user_id: int,
     *,
     actor_user_id: int,
-) -> None:
+) -> list["PendingRemoteInferenceCancel"]:
+    """Remove a member and stop everything they still had open in the workspace.
+
+    Returns the remote inference jobs to cancel once the caller has committed.
+    """
+
     # Use the same deterministic lock as change_role to protect the last-admin
     # invariant across concurrent removals and demotions. Assignment creation
     # also takes this lock before validating assignee membership, preventing a
@@ -446,7 +519,8 @@ def remove_member(
         .with_for_update(of=TaskAssignment)
         .all()
     )
-    withdrawn_at = datetime.now(UTC).isoformat()
+    now = datetime.now(UTC)
+    withdrawn_at = now.isoformat()
     for assignment in mutable_assignments:
         prior_status = assignment.status
         metadata = dict(assignment.metadata_ or {})
@@ -463,8 +537,9 @@ def remove_member(
 
     from al_medlit.administration.service import (
         _unassign_user_annotation_rounds,
+        cancel_user_compute_work,
     )
-    from al_medlit.workflow.models import AnnotationRound, ReviewCase
+    from al_medlit.workflow.models import AnnotationRound
 
     project_ids = db.query(Project.id).filter(Project.workspace_id == workspace_id)
     round_ids = [
@@ -486,15 +561,42 @@ def remove_member(
         annotation_round_ids=round_ids,
         user_id=user_id,
         actor_user_id=actor_user_id,
-        now=datetime.now(UTC),
+        now=now,
         reason="member_removed",
     )
-    for case in db.query(ReviewCase).filter(
-        ReviewCase.project_id.in_(project_ids),
-        ReviewCase.assigned_to_user_id == user_id,
-        ReviewCase.status != "resolved",
-    ).order_by(ReviewCase.id).with_for_update().all():
-        case.assigned_to_user_id = None
+    _unassign_open_review_cases(db, workspace_id, user_id)
+    open_invites = (
+        db.query(WorkspaceInvite)
+        .filter(
+            WorkspaceInvite.workspace_id == workspace_id,
+            WorkspaceInvite.created_by == user_id,
+            WorkspaceInvite.accepted_at.is_(None),
+            WorkspaceInvite.revoked_at.is_(None),
+        )
+        .order_by(WorkspaceInvite.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    for invite in open_invites:
+        _revoke_locked_invite(db, invite, actor_user_id=actor_user_id, now=now)
+    # Approving a request the member filed earlier would let them straight back in.
+    rejected_join_request_count = _close_pending_join_requests(
+        db,
+        workspace_id,
+        user_id,
+        status="rejected",
+        decided_by=actor_user_id,
+        now=now,
+    )
+    cancelled = cancel_user_compute_work(
+        db,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        now=now,
+        failure_code="owner_removed",
+        reason="owner removed from the workspace",
+    )
 
     removed_role = member.role
     db.delete(member)
@@ -504,9 +606,18 @@ def remove_member(
         actor_user_id=actor_user_id,
         target_user_id=user_id,
         workspace_id=workspace_id,
-        details={"role": removed_role},
+        details={
+            "role": removed_role,
+            "revoked_invite_count": len(open_invites),
+            "rejected_join_request_count": rejected_join_request_count,
+            "cancelled_training_run_count": cancelled.training_run_count,
+            "cancelled_training_experiment_count": cancelled.training_experiment_count,
+            "cancelled_inference_run_count": cancelled.inference_run_count,
+            "cancelled_feedback_run_count": cancelled.feedback_run_count,
+        },
     )
     db.flush()
+    return cancelled.remote_inference
 
 
 def list_members(db: Session, workspace_id: int) -> list[WorkspaceMember]:
@@ -625,13 +736,29 @@ def create_invite(
 
 
 def list_open_invites(db: Session, workspace_id: int) -> list[WorkspaceInvite]:
+    """List invites that could still be accepted.
+
+    The creator filter states the rule of ``_require_invite_creator_authority``
+    in SQL: a demoted, removed, or deactivated creator's invites no longer work.
+    """
+
     workspace = require_workspace(db, workspace_id)
     _require_team_workspace(workspace)
     now = datetime.now(UTC)
     return (
         db.query(WorkspaceInvite)
-        .options(joinedload(WorkspaceInvite.creator))
+        .join(User, User.id == WorkspaceInvite.created_by)
+        .outerjoin(
+            WorkspaceMember,
+            and_(
+                WorkspaceMember.workspace_id == WorkspaceInvite.workspace_id,
+                WorkspaceMember.user_id == WorkspaceInvite.created_by,
+            ),
+        )
+        .options(contains_eager(WorkspaceInvite.creator))
         .filter(
+            User.is_active.is_(True),
+            or_(User.is_superuser.is_(True), WorkspaceMember.role == "admin"),
             WorkspaceInvite.workspace_id == workspace_id,
             WorkspaceInvite.accepted_at.is_(None),
             WorkspaceInvite.revoked_at.is_(None),
@@ -639,6 +766,24 @@ def list_open_invites(db: Session, workspace_id: int) -> list[WorkspaceInvite]:
         )
         .order_by(WorkspaceInvite.id)
         .all()
+    )
+
+
+def _revoke_locked_invite(
+    db: Session,
+    invite: WorkspaceInvite,
+    *,
+    actor_user_id: int,
+    now: datetime,
+) -> None:
+    invite.revoked_at = now
+    invite.revoked_by = actor_user_id
+    _record_admin_event(
+        db,
+        event_type="workspace.invite_revoked",
+        actor_user_id=actor_user_id,
+        workspace_id=invite.workspace_id,
+        details={"invite_id": invite.id, "role": invite.role},
     )
 
 
@@ -676,14 +821,8 @@ def revoke_invite(
     if invite.accepted_at is not None:
         raise ConflictError("Accepted invites cannot be revoked")
     if invite.revoked_at is None:
-        invite.revoked_at = datetime.now(UTC)
-        invite.revoked_by = actor_user_id
-        _record_admin_event(
-            db,
-            event_type="workspace.invite_revoked",
-            actor_user_id=actor_user_id,
-            workspace_id=workspace_id,
-            details={"invite_id": invite.id, "role": invite.role},
+        _revoke_locked_invite(
+            db, invite, actor_user_id=actor_user_id, now=datetime.now(UTC)
         )
         db.flush()
     return invite
@@ -813,8 +952,19 @@ def accept_invite(
         )
     elif ROLE_RANK[locked_invite.role] > ROLE_RANK[member.role]:
         member.role = locked_invite.role
-    locked_invite.accepted_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    locked_invite.accepted_at = now
     locked_invite.accepted_by = accepting_user.id
+    # The invite answers any request the user filed earlier. Left pending, it
+    # could be approved long after they were removed again.
+    _close_pending_join_requests(
+        db,
+        workspace.id,
+        accepting_user.id,
+        status="approved",
+        decided_by=locked_invite.created_by,
+        now=now,
+    )
     _record_admin_event(
         db,
         event_type="workspace.invite_accepted",

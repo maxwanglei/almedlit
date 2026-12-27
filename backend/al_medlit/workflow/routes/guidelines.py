@@ -6,7 +6,9 @@ from sqlalchemy.orm import Session
 from al_medlit.auth.dependencies import get_current_user
 from al_medlit.auth.models import User
 from al_medlit.core.database import get_db
+from al_medlit.core.exceptions import ForbiddenError
 from al_medlit.workflow import schemas, service
+from al_medlit.workflow.services.common import _actor_has_role
 
 from .shared import (
     _read,
@@ -38,14 +40,31 @@ def list_guidelines(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _read(
-        db,
-        current_user,
-        project_id,
-        min_role="manager",
-        module=("guidelines", "activity"),
-    )
-    return service.list_guidelines(db, project_id)
+    try:
+        _read(
+            db,
+            current_user,
+            project_id,
+            min_role="manager",
+            module=("guidelines", "activity"),
+        )
+        return service.list_guidelines(db, project_id)
+    except ForbiddenError:
+        _read(
+            db,
+            current_user,
+            project_id,
+            min_role=None,
+            module=("guidelines", "annotate"),
+        )
+        if _actor_has_role(
+            db,
+            project_id=project_id,
+            actor=current_user,
+            minimum_role="manager",
+        ):
+            raise
+        return service.list_guidelines(db, project_id, actor=current_user)
 
 
 @router.post(
@@ -72,14 +91,36 @@ def list_guideline_revisions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _read(
-        db,
-        current_user,
-        project_id,
-        min_role="manager",
-        module=("guidelines", "activity"),
-    )
-    return service.list_guideline_revisions(db, project_id, guideline_id)
+    try:
+        _read(
+            db,
+            current_user,
+            project_id,
+            min_role="manager",
+            module=("guidelines", "activity"),
+        )
+        return service.list_guideline_revisions(db, project_id, guideline_id)
+    except ForbiddenError:
+        _read(
+            db,
+            current_user,
+            project_id,
+            min_role=None,
+            module=("guidelines", "annotate"),
+        )
+        if _actor_has_role(
+            db,
+            project_id=project_id,
+            actor=current_user,
+            minimum_role="manager",
+        ):
+            raise
+        return service.list_guideline_revisions(
+            db,
+            project_id,
+            guideline_id,
+            actor=current_user,
+        )
 
 
 @router.post(

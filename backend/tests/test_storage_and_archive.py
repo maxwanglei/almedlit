@@ -12,8 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 from minio import Minio
-from minio.error import S3Error
+from minio.error import InvalidResponseError, S3Error, ServerError
 from minio.helpers import read_part_data
+from urllib3.exceptions import HTTPError
 
 from al_medlit.core import storage as storage_module
 from al_medlit.core.archive import (
@@ -25,6 +26,7 @@ from al_medlit.core.archive import (
 from al_medlit.core.storage import (
     LocalObjectStorage,
     MinioObjectStorage,
+    ObjectNotFoundError,
     ObjectStorageError,
 )
 
@@ -376,3 +378,168 @@ def test_extract_zip_bounded_accepts_regular_entries_for_create_system_19(tmp_pa
 
     destination = extract_zip_bounded(archive_path, tmp_path / "extracted")
     assert (destination / "nested/weights.json").read_bytes() == b"{}"
+
+
+def test_extract_zip_bounded_leaves_preexisting_targets_intact_when_a_member_fails(tmp_path):
+    archive_path = tmp_path / "corrupt-second.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("nested/first.txt", b"replacement 1")
+        archive.writestr("nested/second.txt", b"replacement 2")
+    data = bytearray(archive_path.read_bytes())
+    data[data.rfind(b"PK\x03\x04") + 14] ^= 0xFF
+    data[data.rfind(b"PK\x01\x02") + 16] ^= 0xFF
+    archive_path.write_bytes(data)
+
+    destination = tmp_path / "extracted"
+    (destination / "nested").mkdir(parents=True)
+    (destination / "nested/first.txt").write_bytes(b"original 1")
+    (destination / "nested/second.txt").write_bytes(b"original 2")
+
+    with pytest.raises(ArchiveExtractionError):
+        extract_zip_bounded(archive_path, destination)
+
+    assert (destination / "nested/first.txt").read_bytes() == b"original 1"
+    assert (destination / "nested/second.txt").read_bytes() == b"original 2"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["corrupt-second.zip", "extracted"]
+
+
+def test_extract_zip_bounded_replaces_files_left_by_an_interrupted_extraction(tmp_path):
+    archive_path = tmp_path / "checkpoint.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("checkpoint/model.bin.json", b"complete")
+    destination = tmp_path / "extracted"
+    (destination / "checkpoint").mkdir(parents=True)
+    (destination / "checkpoint/model.bin.json").write_bytes(b"part")
+
+    extract_zip_bounded(archive_path, destination)
+
+    assert (destination / "checkpoint/model.bin.json").read_bytes() == b"complete"
+
+
+def test_extract_zip_bounded_checks_every_collision_before_replacing_any_file(tmp_path):
+    archive_path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("first.txt", b"replacement")
+        archive.writestr("second", b"a file where a directory already exists")
+    destination = tmp_path / "extracted"
+    (destination / "second").mkdir(parents=True)
+    (destination / "first.txt").write_bytes(b"original")
+
+    with pytest.raises(ArchiveExtractionError):
+        extract_zip_bounded(archive_path, destination)
+
+    assert (destination / "first.txt").read_bytes() == b"original"
+
+
+class _FakeObjectResponse:
+    def __init__(self, chunks=(b"abc", b"def"), *, read_error=None):
+        self._chunks = list(chunks)
+        self._read_error = read_error
+        self.closed = False
+        self.released = False
+
+    def read(self, _size):
+        if self._read_error is not None:
+            raise self._read_error
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def close(self):
+        self.closed = True
+
+    def release_conn(self):
+        self.released = True
+
+
+def _minio_storage(get_object):
+    storage = MinioObjectStorage.__new__(MinioObjectStorage)
+    storage.bucket = "models"
+    storage.client = SimpleNamespace(get_object=get_object)
+    return storage
+
+
+def _raising(error):
+    def get_object(_bucket, _key):
+        raise error
+
+    return get_object
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_s3_error("NoSuchKey"), ObjectNotFoundError),
+        (_s3_error("AccessDenied"), ObjectStorageError),
+        (ServerError("server failed with HTTP status code 502", 502), ObjectStorageError),
+        (InvalidResponseError(502, "text/html", "<html>"), ObjectStorageError),
+        (HTTPError("connection reset"), ObjectStorageError),
+        (ValueError("object name must not be empty"), ObjectStorageError),
+    ],
+    ids=["no-such-key", "s3", "server", "invalid-response", "http", "value"],
+)
+def test_minio_iter_bytes_reports_open_failures_before_returning_a_stream(error, expected):
+    with pytest.raises(expected):
+        _minio_storage(_raising(error)).iter_bytes("objects/one")
+
+
+@pytest.mark.parametrize("key", ["", "/a", "a//b", "../a", "a/../b", "a/", "a\\b", "a\x00b"])
+def test_minio_storage_rejects_invalid_keys_without_contacting_the_server(key):
+    storage = _minio_storage(_raising(AssertionError("the server was contacted")))
+    with pytest.raises(ObjectStorageError, match="Invalid object key"):
+        storage.iter_bytes(key)
+    with pytest.raises(ObjectStorageError, match="Invalid object key"):
+        storage.put_bytes(key, b"data")
+    with pytest.raises(ObjectStorageError, match="Invalid object key"):
+        storage.delete(key)
+
+
+def test_minio_iter_bytes_rejects_a_bad_chunk_size_immediately():
+    storage = _minio_storage(_raising(AssertionError("the server was contacted")))
+    with pytest.raises(ObjectStorageError, match="chunk_size"):
+        storage.iter_bytes("objects/one", chunk_size=0)
+
+
+@pytest.mark.parametrize("chunks_read", [0, 1, 3])
+def test_minio_iter_bytes_releases_its_connection_when_closed(chunks_read):
+    response = _FakeObjectResponse()
+    stream = _minio_storage(lambda _bucket, _key: response).iter_bytes("objects/one")
+    received = [next(stream, None) for _ in range(chunks_read)]
+    stream.close()
+
+    assert received == [b"abc", b"def", None][:chunks_read]
+    assert response.closed and response.released
+
+
+def test_minio_iter_bytes_translates_errors_raised_mid_stream():
+    response = _FakeObjectResponse(read_error=HTTPError("connection reset"))
+    stream = _minio_storage(lambda _bucket, _key: response).iter_bytes("objects/one")
+    with pytest.raises(ObjectStorageError):
+        next(stream)
+    assert response.released
+
+
+@pytest.mark.parametrize("chunks_read", [0, 1, 2])
+def test_package_blob_stream_releases_the_storage_connection_on_early_close(chunks_read):
+    from al_medlit.model_artifacts.service import open_package_blob_stream
+
+    response = _FakeObjectResponse((b"abc", b"def", b"ghi"))
+    storage = _minio_storage(lambda _bucket, _key: response)
+    blob = SimpleNamespace(status="ready", storage_key="objects/one")
+
+    stream = open_package_blob_stream(storage, blob)
+    received = [next(stream) for _ in range(chunks_read)]
+    assert not response.released
+    stream.close()
+
+    assert received == [b"abc", b"def"][:chunks_read]
+    assert response.closed and response.released
+
+
+def test_package_blob_stream_yields_every_byte_and_handles_empty_blobs():
+    from al_medlit.model_artifacts.service import open_package_blob_stream
+
+    blob = SimpleNamespace(status="ready", storage_key="objects/one")
+    for chunks in [(b"abc", b"def"), ()]:
+        response = _FakeObjectResponse(chunks)
+        storage = _minio_storage(lambda _bucket, _key, response=response: response)
+        assert b"".join(open_package_blob_stream(storage, blob)) == b"".join(chunks)
+        assert response.released
