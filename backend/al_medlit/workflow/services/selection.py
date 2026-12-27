@@ -844,11 +844,16 @@ def materialize_selection_run(
             items=items,
         ),
         actor,
+        eligible_item_ids=sorted(current_eligible_ids),
     )
 
 
 def create_selection_set(
-    db: Session, data: schemas.SelectionSetCreate, actor: User
+    db: Session,
+    data: schemas.SelectionSetCreate,
+    actor: User,
+    *,
+    eligible_item_ids: list[int] | None = None,
 ) -> models.SelectionSetVersion:
     lock_holdout_policy(db, data.project_id)
     run = _scoped(db, models.SelectionRun, data.selection_run_id, data.project_id, "Selection run")
@@ -861,6 +866,9 @@ def create_selection_set(
     )
     if run.status == "completed":
         raise ConflictError("A completed selection run cannot be rewritten")
+    if eligible_item_ids is None:
+        # Sets created directly through the API record the pool they were drawn from.
+        eligible_item_ids = sorted(item.id for item in _eligible_selection_items(db, run))
     item_ids = [item.dataset_item_id for item in data.items]
     ranks = [item.rank for item in data.items]
     if len(item_ids) != len(set(item_ids)) or len(ranks) != len(set(ranks)):
@@ -1065,6 +1073,10 @@ def create_selection_set(
             )
 
     payloads = [item.model_dump() for item in sorted(data.items, key=lambda value: value.rank)]
+    recorded_pool: list[int] | None = sorted(set(eligible_item_ids))
+    if not set(item_ids) <= set(recorded_pool):
+        # A hand-built set that reaches outside the pool has no known sampling frame.
+        recorded_pool = None
     selection_set = models.SelectionSetVersion(
         project_id=data.project_id,
         selection_run_id=run.id,
@@ -1076,6 +1088,7 @@ def create_selection_set(
         ),
         items=payloads,
         item_count=len(payloads),
+        eligible_item_ids=recorded_pool,
         content_hash=_canonical_hash(payloads),
         created_by_user_id=actor.id,
     )

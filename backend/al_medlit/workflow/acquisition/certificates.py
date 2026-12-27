@@ -767,6 +767,34 @@ def _resolve_working_pool_items(
     return eligible
 
 
+def _recorded_pool_item_ids(
+    db: Session,
+    *,
+    project_id: int,
+    ann_round: models.AnnotationRound,
+) -> set[int]:
+    """Return the item IDs the round's selection set could have sampled, or refuse."""
+    from al_medlit.workflow.services.common import _scoped
+
+    pool: list | None = None
+    if ann_round.selection_set_version_id is not None:
+        selection_set = _scoped(
+            db,
+            models.SelectionSetVersion,
+            ann_round.selection_set_version_id,
+            project_id,
+            "Selection set version",
+        )
+        pool = selection_set.eligible_item_ids
+    if pool is None:
+        raise ValidationError(
+            f"Round {ann_round.id} has no recorded selection pool, so its sampling "
+            "probabilities cannot be checked. Run a new selection and review a new round "
+            "to certify."
+        )
+    return {int(item_id) for item_id in pool}
+
+
 def _extract_reviews_from_rounds(
     db: Session,
     *,
@@ -1293,30 +1321,16 @@ def evaluate_project_certificates(
     if not working_items:
         raise ValidationError("No non-protected eligible pool items exist for certification")
 
-    # Narrow domain for standalone round IPW evaluation if single round had explicit include filter
-    ipw_domain_items = working_items
-    if len(resolved_rounds) == 1 and resolved_rounds[0].selection_set_version_id is not None:
-        only_set = _scoped(
-            db,
-            models.SelectionSetVersion,
-            resolved_rounds[0].selection_set_version_id,
-            project_id,
-            "Selection set version",
+    # The estimate covers only what could have been sampled: the recorded pool of the
+    # round's selection set, intersected with items that are still working items.
+    recorded_pool: set[int] = set()
+    for ann_round in resolved_rounds:
+        recorded_pool |= _recorded_pool_item_ids(db, project_id=project_id, ann_round=ann_round)
+    ipw_domain_items = [item for item in working_items if item.id in recorded_pool]
+    if not ipw_domain_items:
+        raise ValidationError(
+            "The round's recorded selection pool contains no current working items"
         )
-        only_run = _scoped(
-            db,
-            models.SelectionRun,
-            only_set.selection_run_id,
-            project_id,
-            "Selection run",
-        )
-        ef = only_run.eligibility_filter if isinstance(only_run.eligibility_filter, Mapping) else {}
-        inc_keys = ef.get("include_stable_keys")
-        if isinstance(inc_keys, list) and inc_keys:
-            inc_set = set(inc_keys)
-            filtered_domain = [item for item in working_items if item.stable_key in inc_set]
-            if filtered_domain:
-                ipw_domain_items = filtered_domain
 
     repaired_from_guidelines = {
         et

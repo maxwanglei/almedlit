@@ -356,7 +356,10 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
         ],
     )
 
-    # Round 1: Certified audit sampling 16 of 20 working items (4 groups / 8 items or 16 items)
+    # The repair later changes only w_16..w_19; Round 1 audits the other 16 working items.
+    changed_keys = {"w_16", "w_17", "w_18", "w_19"}
+
+    # Round 1: Certified audit of the 16 working items outside the later blast radius
     r1_sel_run = client.post(
         "/api/selection-runs",
         json={
@@ -367,7 +370,9 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
             "split_map_id": split_map["id"],
             "operating_mode": "certified_audit",
             "strategy": "uncertainty",
-            "parameters": {"limit": 16, "epsilon_floor": 0.5},
+            "eligibility_filter": {"exclude_stable_keys": sorted(changed_keys)},
+            # Leave two items unreviewed for the deterministic round at the end.
+            "parameters": {"limit": 14, "epsilon_floor": 0.5},
             "seed": 11,
         },
         headers=manager_headers,
@@ -402,8 +407,8 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
         headers=manager_headers,
     ).json()
 
-    # Suppose ONLY w_18 and w_19 had errors under v_t; w_00..w_15 are completely clean ("neg")!
-    error_item_ids = {items["w_18"]["id"], items["w_19"]["id"]}
+    # Suppose ONLY w_00 and w_01 had errors under v_t; the rest of Round 1 is clean ("neg").
+    error_item_ids = {items["w_00"]["id"], items["w_01"]["id"]}
     for ri in r1_round_items:
         is_err = ri["dataset_item_id"] in error_item_ids
         dec = client.post(
@@ -423,7 +428,6 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
     # Pipeline repair produces Current FeedbackSet v_{t+1}:
     # ONLY 4 of 20 working items (w_16..w_19, 20% blast radius!) changed output from "neg" -> "pos";
     # 16 of 20 working items (w_00..w_15, 80% unchanged!) have v_{t+1}(x) == v_t(x) == "neg"!
-    changed_keys = {"w_16", "w_17", "w_18", "w_19"}
     current_fb = _manual_feedback_set(
         client,
         project_id=pid,
@@ -605,7 +609,8 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
     assert grp_resp.status_code == 200, grp_resp.text
     grp_body = grp_resp.json()
     assert grp_body["ipw_error_certificate"]["unit_mode"] == "group"
-    assert grp_body["ipw_error_certificate"]["total_eligible_units"] == 10
+    # Round 1's recorded pool holds 16 items in 8 groups.
+    assert grp_body["ipw_error_certificate"]["total_eligible_units"] == 8
     assert grp_body["stopping_criteria"]["should_stop"] is True
     assert grp_body["stopping_criteria"]["criteria"]["target_error_ceiling"]["status"] == "unmet"
     assert grp_body["stopping_criteria"]["criteria"]["max_expert_hours"]["status"] == "exhausted"
@@ -1374,3 +1379,253 @@ def test_certificates_reject_rapid_exploration_forged_pps_and_invalid_epsilon_fl
     )
     assert zero_eps_eval.status_code == 422, zero_eps_eval.text
 
+
+
+# ---------------------------------------------------------------------------
+# Certificate integrity helpers (codebase review, Phase 1)
+# ---------------------------------------------------------------------------
+
+
+def _cert_setup(client, name, n, *, groups=None, splits=None, output_schema=None):
+    project = _create_project(client, name)
+    pid = project["id"]
+    td = client.post("/api/tasks", json={"project_id": pid, "key": "k", "name": "K"}).json()
+    tv = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": pid,
+            "task_definition_id": td["id"],
+            "task_kind": "classification",
+            "input_schema": {"type": "object"},
+            "output_schema": output_schema or {"type": "string", "enum": ["pos", "neg"]},
+        },
+    )
+    assert tv.status_code == 201, tv.text
+    ds = _create_dataset(client, pid, "DS", "upload")
+    raw = [
+        {
+            "stable_key": f"w{i:04d}",
+            "payload": {"text": f"Passage number {i}"},
+            **({"group_key": groups(i)} if groups else {}),
+        }
+        for i in range(n)
+    ]
+    raw.append({"stable_key": "res", "payload": {"text": "Reserve"}})
+    dv = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": pid,
+            "dataset_id": ds["id"],
+            "source_revision": "v1",
+            "source_format": "jsonl",
+            "items": raw,
+        },
+    )
+    assert dv.status_code == 201, dv.text
+    rows = {
+        row["stable_key"]: row
+        for row in client.get(
+            "/api/datasets/items",
+            params={"project_id": pid, "dataset_version_id": dv.json()["id"], "limit": 2000},
+        ).json()
+    }
+    assignments = {f"w{i:04d}": (splits(i) if splits else "working") for i in range(n)}
+    assignments["res"] = "reserve"
+    working = sorted({value for value in assignments.values() if value != "reserve"})
+    split_map = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv.json()["id"],
+            "name": "s",
+            "strategy": "explicit",
+            "assignments": assignments,
+            "protected_splits": [],
+            "pool_policy": {
+                "working_splits": working,
+                "check_splits": [],
+                "reserve_splits": ["reserve"],
+            },
+        },
+    )
+    assert split_map.status_code == 201, split_map.text
+    return {
+        "pid": pid,
+        "tv": tv.json(),
+        "dv": dv.json(),
+        "rows": rows,
+        "sm": split_map.json(),
+        "key_by_id": {row["id"]: key for key, row in rows.items()},
+    }
+
+
+def _cert_feedback(client, ctx, output_for_key, explanation_for_key=None):
+    return _manual_feedback_set(
+        client,
+        project_id=ctx["pid"],
+        dataset_version_id=ctx["dv"]["id"],
+        task_version_id=ctx["tv"]["id"],
+        candidates=[
+            {
+                "dataset_item_id": row["id"],
+                "output": output_for_key(key),
+                "score": 0.8,
+                "explanation": explanation_for_key(key) if explanation_for_key else {},
+            }
+            for key, row in ctx["rows"].items()
+        ],
+    )
+
+
+def _cert_select(
+    client,
+    ctx,
+    *,
+    strategy="all",
+    params=None,
+    eligibility_filter=None,
+    feedback_set_id=None,
+    mode="certified_audit",
+    seed=7,
+):
+    run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": ctx["pid"],
+            "dataset_version_id": ctx["dv"]["id"],
+            "task_version_id": ctx["tv"]["id"],
+            "split_map_id": ctx["sm"]["id"],
+            "operating_mode": mode,
+            "strategy": strategy,
+            "parameters": params or {"epsilon_floor": 0.05},
+            "eligibility_filter": eligibility_filter or {},
+            "feedback_set_version_id": feedback_set_id,
+            "seed": seed,
+        },
+    )
+    assert run.status_code == 201, run.text
+    materialized = client.post(
+        f"/api/projects/{ctx['pid']}/selection-runs/{run.json()['id']}/materialize"
+    )
+    assert materialized.status_code == 201, materialized.text
+    return materialized.json()
+
+
+def _cert_open_round(client, ctx, selection_set, *, feedback_set_id=None, name="r"):
+    created = client.post(
+        "/api/rounds",
+        json={
+            "project_id": ctx["pid"],
+            "name": name,
+            "dataset_version_id": ctx["dv"]["id"],
+            "task_version_id": ctx["tv"]["id"],
+            "selection_set_version_id": selection_set["id"],
+            "feedback_set_version_id": feedback_set_id,
+            "assistance_policy": "immediate_suggestions" if feedback_set_id else "blind",
+            "open_to_all_annotators": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    round_ = created.json()
+    opened = client.post(
+        f"/api/rounds/{round_['id']}/transition",
+        params={"project_id": ctx["pid"]},
+        json={"status": "open"},
+    )
+    assert opened.status_code == 200, opened.text
+    round_items: list[dict] = []
+    while True:
+        page = client.get(
+            f"/api/rounds/{round_['id']}/items",
+            params={"project_id": ctx["pid"], "limit": 500, "offset": len(round_items)},
+        ).json()
+        if not page:
+            break
+        round_items += page
+    return round_, round_items
+
+
+def _cert_decide(client, ctx, round_item, output, **extra):
+    response = client.post(
+        "/api/rounds/decisions",
+        json={"project_id": ctx["pid"], "round_item_id": round_item["id"], "output": output, **extra},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _cert_close(client, ctx, round_, decisions):
+    submitted = client.post(
+        "/api/rounds/submissions",
+        json={
+            "project_id": ctx["pid"],
+            "annotation_round_id": round_["id"],
+            "decision_ids": [decision["id"] for decision in decisions],
+        },
+    )
+    assert submitted.status_code == 201, submitted.text
+    closed = client.post(
+        f"/api/rounds/{round_['id']}/transition",
+        params={"project_id": ctx["pid"]},
+        json={"status": "closed"},
+    )
+    assert closed.status_code == 200, closed.text
+
+
+def _cert_evaluate(client, ctx, **body):
+    return client.post(f"/api/projects/{ctx['pid']}/certificates/evaluate", json=body)
+
+
+def test_materialized_set_records_exact_eligible_pool(client, db):
+    from al_medlit.workflow import models
+
+    ctx = _cert_setup(
+        client,
+        "recorded-pool",
+        12,
+        groups=lambda i: f"g{i // 2:02d}",
+        splits=lambda i: "pool" if i < 8 else "train",
+    )
+    # w0000 is submitted in an earlier closed round, so it must leave the pool.
+    first = _cert_select(
+        client,
+        ctx,
+        eligibility_filter={"include_stable_keys": ["w0000"]},
+    )
+    round_, round_items = _cert_open_round(client, ctx, first)
+    _cert_close(client, ctx, round_, [_cert_decide(client, ctx, round_items[0], "neg")])
+
+    selection_set = _cert_select(
+        client,
+        ctx,
+        eligibility_filter={"splits": ["pool"], "exclude_group_keys": ["g03"]},
+    )
+    assert "eligible_item_ids" not in selection_set
+
+    stored = db.get(models.SelectionSetVersion, selection_set["id"])
+    expected_keys = {"w0001", "w0002", "w0003", "w0004", "w0005"}
+    assert stored.eligible_item_ids is not None
+    assert {ctx["key_by_id"][item_id] for item_id in stored.eligible_item_ids} == expected_keys
+
+
+def test_certificate_refuses_set_without_recorded_pool(client, db):
+    from sqlalchemy import text
+
+    ctx = _cert_setup(client, "legacy-pool", 4)
+    selection_set = _cert_select(client, ctx)
+    round_, round_items = _cert_open_round(client, ctx, selection_set)
+    decisions = [
+        _cert_decide(client, ctx, item, "neg", error_tags={"error_found": False})
+        for item in round_items
+    ]
+    _cert_close(client, ctx, round_, decisions)
+    # Simulate a set created before the pool was recorded (rows are immutable via the ORM).
+    db.execute(
+        text("UPDATE selection_set_versions SET eligible_item_ids = NULL WHERE id = :id"),
+        {"id": selection_set["id"]},
+    )
+    db.commit()
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]])
+    assert response.status_code == 422, response.text
+    assert "run a new selection" in response.text.lower()

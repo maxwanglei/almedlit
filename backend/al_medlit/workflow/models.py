@@ -374,6 +374,10 @@ class SelectionSetVersion(Base, IntPrimaryKeyMixin, TimestampMixin):
     version_number: Mapped[int] = mapped_column(Integer, default=1)
     items: Mapped[list] = mapped_column(JSONType, default=list)
     item_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Exact dataset item IDs that could have been sampled when the set was created.
+    # None means the pool is unknown (created before it was recorded, or a selected
+    # item fell outside it), which makes the set unusable for design-based certificates.
+    eligible_item_ids: Mapped[list | None] = mapped_column(JSONType, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
     created_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id"), nullable=True, index=True
@@ -477,6 +481,11 @@ class FeedbackCandidate(Base, IntPrimaryKeyMixin, TimestampMixin):
     dataset_item_id: Mapped[int] = mapped_column(ForeignKey("dataset_items.id"), index=True)
     candidate_key: Mapped[str] = mapped_column(String(120), default="primary")
     output: Mapped[dict] = mapped_column(JSONType, default=dict)
+    # True when the producer had no valid prediction and stored a schema fallback.
+    # A placeholder is never a real prediction: treat it like a missing one.
+    output_is_placeholder: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
     explanation: Mapped[dict] = mapped_column(JSONType, default=dict)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
