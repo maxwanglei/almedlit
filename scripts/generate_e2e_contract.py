@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import get_args
 from urllib.parse import urlsplit
 
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from pydantic import TypeAdapter
 
 from al_medlit.core import capabilities
@@ -95,11 +95,16 @@ def validate_responses(responses: list[dict]) -> None:
         path = urlsplit(response["path"]).path
         method = response["method"].upper()
         route = next(
-            route for route in app.routes
-            if isinstance(route, APIRoute)
-            and route.path_regex.fullmatch(path)
-            and method in route.methods
+            (
+                context for context in iter_route_contexts(app.routes)
+                if isinstance(context.original_route, APIRoute)
+                and context.path_regex.fullmatch(path)
+                and method in (context.methods or set())
+            ),
+            None,
         )
+        if route is None:
+            raise ValueError(f"no route for {method} {path}")
         expected_status = route.status_code or 200
         if response["status"] != expected_status:
             raise ValueError(f"{method} {path}: expected {expected_status}, got {response['status']}")

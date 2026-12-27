@@ -37,6 +37,11 @@ function deferred<T>(): {
   return { promise, resolve };
 }
 
+// Work renders before its load operation finishes; edit only once the save control is live.
+async function waitForSaveReady(): Promise<void> {
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save decision" })).toHaveProperty("disabled", false));
+}
+
 function round(id: number, name: string): RoundWorkRound {
   return {
     id,
@@ -180,6 +185,7 @@ describe("RoundWorkbench", () => {
     render(<RoundWorkbench round={round(41, "Round")} task={task} currentUserId={12} canManage onClose={vi.fn()} onRefresh={vi.fn()} />);
 
     await screen.findByText("First source");
+    await waitForSaveReady();
     fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
       target: { value: "Relevant" },
     });
@@ -210,6 +216,7 @@ describe("RoundWorkbench", () => {
     const onRefresh = vi.fn();
     const rendered = render(<RoundWorkbench round={round(41, "Old round")} task={task} currentUserId={12} canManage onClose={onClose} onRefresh={onRefresh} />);
     await screen.findByText("Old source");
+    await waitForSaveReady();
     fireEvent.change(screen.getByRole("combobox", { name: "Label" }), {
       target: { value: "Relevant" },
     });
@@ -299,6 +306,7 @@ describe("RoundWorkbench", () => {
     );
 
     const decisionType = await screen.findByRole("combobox", { name: "Decision type" });
+    await waitForSaveReady();
     expect((decisionType as HTMLSelectElement).disabled).toBe(false);
     expect((decisionType as HTMLSelectElement).value).toBe("adjudication");
     expect((screen.getByRole("option", { name: "Annotation" }) as HTMLOptionElement).disabled).toBe(true);
@@ -437,6 +445,7 @@ describe("RoundWorkbench", () => {
       />,
     );
     await screen.findByText("Open source record");
+    await waitForSaveReady();
     const label = screen.getByRole("combobox", { name: "Label" });
     expect((label as HTMLSelectElement).disabled).toBe(false);
     fireEvent.change(label, { target: { value: "Relevant" } });
@@ -947,6 +956,7 @@ describe("RoundWorkbench", () => {
     );
 
     await screen.findByText(/Patient serum glucose/);
+    await waitForSaveReady();
     expect(screen.queryByRole("textbox", { name: "Structured annotation" })).toBeNull();
 
     fireEvent.change(screen.getByLabelText(/analyte/i), {
@@ -1046,6 +1056,7 @@ describe("RoundWorkbench", () => {
     const conceptGroup = within(
       await screen.findByRole("group", { name: "Concept linking" }),
     );
+    await waitForSaveReady();
     const firstCandidate = conceptGroup.getByRole("checkbox", {
       name: /MESH:D019210.*Troponin I/i,
     });
