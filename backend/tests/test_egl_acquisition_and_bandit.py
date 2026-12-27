@@ -1059,7 +1059,6 @@ def test_contextual_bandit_linucb_and_thompson_sampling_cold_and_warm_start(clie
                     "hist_sig_a_1",
                     "hist_sig_a_2",
                     "hist_sig_b_1",
-                    "hist_sig_b_2",
                 ]
             },
             "seed": 5,
@@ -1125,22 +1124,8 @@ def test_contextual_bandit_linucb_and_thompson_sampling_cold_and_warm_start(clie
     assert d_b1.status_code == 201
     dec_ids.append(d_b1.json()["id"])
 
-    # hist_sig_b_2: opportunistic critical error (MUST be excluded from bandit ridge update!)
-    d_b2 = client.post(
-        "/api/rounds/decisions",
-        json={
-            "project_id": pid,
-            "round_item_id": r1_items[items["hist_sig_b_2"]["id"]]["id"],
-            "output": "yes",
-            "decision_kind": "correction",
-            "review_origin": "opportunistic",
-            "active_review_seconds": 15.0,
-            "error_tags": {"error_type": "label_confusion", "severity": "critical"},
-        },
-    )
-    assert d_b2.status_code == 201
-    dec_ids.append(d_b2.json()["id"])
-
+    # The server no longer accepts `opportunistic` on items the protocol drew (they are
+    # always protocol_sampled), so no opportunistic decision can reach this history.
     sub = client.post(
         "/api/rounds/submissions",
         json={

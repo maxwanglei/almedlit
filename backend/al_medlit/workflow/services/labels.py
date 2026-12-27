@@ -492,22 +492,39 @@ def list_label_set_versions(
                 task_version_id=label_set.task_version_id,
             )
         protected_keys = protected_by_task[None] | protected_by_task[label_set.task_version_id]
-        filtered_labels = {
-            key: value
-            for key, value in label_set.labels.items()
-            if key not in protected_keys
-        }
-        serialized = schemas.LabelSetVersionRead.model_validate(label_set)
         redacted.append(
-            serialized.model_copy(
-                update={
-                    "labels": filtered_labels,
-                    "label_count": len(filtered_labels),
-                    "content_hash": _canonical_hash(filtered_labels),
-                }
-            )
+            redact_label_set(db, dataset_version, label_set, protected_keys=protected_keys)
         )
     return redacted
+
+
+def redact_label_set(
+    db: Session,
+    dataset_version: models.DatasetVersion,
+    label_set: models.LabelSetVersion,
+    *,
+    protected_keys: set[str] | None = None,
+) -> schemas.LabelSetVersionRead:
+    """Serialize a label set without labels for protected holdout items."""
+    if protected_keys is None:
+        from .holdouts import protected_keys_for_dataset_version
+
+        protected_keys = protected_keys_for_dataset_version(
+            db, dataset_version
+        ) | protected_keys_for_dataset_version(
+            db, dataset_version, task_version_id=label_set.task_version_id
+        )
+    filtered_labels = {
+        key: value for key, value in label_set.labels.items() if key not in protected_keys
+    }
+    serialized = schemas.LabelSetVersionRead.model_validate(label_set)
+    return serialized.model_copy(
+        update={
+            "labels": filtered_labels,
+            "label_count": len(filtered_labels),
+            "content_hash": _canonical_hash(filtered_labels),
+        }
+    )
 
 
 def create_split_map(

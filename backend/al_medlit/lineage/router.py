@@ -6,6 +6,7 @@ from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import (
     assert_project_member,
     get_member_accessible_project_resource,
+    has_assignment_bypass,
     lock_project_member_for_mutation,
 )
 from al_medlit.core.database import get_db
@@ -17,6 +18,7 @@ from al_medlit.lineage.schemas import (
     AnnotationSetRead,
     CorpusSnapshotCreate,
     CorpusSnapshotRead,
+    LineageArtifactRead,
     LineageGraphRead,
 )
 from al_medlit.workspace.capability_dependencies import enforce_capability
@@ -169,16 +171,24 @@ def get_lineage_graph(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _require_lineage_resource(
+    root = _require_lineage_resource(
         db,
         current_user,
         LineageArtifact,
         artifact_id,
         detail="Lineage artifact not found",
     )
+    member = assert_project_member(db, current_user, root.project_id, min_role="trainer")
+    is_manager = has_assignment_bypass(current_user, member)
     artifacts, edges = service.lineage_graph(db, artifact_id)
+    serialized_artifacts = [LineageArtifactRead.model_validate(item) for item in artifacts]
+    if not is_manager:
+        # Manifests can name protected holdout items; only managers may read them.
+        serialized_artifacts = [
+            item.model_copy(update={"manifest": None}) for item in serialized_artifacts
+        ]
     return {
-        "artifacts": artifacts,
+        "artifacts": serialized_artifacts,
         "edges": [
             {
                 "id": edge.id,

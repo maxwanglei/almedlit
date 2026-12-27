@@ -1869,6 +1869,89 @@ def artifact_package_access_restrictions(
     return restrictions
 
 
+def _is_plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def package_contains_protected_labels(db: Session, package: ArtifactPackage) -> bool:
+    """Whether a label-set or dataset-source package can reveal protected test items.
+
+    Fails closed: a package whose source version cannot be found is treated as
+    protected, so only managers can open it.
+    """
+    if package.package_kind not in {"label_set", "dataset_source"}:
+        return False
+    from al_medlit.workflow import models as workflow_models
+    from al_medlit.workflow.services.holdouts import protected_keys_for_dataset_version
+
+    def _protected(dataset_version, task_version_id: int | None = None) -> set[str]:
+        keys = protected_keys_for_dataset_version(db, dataset_version)
+        if task_version_id is not None:
+            keys = keys | protected_keys_for_dataset_version(
+                db, dataset_version, task_version_id=task_version_id
+            )
+        return keys
+
+    if package.package_kind == "label_set":
+        label_sets = (
+            db.query(workflow_models.LabelSetVersion)
+            .filter(
+                workflow_models.LabelSetVersion.artifact_package_id == package.id,
+                workflow_models.LabelSetVersion.project_id == package.project_id,
+            )
+            .all()
+        )
+        if not label_sets:
+            contract = package.task_contract if isinstance(package.task_contract, dict) else {}
+            dataset_version_id = contract.get("dataset_version_id")
+            task_version_id = contract.get("task_version_id")
+            dataset_version = (
+                db.get(workflow_models.DatasetVersion, dataset_version_id)
+                if _is_plain_int(dataset_version_id)
+                else None
+            )
+            if dataset_version is None or dataset_version.project_id != package.project_id:
+                return True
+            return bool(
+                _protected(
+                    dataset_version,
+                    task_version_id if _is_plain_int(task_version_id) else None,
+                )
+            )
+        for label_set in label_sets:
+            dataset_version = db.get(workflow_models.DatasetVersion, label_set.dataset_version_id)
+            if dataset_version is None:
+                return True
+            labels = label_set.labels if isinstance(label_set.labels, dict) else {}
+            if set(labels) & _protected(dataset_version, label_set.task_version_id):
+                return True
+        return False
+
+    dataset_versions = (
+        db.query(workflow_models.DatasetVersion)
+        .filter(
+            workflow_models.DatasetVersion.artifact_package_id == package.id,
+            workflow_models.DatasetVersion.project_id == package.project_id,
+        )
+        .all()
+    )
+    if not dataset_versions:
+        return True
+    for dataset_version in dataset_versions:
+        if _protected(dataset_version):
+            return True
+        task_version_ids = {
+            task_version_id
+            for (task_version_id,) in db.query(workflow_models.LabelSetVersion.task_version_id)
+            .filter(workflow_models.LabelSetVersion.dataset_version_id == dataset_version.id)
+            .distinct()
+            if task_version_id is not None
+        }
+        if any(_protected(dataset_version, task_id) for task_id in task_version_ids):
+            return True
+    return False
+
+
 def artifact_package_visible_to_role(
     db: Session,
     package: ArtifactPackage,
@@ -1880,6 +1963,8 @@ def artifact_package_visible_to_role(
         return False
     if retention.purged_at is not None or retention.archived_at is not None:
         return is_manager
+    if not is_manager and package_contains_protected_labels(db, package):
+        return False
     assets = (
         db.query(BaseModelAsset)
         .filter(BaseModelAsset.package_id == package.id)

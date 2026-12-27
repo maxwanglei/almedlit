@@ -11,7 +11,7 @@ from al_medlit.auth.tenancy import assert_project_member, has_assignment_bypass
 from al_medlit.core.database import get_db
 from al_medlit.core.exceptions import ValidationError
 from al_medlit.core.storage import ObjectStorage, get_object_storage
-from al_medlit.workflow import schemas, service
+from al_medlit.workflow import models, schemas, service
 
 from .shared import (
     _read,
@@ -21,6 +21,20 @@ from .shared import (
 router = APIRouter(tags=["workflow"])
 
 
+def _label_set_response(
+    db: Session,
+    current_user: User,
+    project_id: int,
+    label_set: models.LabelSetVersion,
+):
+    """Members without assignment bypass never receive protected holdout labels."""
+    member = assert_project_member(db, current_user, project_id)
+    if has_assignment_bypass(current_user, member):
+        return label_set
+    dataset_version = db.get(models.DatasetVersion, label_set.dataset_version_id)
+    if dataset_version is None:
+        return label_set
+    return service.redact_label_set(db, dataset_version, label_set)
 
 
 @router.post(
@@ -368,12 +382,13 @@ def create_label_set(
     )
     if payload.source_kind == "imported":
         raise ValidationError("Imported labels must be extracted from an immutable dataset field")
-    return service.create_label_set_version(
+    label_set = service.create_label_set_version(
         db,
         payload,
         current_user,
         storage=storage,
     )
+    return _label_set_response(db, current_user, payload.project_id, label_set)
 
 
 @router.post(
@@ -394,12 +409,13 @@ def create_imported_label_set(
         min_role="trainer",
         module="data",
     )
-    return service.create_imported_label_set_from_field(
+    label_set = service.create_imported_label_set_from_field(
         db,
         payload,
         current_user,
         storage=storage,
     )
+    return _label_set_response(db, current_user, payload.project_id, label_set)
 
 
 @router.get("/datasets/label-sets", response_model=list[schemas.LabelSetVersionRead])
@@ -438,13 +454,14 @@ def create_round_label_set(
     storage: ObjectStorage = Depends(get_object_storage),
 ):
     _write(db, current_user, payload.project_id, module="annotate")
-    return service.create_round_label_set(
+    label_set = service.create_round_label_set(
         db,
         round_id,
         payload,
         current_user,
         storage=storage,
     )
+    return _label_set_response(db, current_user, payload.project_id, label_set)
 
 
 @router.post(
