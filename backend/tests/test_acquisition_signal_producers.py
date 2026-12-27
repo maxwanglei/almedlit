@@ -2230,3 +2230,240 @@ def test_candidate_topology_and_ambiguity_scorer_handles_generic_candidates_on_s
     assert sel_mat.json()["items"][0]["dataset_item_id"] == items["generic_spans"]["id"]
 
 
+
+
+# ---------------------------------------------------------------------------
+# Placeholder outputs are never real predictions (codebase review, Task 1.2)
+# ---------------------------------------------------------------------------
+
+
+def _concept_linking_topology_set(client, name: str) -> dict:
+    """Score two mentions with the topology scorer: one with candidates, one without."""
+    project = _create_project(client, name)
+    pid = project["id"]
+    td = client.post(
+        "/api/tasks", json={"project_id": pid, "key": "link", "name": "Link"}
+    ).json()
+    tv = client.post(
+        "/api/tasks/versions",
+        json={
+            "project_id": pid,
+            "task_definition_id": td["id"],
+            "task_kind": "concept_linking",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+        },
+    ).json()
+    ds = _create_dataset(client, pid, "Mentions", "upload")
+    dv = client.post(
+        "/api/datasets/versions",
+        json={
+            "project_id": pid,
+            "dataset_id": ds["id"],
+            "source_revision": "v1",
+            "source_format": "jsonl",
+            "items": [
+                {
+                    "stable_key": "linked",
+                    "payload": {
+                        "mention": "Type 2 diabetes mellitus",
+                        "candidates": [
+                            {"concept_id": "MESH:D003924", "score": 0.96},
+                            {"concept_id": "MESH:D003922", "score": 0.10},
+                        ],
+                    },
+                },
+                {"stable_key": "unlinked", "payload": {"mention": "Novel syndrome", "candidates": []}},
+            ],
+        },
+    ).json()
+    items = {
+        row["stable_key"]: row
+        for row in client.get(
+            "/api/datasets/items", params={"project_id": pid, "dataset_version_id": dv["id"]}
+        ).json()
+    }
+    split_map = client.post(
+        "/api/datasets/split-maps",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "name": "pool",
+            "strategy": "explicit",
+            "assignments": {"linked": "pool", "unlinked": "pool"},
+            "protected_splits": ["test"],
+        },
+    )
+    assert split_map.status_code == 201, split_map.text
+    run = client.post(
+        "/api/feedback-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "producer_type": "rule",
+            "configuration": {"producer_plugin": "candidate_topology_and_ambiguity_scorer"},
+        },
+    ).json()
+    materialized = client.post(f"/api/projects/{pid}/feedback-runs/{run['id']}/materialize")
+    assert materialized.status_code == 202, materialized.text
+    assert materialized.json()["status"] == "completed", materialized.json()
+    fsv_id = materialized.json()["output_feedback_set_version_id"]
+    candidates = {
+        c["dataset_item_id"]: c
+        for c in client.get(
+            "/api/feedback-runs/candidates",
+            params={"project_id": pid, "feedback_set_version_id": fsv_id},
+        ).json()
+    }
+    return {
+        "pid": pid,
+        "tv": tv,
+        "dv": dv,
+        "items": items,
+        "fsv_id": fsv_id,
+        "candidates": candidates,
+        "split_map_id": split_map.json()["id"],
+    }
+
+
+def test_topology_scorer_marks_fallback_output_as_placeholder(client, db):
+    ctx = _concept_linking_topology_set(client, "topology-placeholder")
+    linked = ctx["candidates"][ctx["items"]["linked"]["id"]]
+    unlinked = ctx["candidates"][ctx["items"]["unlinked"]["id"]]
+    assert linked["output"] == {"concept_ids": ["MESH:D003924"], "mapping_relation": "exact"}
+    assert linked["output_is_placeholder"] is False
+    assert unlinked["output_is_placeholder"] is True
+    stored = db.get(models.FeedbackCandidate, unlinked["id"])
+    assert stored.output_is_placeholder is True
+
+
+def test_placeholder_is_never_shown_as_a_suggestion(client):
+    ctx = _concept_linking_topology_set(client, "placeholder-suggestion")
+    pid = ctx["pid"]
+
+    def assisted_round(stable_keys: list[str], name: str) -> dict:
+        sel_run = client.post(
+            "/api/selection-runs",
+            json={
+                "project_id": pid,
+                "dataset_version_id": ctx["dv"]["id"],
+                "task_version_id": ctx["tv"]["id"],
+                "split_map_id": ctx["split_map_id"],
+                "strategy": "all",
+                "eligibility_filter": {"include_stable_keys": stable_keys},
+            },
+        )
+        assert sel_run.status_code == 201, sel_run.text
+        sel_set = client.post(
+            f"/api/projects/{pid}/selection-runs/{sel_run.json()['id']}/materialize"
+        )
+        assert sel_set.status_code == 201, sel_set.text
+        created = client.post(
+            "/api/rounds",
+            json={
+                "project_id": pid,
+                "name": name,
+                "dataset_version_id": ctx["dv"]["id"],
+                "task_version_id": ctx["tv"]["id"],
+                "selection_set_version_id": sel_set.json()["id"],
+                "feedback_set_version_id": ctx["fsv_id"],
+                "assistance_policy": "immediate_suggestions",
+                "open_to_all_annotators": True,
+            },
+        )
+        assert created.status_code == 201, created.text
+        return created.json()
+
+    only_placeholders = assisted_round(["unlinked"], "placeholders only")
+    refused = client.post(
+        f"/api/rounds/{only_placeholders['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    assert refused.status_code == 422, refused.text
+
+    client.post(
+        f"/api/rounds/{only_placeholders['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "cancelled"},
+    )
+    mixed = assisted_round(["linked", "unlinked"], "mixed")
+    opened = client.post(
+        f"/api/rounds/{mixed['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    assert opened.status_code == 200, opened.text
+    round_items = {
+        ri["dataset_item_id"]: ri
+        for ri in client.get(f"/api/rounds/{mixed['id']}/items", params={"project_id": pid}).json()
+    }
+    placeholder_id = ctx["candidates"][ctx["items"]["unlinked"]["id"]]["id"]
+
+    hidden = client.post(
+        f"/api/rounds/{mixed['id']}/items/"
+        f"{round_items[ctx['items']['unlinked']['id']]['id']}/feedback-reveal",
+        json={"project_id": pid},
+    )
+    assert hidden.status_code == 404, hidden.text
+    assert str(placeholder_id) not in hidden.text
+
+    shown = client.post(
+        f"/api/rounds/{mixed['id']}/items/"
+        f"{round_items[ctx['items']['linked']['id']]['id']}/feedback-reveal",
+        json={"project_id": pid},
+    )
+    assert shown.status_code in {200, 201}, shown.text
+
+
+def test_comparator_ignores_placeholder_outputs(client):
+    ctx = _concept_linking_topology_set(client, "placeholder-comparator")
+    pid = ctx["pid"]
+    manual_run = client.post(
+        "/api/feedback-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": ctx["dv"]["id"],
+            "task_version_id": ctx["tv"]["id"],
+            "producer_type": "rule",
+        },
+    ).json()
+    manual_set = client.post(
+        "/api/feedback-runs/sets",
+        json={
+            "project_id": pid,
+            "feedback_run_id": manual_run["id"],
+            "candidates": [
+                {
+                    "dataset_item_id": row["id"],
+                    "output": {"concept_ids": ["MESH:D003924"], "mapping_relation": "exact"},
+                }
+                for row in ctx["items"].values()
+            ],
+        },
+    )
+    assert manual_set.status_code == 201, manual_set.text
+    comparator_run = client.post(
+        "/api/feedback-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": ctx["dv"]["id"],
+            "task_version_id": ctx["tv"]["id"],
+            "producer_type": "ensemble",
+            "configuration": {
+                "producer_plugin": "multi_source_comparator",
+                "feedback_set_version_ids": [ctx["fsv_id"], manual_set.json()["id"]],
+            },
+        },
+    )
+    assert comparator_run.status_code == 201, comparator_run.text
+    materialized = client.post(
+        f"/api/projects/{pid}/feedback-runs/{comparator_run.json()['id']}/materialize"
+    )
+    assert materialized.status_code == 202, materialized.text
+    body = materialized.json()
+    # The topology set has no real prediction for "unlinked": it must not be compared
+    # as if "unmapped_new_concept" had been predicted.
+    assert body["status"] == "failed", body
+    assert "unlinked" in (body["failure_reason"] or "")

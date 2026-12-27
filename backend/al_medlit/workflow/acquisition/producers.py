@@ -220,14 +220,20 @@ def _default_value_for_json_schema(schema: Mapping[str, Any]) -> Any:
 def _synthesize_valid_task_output(
     task: models.TaskVersion,
     preferred_candidates: Sequence[Any],
-) -> Any:
+) -> tuple[Any, bool]:
+    """Return a schema-valid output and whether it is an invented fallback.
+
+    The flag is true when none of the preferred candidates validated, so the output is
+    a placeholder that only satisfies the schema. Callers must store the flag so the
+    placeholder is never treated as a real prediction.
+    """
     from al_medlit.workflow.services.common import _validate_task_output
 
     schema = task.output_schema if isinstance(task.output_schema, dict) else {}
     for candidate in preferred_candidates:
         try:
             _validate_task_output(task, candidate, label="Generated feedback candidate")
-            return candidate
+            return candidate, False
         except ValidationError:
             continue
 
@@ -259,7 +265,34 @@ def _synthesize_valid_task_output(
         fallback = _default_value_for_json_schema(schema)
 
     _validate_task_output(task, fallback, label="Generated feedback candidate")
-    return fallback
+    return fallback, True
+
+
+def _candidate_payload(
+    *,
+    dataset_item_id: int,
+    output: Any,
+    output_is_placeholder: bool,
+    score: float | None,
+    explanation: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a spooled candidate; the placeholder flag is written only when true.
+
+    Omitting a false flag keeps content hashes of real predictions unchanged.
+    """
+    from al_medlit.workflow.services.common import _canonical_hash
+
+    payload: dict[str, Any] = {
+        "dataset_item_id": dataset_item_id,
+        "candidate_key": "primary",
+        "output": output,
+        "score": score,
+        "explanation": explanation,
+    }
+    if output_is_placeholder:
+        payload["output_is_placeholder"] = True
+    payload["content_hash"] = _canonical_hash(payload)
+    return payload
 
 
 def _iter_dataset_items(
@@ -1298,7 +1331,6 @@ class InferenceCheckpointBridgePlugin:
         model_loader: Callable[[Path], Any] | None = None,
     ) -> tuple[models.TaskVersion, Path, int]:
         del storage, model_loader
-        from al_medlit.workflow.services.common import _canonical_hash
 
         dataset, task, inference_run = self.validate_feedback_run(db, run)
         preds_by_doc = self._predictions_by_document(
@@ -1344,19 +1376,18 @@ class InferenceCheckpointBridgePlugin:
                         checkpoint_id=inference_run.checkpoint_id,
                         document_id=doc_id,
                     )
-                    output = _synthesize_valid_task_output(
+                    output, is_placeholder = _synthesize_valid_task_output(
                         task,
                         ({"spans": spans}, spans),
                     )
                     confidence = max(0.0, min(1.0, 1.0 - float(signals["uncertainty"])))
-                    payload = {
-                        "dataset_item_id": item.id,
-                        "candidate_key": "primary",
-                        "output": output,
-                        "score": confidence,
-                        "explanation": signals,
-                    }
-                    payload["content_hash"] = _canonical_hash(payload)
+                    payload = _candidate_payload(
+                        dataset_item_id=item.id,
+                        output=output,
+                        output_is_placeholder=is_placeholder,
+                        score=confidence,
+                        explanation=signals,
+                    )
                     sink.write(_canonical_json_bytes(payload))
                     sink.write(b"\n")
                     candidate_count += 1
@@ -1455,6 +1486,9 @@ class MultiSourceComparatorPlugin:
             fsv_id: {} for fsv_id in fsv_ids
         }
         for row in rows:
+            if row.output_is_placeholder:
+                # A placeholder is not a prediction: the source has none for this item.
+                continue
             by_source[row.feedback_set_version_id].setdefault(row.dataset_item_id, row)
         return by_source
 
@@ -1644,9 +1678,8 @@ class CandidateTopologyAndAmbiguityScorerPlugin:
                     {"concept_ids": [top_id]},
                 ]
             else:
-                preferred = [
-                    {"concept_ids": [], "mapping_relation": "unmapped_new_concept"},
-                ]
+                # No candidates means no prediction; the fallback is a placeholder.
+                preferred = []
             confidence = max(0.0, min(1.0, 1.0 - float(signals["ambiguity_score"])))
             return preferred, confidence, signals
 
@@ -1659,9 +1692,9 @@ class CandidateTopologyAndAmbiguityScorerPlugin:
                 "low_coverage_new_concept_risk",
             ):
                 signals.setdefault(k, cl_signals[k])
-        preferred_sr: list[Any] = (
-            [[], {"records": []}] if task.task_kind == "structured_record" else []
-        )
+        # The scorer measures ambiguity only and never extracts records, so any output
+        # stored for these tasks is a placeholder.
+        preferred_sr: list[Any] = []
         confidence = max(0.0, min(1.0, 1.0 - float(signals["weak_alignment_ambiguity"])))
         return preferred_sr, confidence, signals
 
@@ -1722,7 +1755,6 @@ class CandidateTopologyAndAmbiguityScorerPlugin:
         model_loader: Callable[[Path], Any] | None = None,
     ) -> tuple[models.TaskVersion, Path, int]:
         del storage, model_loader
-        from al_medlit.workflow.services.common import _canonical_hash
 
         dataset, task = self.validate_feedback_run(db, run)
         # Check schema once so synthesis stays fast across large datasets
@@ -1740,15 +1772,14 @@ class CandidateTopologyAndAmbiguityScorerPlugin:
             ):
                 for item in batch:
                     preferred, confidence, signals = self._score_item(task, item)
-                    output = _synthesize_valid_task_output(task, preferred)
-                    payload = {
-                        "dataset_item_id": item.id,
-                        "candidate_key": "primary",
-                        "output": output,
-                        "score": confidence,
-                        "explanation": signals,
-                    }
-                    payload["content_hash"] = _canonical_hash(payload)
+                    output, is_placeholder = _synthesize_valid_task_output(task, preferred)
+                    payload = _candidate_payload(
+                        dataset_item_id=item.id,
+                        output=output,
+                        output_is_placeholder=is_placeholder,
+                        score=confidence,
+                        explanation=signals,
+                    )
                     sink.write(_canonical_json_bytes(payload))
                     sink.write(b"\n")
                     candidate_count += 1

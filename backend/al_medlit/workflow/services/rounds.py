@@ -1186,6 +1186,33 @@ def _lock_round_for_open_transition(
     raise ConflictError("Annotation round assignments changed; retry the transition")
 
 
+def _require_real_feedback_for_assisted_round(
+    db: Session, annotation_round: models.AnnotationRound
+) -> None:
+    """Refuse an assisted round whose pinned set has only placeholders for its items."""
+    if annotation_round.feedback_set_version_id is None:
+        return
+    real_prediction = (
+        db.query(models.FeedbackCandidate.id)
+        .join(
+            models.RoundItem,
+            models.RoundItem.dataset_item_id == models.FeedbackCandidate.dataset_item_id,
+        )
+        .filter(
+            models.RoundItem.annotation_round_id == annotation_round.id,
+            models.FeedbackCandidate.feedback_set_version_id
+            == annotation_round.feedback_set_version_id,
+            models.FeedbackCandidate.output_is_placeholder.is_(False),
+        )
+        .first()
+    )
+    if real_prediction is None:
+        raise ValidationError(
+            "The pinned feedback set has no real predictions for this round's items, only "
+            "placeholders. Open the round blind or pin a feedback set with predictions."
+        )
+
+
 def transition_annotation_round(
     db: Session,
     project_id: int,
@@ -1240,6 +1267,7 @@ def transition_annotation_round(
             raise ValidationError("An annotation round must contain items before it opens")
         if annotation_round.assistance_policy != "blind":
             list_round_work_items(db, project_id, annotation_round.id)
+            _require_real_feedback_for_assisted_round(db, annotation_round)
         annotation_round.opened_at = datetime.now(UTC)
     elif status == "closed":
         round_item_ids = {

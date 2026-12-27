@@ -917,6 +917,8 @@ def _extract_reviews_from_rounds(
             .order_by(models.FeedbackCandidate.id)
             .all()
         ):
+            if cand.output_is_placeholder:
+                continue
             key = (cand.feedback_set_version_id, cand.dataset_item_id)
             if cand.candidate_key == "primary" or key not in cands_by_fsv_item:
                 cands_by_fsv_item[key] = cand

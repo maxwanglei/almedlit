@@ -20,6 +20,7 @@ from al_medlit.workflow import models
 
 from .contracts import PluginDescriptor, UtilityContext
 from .producers import (
+    _candidate_payload,
     _canonical_json_bytes,
     _canonical_json_str,
     _extract_structured_records,
@@ -371,6 +372,9 @@ def _load_candidates_map_for_set(
     )
     by_item: dict[int, models.FeedbackCandidate] = {}
     for row in rows:
+        if row.output_is_placeholder:
+            # Placeholders are not predictions; the item has no prediction in this set.
+            continue
         if row.candidate_key == candidate_key:
             by_item.setdefault(row.dataset_item_id, row)
         elif row.dataset_item_id not in by_item:
@@ -778,7 +782,6 @@ class ErrorMemoryAndDeltaProducer:
         model_loader: Callable[[Path], Any] | None = None,
     ) -> tuple[models.TaskVersion, Path, int]:
         del storage, model_loader
-        from al_medlit.workflow.services.common import _canonical_hash
 
         register_models()
         dataset, task = self.validate_feedback_run(db, run)
@@ -871,21 +874,24 @@ class ErrorMemoryAndDeltaProducer:
             for item in all_items:
                 sig = signals_by_item[item.id]
                 curr_cand = current_cands.get(item.id)
-                preferred = [curr_cand.output] if curr_cand is not None else []
-                output = _synthesize_valid_task_output(task, preferred)
+                preferred = (
+                    [curr_cand.output]
+                    if curr_cand is not None and not curr_cand.output_is_placeholder
+                    else []
+                )
+                output, is_placeholder = _synthesize_valid_task_output(task, preferred)
                 risk = min(1.0, max(0.0, float(sig["error_similarity"])))
                 confidence = max(0.0, min(1.0, 1.0 - risk))
-                payload = {
-                    "dataset_item_id": item.id,
-                    "candidate_key": "primary",
-                    "output": output,
-                    "score": confidence,
-                    "explanation": {
+                payload = _candidate_payload(
+                    dataset_item_id=item.id,
+                    output=output,
+                    output_is_placeholder=is_placeholder,
+                    score=confidence,
+                    explanation={
                         **sig,
                         "uncertainty": risk,
                     },
-                }
-                payload["content_hash"] = _canonical_hash(payload)
+                )
                 sink.write(_canonical_json_bytes(payload))
                 sink.write(b"\n")
                 candidate_count += 1
@@ -1255,6 +1261,8 @@ def _build_bandit_posterior(
                 .order_by(models.FeedbackCandidate.id)
                 .all()
             ):
+                if cand.output_is_placeholder:
+                    continue
                 key = (cand.feedback_set_version_id, cand.dataset_item_id)
                 if cand.candidate_key == "primary" or key not in cands_by_fsv_and_item:
                     cands_by_fsv_and_item[key] = cand

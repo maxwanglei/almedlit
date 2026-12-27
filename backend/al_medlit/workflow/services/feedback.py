@@ -89,6 +89,9 @@ def create_feedback_exposure(
         data.project_id,
         "Feedback candidate",
     )
+    if candidate.output_is_placeholder:
+        # Placeholders are never shown as suggestions; treat them as absent.
+        raise NotFoundError("Feedback candidate not found")
     if annotation_round.status != "open":
         raise ConflictError("Feedback may only be exposed in an open annotation round")
     if (
@@ -198,7 +201,8 @@ def reveal_round_feedback(
         )
         .one_or_none()
     )
-    if candidate is None:
+    if candidate is None or candidate.output_is_placeholder:
+        # A placeholder is never shown as a suggestion: the item has no prediction.
         raise NotFoundError("Pinned feedback candidate not found for this round item")
     if annotation_round.assistance_policy == "reveal_after_first_pass":
         initial = (

@@ -630,6 +630,7 @@ class FeedbackSetRead(ReadModel):
 class FeedbackCandidateRead(FeedbackCandidateCreate, ReadModel):
     project_id: int
     feedback_set_version_id: int
+    output_is_placeholder: bool = False
     content_hash: str
 
 

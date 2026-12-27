@@ -303,7 +303,11 @@ def _resolve_reference_candidate_for_decision(
         exposure = db.get(wf_models.FeedbackExposure, linked_fb_dec.feedback_exposure_id)
         if exposure is not None:
             cand = db.get(wf_models.FeedbackCandidate, exposure.feedback_candidate_id)
-            if cand is not None and cand.project_id == decision.project_id:
+            if (
+                cand is not None
+                and cand.project_id == decision.project_id
+                and not cand.output_is_placeholder
+            ):
                 return cand
 
     if annotation_round.feedback_set_version_id is None:
@@ -319,6 +323,8 @@ def _resolve_reference_candidate_for_decision(
         .order_by(wf_models.FeedbackCandidate.id)
         .all()
     )
+    # Placeholders are not predictions, so they cannot be the reference for an error.
+    candidates = [cand for cand in candidates if not cand.output_is_placeholder]
     for cand in candidates:
         if cand.candidate_key == "primary":
             return cand
