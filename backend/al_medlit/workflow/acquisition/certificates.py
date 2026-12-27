@@ -968,7 +968,12 @@ def _extract_reviews_from_rounds(
         decision: models.RoundAnnotationDecision,
         ann_round: models.AnnotationRound,
         ds_item: models.DatasetItem,
-    ) -> tuple[float, bool]:
+    ) -> tuple[float | None, bool]:
+        """Return (error outcome, repeat flag); outcome None means nothing to judge.
+
+        An outcome needs an explicit error tag, a feedback verdict, or a real prediction
+        to compare with. A decision alone says nothing about whether a model erred.
+        """
         tags = decision.error_tags if isinstance(decision.error_tags, Mapping) else {}
         cand = (
             cands_by_fsv_item.get((ann_round.feedback_set_version_id, ds_item.id))
@@ -993,7 +998,7 @@ def _extract_reviews_from_rounds(
                 task, cand.output
             ) != canonical_task_output_signature(task, decision.output)
         else:
-            is_err = decision.decision_kind == "correction"
+            return None, False
 
         is_repeat = bool(tags.get("repeat_error"))
         if is_err and not is_repeat and repaired_error_types:
@@ -1036,6 +1041,7 @@ def _extract_reviews_from_rounds(
     review_origins: dict[str, str] = {}
     repeat_error_units: set[str] = set()
     review_seconds_by_unit: dict[str, float] = {}
+    items_without_outcome = 0
 
     if unit_mode == "item":
         rank = 0
@@ -1078,6 +1084,9 @@ def _extract_reviews_from_rounds(
                 )
             )
             err_val, is_rep = _item_error_and_repeat(decision, ann_round, ds_item)
+            if err_val is None:
+                items_without_outcome += 1
+                continue
             outcomes[unit_key] = err_val
             review_origins[unit_key] = decision.review_origin
             if is_rep:
@@ -1164,6 +1173,9 @@ def _extract_reviews_from_rounds(
             tot_sec = 0.0
             for m_dec, _m_ri, m_round, m_item in members:
                 e_val, r_flag = _item_error_and_repeat(m_dec, m_round, m_item)
+                if e_val is None:
+                    items_without_outcome += 1
+                    continue
                 err_vals.append(e_val)
                 any_repeat = any_repeat or r_flag
                 tot_sec += float(m_dec.active_review_seconds or 0.0) + float(
@@ -1186,11 +1198,20 @@ def _extract_reviews_from_rounds(
                     sampling_metadata=meta,
                 )
             )
+            if len(err_vals) != len(members):
+                continue
             outcomes[g_key] = sum(err_vals) / float(len(err_vals))
             review_origins[g_key] = "protocol_sampled"
             if any_repeat:
                 repeat_error_units.add(g_key)
             review_seconds_by_unit[g_key] = tot_sec
+
+    if items_without_outcome:
+        raise ValidationError(
+            f"{items_without_outcome} of {len(latest_by_item_id)} sampled items have no "
+            "outcome: there is no real prediction to compare with and no error tag or "
+            "feedback verdict. Review them with predictions pinned, or tag errors explicitly."
+        )
 
     # Append opportunistic entries with unique synthetic keys so certificate excludes/counts them
     for idx, (opp_dec, _opp_ri, _opp_round, opp_item) in enumerate(opportunistic_rows, start=1):

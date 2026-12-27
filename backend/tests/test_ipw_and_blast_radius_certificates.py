@@ -1051,13 +1051,15 @@ def test_certificate_repeat_errors_support_errors_list_training_actions_and_doma
             },
         },
     )
-    # w2: clean
+    # w2: clean. A blind round has no prediction to compare with, so the reviewer
+    # records the outcome explicitly; a bare decision is not evidence of correctness.
     client.post(
         "/api/rounds/decisions",
         json={
             "project_id": pid,
             "round_item_id": r_items[items["w2"]["id"]]["id"],
             "output": "neg",
+            "error_tags": {"error_found": False},
         },
     )
     # tr_out: outside narrow_split's working_splits -> must be filtered out of IPW review count!
@@ -1487,11 +1489,13 @@ def _cert_select(
     feedback_set_id=None,
     mode="certified_audit",
     seed=7,
+    cycle_id=None,
 ):
     run = client.post(
         "/api/selection-runs",
         json={
             "project_id": ctx["pid"],
+            "cycle_id": cycle_id,
             "dataset_version_id": ctx["dv"]["id"],
             "task_version_id": ctx["tv"]["id"],
             "split_map_id": ctx["sm"]["id"],
@@ -1511,17 +1515,28 @@ def _cert_select(
     return materialized.json()
 
 
-def _cert_open_round(client, ctx, selection_set, *, feedback_set_id=None, name="r"):
+def _cert_open_round(
+    client,
+    ctx,
+    selection_set,
+    *,
+    feedback_set_id=None,
+    name="r",
+    cycle_id=None,
+    assistance_policy=None,
+):
     created = client.post(
         "/api/rounds",
         json={
             "project_id": ctx["pid"],
+            "cycle_id": cycle_id,
             "name": name,
             "dataset_version_id": ctx["dv"]["id"],
             "task_version_id": ctx["tv"]["id"],
             "selection_set_version_id": selection_set["id"],
             "feedback_set_version_id": feedback_set_id,
-            "assistance_policy": "immediate_suggestions" if feedback_set_id else "blind",
+            "assistance_policy": assistance_policy
+            or ("immediate_suggestions" if feedback_set_id else "blind"),
             "open_to_all_annotators": True,
         },
     )
@@ -1629,3 +1644,61 @@ def test_certificate_refuses_set_without_recorded_pool(client, db):
     response = _cert_evaluate(client, ctx, round_ids=[round_["id"]])
     assert response.status_code == 422, response.text
     assert "run a new selection" in response.text.lower()
+
+
+def test_blind_round_without_predictions_is_not_certifiable(client):
+    ctx = _cert_setup(client, "blind-no-predictions", 4)
+    selection_set = _cert_select(client, ctx)
+    round_, round_items = _cert_open_round(client, ctx, selection_set)
+    decisions = [_cert_decide(client, ctx, item, "neg") for item in round_items]
+    _cert_close(client, ctx, round_, decisions)
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]])
+    assert response.status_code == 422, response.text
+    assert "4 of 4" in response.text
+
+
+def test_partially_predicted_round_reports_missing_count(client):
+    ctx = _cert_setup(client, "partial-predictions", 4)
+    predicted = {"w0000", "w0001", "w0002"}
+    feedback = _manual_feedback_set(
+        client,
+        project_id=ctx["pid"],
+        dataset_version_id=ctx["dv"]["id"],
+        task_version_id=ctx["tv"]["id"],
+        candidates=[
+            {"dataset_item_id": ctx["rows"][key]["id"], "output": "neg", "score": 0.8}
+            for key in sorted(predicted)
+        ],
+    )
+    selection_set = _cert_select(client, ctx)
+    created = client.post(
+        "/api/rounds",
+        json={
+            "project_id": ctx["pid"],
+            "name": "blind with partial predictions",
+            "dataset_version_id": ctx["dv"]["id"],
+            "task_version_id": ctx["tv"]["id"],
+            "selection_set_version_id": selection_set["id"],
+            "feedback_set_version_id": feedback["id"],
+            "assistance_policy": "blind",
+            "open_to_all_annotators": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    round_ = created.json()
+    assert client.post(
+        f"/api/rounds/{round_['id']}/transition",
+        params={"project_id": ctx["pid"]},
+        json={"status": "open"},
+    ).status_code == 200
+    round_items = client.get(
+        f"/api/rounds/{round_['id']}/items", params={"project_id": ctx["pid"]}
+    ).json()
+    decisions = [_cert_decide(client, ctx, item, "neg") for item in round_items]
+    _cert_close(client, ctx, round_, decisions)
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]])
+    assert response.status_code == 422, response.text
+    assert "1 of 4" in response.text
+
