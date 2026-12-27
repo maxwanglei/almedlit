@@ -201,6 +201,19 @@ class IpwErrorCertificatePlugin:
             )
 
         n_sampled = len(protocol_units)
+        if n_sampled > total_eligible_units:
+            raise ValidationError(
+                f"There are more sampled units ({n_sampled}) than eligible units "
+                f"({total_eligible_units}); the sampling frame does not match the pool"
+            )
+        all_probabilities_one = all(prob >= 1.0 - 1e-12 for _s, prob, _y in protocol_units)
+        if all_probabilities_one and n_sampled < total_eligible_units:
+            raise ValidationError(
+                "Every sampled unit has inclusion probability 1, but "
+                f"{total_eligible_units - n_sampled} of {total_eligible_units} eligible units "
+                "were never sampled; the unsampled units had probability 0, so no "
+                "design-based bound exists"
+            )
         weights = [1.0 / prob for _s, prob, _y in protocol_units]
         weight_sum = sum(weights)
         weight_sq_sum = sum(w * w for w in weights)
@@ -239,10 +252,7 @@ class IpwErrorCertificatePlugin:
             min_pool_probs.append(param_eps)
 
         p_min = min(min_pool_probs)
-        is_full_census = (
-            n_sampled >= total_eligible_units
-            and all(prob >= 1.0 - 1e-12 for _s, prob, _y in protocol_units)
-        )
+        is_full_census = n_sampled == total_eligible_units and all_probabilities_one
 
         if is_full_census:
             margin = 0.0
@@ -767,6 +777,49 @@ def _resolve_working_pool_items(
     return eligible
 
 
+def _require_certifiable_round(
+    db: Session,
+    *,
+    project_id: int,
+    rounds: Sequence[models.AnnotationRound],
+    unit_mode: str,
+    label: str = "Certificate",
+) -> models.AnnotationRound:
+    """Return the one closed, pool-recorded round a certificate may use, or refuse."""
+    from al_medlit.workflow.services.common import _scoped
+
+    if len(rounds) != 1:
+        raise ValidationError(
+            f"{label} evaluation uses exactly one closed round, but {len(rounds)} were given. "
+            "Combining rounds is not supported; evaluate one round at a time."
+        )
+    ann_round = rounds[0]
+    if ann_round.status != "closed":
+        raise ValidationError(
+            f"Round {ann_round.id} is {ann_round.status}; certificates need a closed round "
+            "in which every sampled item was submitted"
+        )
+    _recorded_pool_item_ids(db, project_id=project_id, ann_round=ann_round)
+    selection_set = _scoped(
+        db,
+        models.SelectionSetVersion,
+        ann_round.selection_set_version_id,
+        project_id,
+        "Selection set version",
+    )
+    selection_run = _scoped(
+        db, models.SelectionRun, selection_set.selection_run_id, project_id, "Selection run"
+    )
+    parameters = selection_run.parameters if isinstance(selection_run.parameters, Mapping) else {}
+    run_unit_mode = str(parameters.get("unit_mode", "item"))
+    if run_unit_mode != unit_mode:
+        raise ValidationError(
+            f"Certificate unit_mode {unit_mode!r} must match the selection run's unit_mode "
+            f"{run_unit_mode!r}; inclusion probabilities were drawn per {run_unit_mode}"
+        )
+    return ann_round
+
+
 def _recorded_pool_item_ids(
     db: Session,
     *,
@@ -854,13 +907,20 @@ def _extract_reviews_from_rounds(
         law_by_round_id[ann_round.id] = law_key
         eps_by_round_id[ann_round.id] = resolved_eps
 
-    superseded_subquery = (
-        db.query(models.RoundAnnotationDecision.supersedes_decision_id)
-        .filter(
-            models.RoundAnnotationDecision.project_id == project_id,
-            models.RoundAnnotationDecision.supersedes_decision_id.isnot(None),
-        )
+    # The reviewed outcome of a round is what its submissions finalized, including
+    # checkpoint-only finalizations; drafts and superseded decisions never count.
+    submitted_decision_ids = sorted(
+        {
+            int(decision_id)
+            for (decision_ids,) in db.query(models.RoundSubmission.decision_ids).filter(
+                models.RoundSubmission.project_id == project_id,
+                models.RoundSubmission.annotation_round_id.in_(round_ids),
+            )
+            for decision_id in (decision_ids or [])
+        }
     )
+    if not submitted_decision_ids:
+        raise ValidationError("Evaluated annotation rounds contain no submitted review decisions")
     rows = (
         db.query(
             models.RoundAnnotationDecision,
@@ -883,12 +943,13 @@ def _extract_reviews_from_rounds(
         .filter(
             models.RoundAnnotationDecision.project_id == project_id,
             models.AnnotationRound.id.in_(round_ids),
-            models.RoundAnnotationDecision.is_initial_checkpoint.is_(False),
-            ~models.RoundAnnotationDecision.id.in_(superseded_subquery),
+            models.RoundAnnotationDecision.id.in_(submitted_decision_ids),
         )
         .order_by(models.RoundAnnotationDecision.id)
         .all()
     )
+    # Later entries win per item below; an adjudication wins over annotator decisions.
+    rows.sort(key=lambda row: (row[0].decision_kind == "adjudication", row[0].id))
     if not rows:
         raise ValidationError("Evaluated annotation rounds contain no completed review decisions")
 
@@ -1293,6 +1354,9 @@ def evaluate_project_certificates(
         )
     if not resolved_rounds:
         raise ValidationError("Certificate evaluation requires at least one annotation round")
+    current_round = _require_certifiable_round(
+        db, project_id=project_id, rounds=resolved_rounds, unit_mode=unit_mode
+    )
 
     dataset_version_id = resolved_rounds[0].dataset_version_id
     task_version_id = resolved_rounds[0].task_version_id
@@ -1346,9 +1410,7 @@ def evaluate_project_certificates(
 
     # The estimate covers only what could have been sampled: the recorded pool of the
     # round's selection set, intersected with items that are still working items.
-    recorded_pool: set[int] = set()
-    for ann_round in resolved_rounds:
-        recorded_pool |= _recorded_pool_item_ids(db, project_id=project_id, ann_round=ann_round)
+    recorded_pool = _recorded_pool_item_ids(db, project_id=project_id, ann_round=current_round)
     ipw_domain_items = [item for item in working_items if item.id in recorded_pool]
     if not ipw_domain_items:
         raise ValidationError(
@@ -1530,6 +1592,14 @@ def evaluate_project_certificates(
             raise ValidationError(
                 "Blast-radius certificate requires prior_round_ids or rounds pinned to "
                 "prior_feedback_set_version_id"
+            )
+        if prior_rounds:
+            _require_certifiable_round(
+                db,
+                project_id=project_id,
+                rounds=prior_rounds,
+                unit_mode=unit_mode,
+                label="Prior round",
             )
 
         prior_bundle = (

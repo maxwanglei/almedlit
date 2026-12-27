@@ -1222,3 +1222,78 @@ describe("LearningScreen", () => {
     );
   });
 });
+
+describe("certificate round picker", () => {
+  it("offers closed rounds only and evaluates exactly one", async () => {
+    const data = buildProjectData();
+    data.rounds = [
+      { ...data.rounds[0], id: 71, sequence: 1, name: "Closed audit A", status: "closed" },
+      { ...data.rounds[0], id: 72, sequence: 2, name: "Closed audit B", status: "closed" },
+      { ...data.rounds[0], id: 73, sequence: 3, name: "Open audit", status: "open", closed_at: null },
+    ];
+    apiMocks.evaluateProjectCertificates.mockResolvedValue({
+      project_id: 7,
+      ipw_error_certificate: {
+        certificate_kind: "ipw_error_certificate",
+        unit_mode: "item",
+        estimator: "hajek",
+        point_estimate: 0.1,
+        hajek_estimate: 0.1,
+        horvitz_thompson_estimate: 0.1,
+        upper_bound: 0.2,
+        lower_bound: 0.05,
+        confidence_level: 0.95,
+        target_ceiling: null,
+        certified: null,
+        total_eligible_units: 20,
+        reviewed_unit_count: 20,
+        effective_sample_size: 20,
+        opportunistic_excluded_count: 0,
+        raw_error_count: 2,
+        repeat_error_count: 0,
+        repeat_error_rate: 0,
+        errors_per_100_reviews: 10,
+        total_expert_hours: 1,
+        errors_per_expert_hour: 2,
+      },
+      blast_radius_certificate: null,
+      stopping_criteria: {
+        certificate_kind: "stopping_criteria",
+        should_stop: false,
+        quality_certified: false,
+        stop_reason: null,
+        criteria: {},
+        badges: [],
+      },
+    });
+    render(
+      <LearningScreen
+        projectId={7}
+        data={data}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "Evaluate certificates" });
+    const picker = screen.getByRole("radiogroup", { name: "Evaluated annotation round" });
+    expect(within(picker).queryByRole("checkbox")).toBeNull();
+    expect(within(picker).queryByText(/Open audit/)).toBeNull();
+    const first = within(picker).getByRole("radio", { name: /Closed audit A/ });
+    const second = within(picker).getByRole("radio", { name: /Closed audit B/ });
+    fireEvent.click(first);
+    fireEvent.click(second);
+    expect((first as HTMLInputElement).checked).toBe(false);
+    expect((second as HTMLInputElement).checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Evaluate certificates" }));
+    await waitFor(() =>
+      expect(apiMocks.evaluateProjectCertificates).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({ round_ids: [72] }),
+      ),
+    );
+  });
+});

@@ -542,6 +542,28 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
         )
         assert dec.status_code == 201, dec.text
 
+    # Certificates need a closed round: finalize and close Round 2 first.
+    r2_decs = client.get(
+        f"/api/rounds/{r2['id']}/decisions",
+        params={"project_id": pid},
+        headers=annotator_headers,
+    ).json()
+    client.post(
+        "/api/rounds/submissions",
+        json={
+            "project_id": pid,
+            "annotation_round_id": r2["id"],
+            "decision_ids": [d["id"] for d in r2_decs],
+        },
+        headers=annotator_headers,
+    )
+    client.post(
+        f"/api/rounds/{r2['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "closed"},
+        headers=manager_headers,
+    )
+
     # Authorization guard: annotator receives 403 on POST /projects/{pid}/certificates/evaluate
     eval_url = f"/api/projects/{pid}/certificates/evaluate"
     assert (
@@ -594,23 +616,30 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
     assert stop["criteria"]["flip_rate_plateau_threshold"]["status"] == "met"
     assert stop["criteria"]["max_expert_hours"]["status"] == "within_budget"
 
-    # Also test group-level IPW certificate via API AND budget-exhausted stopping
+    # Round 1 sampled items, so a group-level certificate would misstate its probabilities.
+    grp_resp = client.post(
+        eval_url,
+        json={"round_ids": [r1["id"]], "split_map_id": split_map["id"], "unit_mode": "group"},
+        headers=trainer_headers,
+    )
+    assert grp_resp.status_code == 422, grp_resp.text
+    assert "unit_mode" in grp_resp.text
+
+    # Budget-exhausted stopping on Round 1's item-level certificate
     grp_resp = client.post(
         eval_url,
         json={
             "round_ids": [r1["id"]],
             "split_map_id": split_map["id"],
-            "unit_mode": "group",
             "target_error_ceiling": 0.001,  # impossible ceiling
-            "max_expert_hours": 0.01,  # 16 * 60s = 0.267h >= 0.01h -> budget exhausted!
+            "max_expert_hours": 0.01,  # 14 * 60s = 0.233h >= 0.01h -> budget exhausted!
         },
         headers=trainer_headers,
     )
     assert grp_resp.status_code == 200, grp_resp.text
     grp_body = grp_resp.json()
-    assert grp_body["ipw_error_certificate"]["unit_mode"] == "group"
-    # Round 1's recorded pool holds 16 items in 8 groups.
-    assert grp_body["ipw_error_certificate"]["total_eligible_units"] == 8
+    # Round 1's recorded pool holds the 16 items outside the blast radius.
+    assert grp_body["ipw_error_certificate"]["total_eligible_units"] == 16
     assert grp_body["stopping_criteria"]["should_stop"] is True
     assert grp_body["stopping_criteria"]["criteria"]["target_error_ceiling"]["status"] == "unmet"
     assert grp_body["stopping_criteria"]["criteria"]["max_expert_hours"]["status"] == "exhausted"
@@ -630,27 +659,6 @@ def test_blast_radius_certificate_and_stopping_criteria_end_to_end_via_api(clien
         },
         headers=manager_headers,
     ).json()
-    # Close r2 first so items are eligible
-    r2_decs = client.get(
-        f"/api/rounds/{r2['id']}/decisions",
-        params={"project_id": pid},
-        headers=annotator_headers,
-    ).json()
-    client.post(
-        "/api/rounds/submissions",
-        json={
-            "project_id": pid,
-            "annotation_round_id": r2["id"],
-            "decision_ids": [d["id"] for d in r2_decs],
-        },
-        headers=annotator_headers,
-    )
-    client.post(
-        f"/api/rounds/{r2['id']}/transition",
-        params={"project_id": pid},
-        json={"status": "closed"},
-        headers=manager_headers,
-    )
     det_set = client.post(
         f"/api/projects/{pid}/selection-runs/{det_run['id']}/materialize",
         headers=manager_headers,
@@ -1073,6 +1081,20 @@ def test_certificate_repeat_errors_support_errors_list_training_actions_and_doma
             "error_tags": {"error_found": True},
         },
     )
+    decisions = client.get(f"/api/rounds/{rnd['id']}/decisions", params={"project_id": pid}).json()
+    assert client.post(
+        "/api/rounds/submissions",
+        json={
+            "project_id": pid,
+            "annotation_round_id": rnd["id"],
+            "decision_ids": [d["id"] for d in decisions],
+        },
+    ).status_code == 201
+    assert client.post(
+        f"/api/rounds/{rnd['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "closed"},
+    ).status_code == 200
 
     eval_resp = client.post(
         f"/api/projects/{pid}/certificates/evaluate",
@@ -1563,7 +1585,12 @@ def _cert_open_round(
 def _cert_decide(client, ctx, round_item, output, **extra):
     response = client.post(
         "/api/rounds/decisions",
-        json={"project_id": ctx["pid"], "round_item_id": round_item["id"], "output": output, **extra},
+        json={
+            "project_id": ctx["pid"],
+            "round_item_id": round_item["id"],
+            "output": output,
+            **extra,
+        },
     )
     assert response.status_code == 201, response.text
     return response.json()
@@ -1702,3 +1729,195 @@ def test_partially_predicted_round_reports_missing_count(client):
     assert response.status_code == 422, response.text
     assert "1 of 4" in response.text
 
+
+
+def _cert_reviewed_round(client, ctx, *, error_keys=(), **select_kwargs):
+    """Select, review every item with an explicit outcome tag, and close the round."""
+    selection_set = _cert_select(client, ctx, **select_kwargs)
+    round_, round_items = _cert_open_round(client, ctx, selection_set)
+    decisions = []
+    for item in round_items:
+        wrong = ctx["key_by_id"][item["dataset_item_id"]] in error_keys
+        decisions.append(
+            _cert_decide(
+                client, ctx, item, "pos" if wrong else "neg", error_tags={"error_found": wrong}
+            )
+        )
+    _cert_close(client, ctx, round_, decisions)
+    return round_
+
+
+def test_single_review_cannot_certify_pool(client):
+    ctx = _cert_setup(client, "single-review", 20)
+    selection_set = _cert_select(client, ctx)
+    round_, round_items = _cert_open_round(client, ctx, selection_set)
+    _cert_decide(client, ctx, round_items[0], "neg", error_tags={"error_found": False})
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]], target_error_ceiling=0.0)
+    assert response.status_code == 422, response.text
+
+
+def test_open_round_is_refused(client):
+    ctx = _cert_setup(client, "open-round", 3)
+    selection_set = _cert_select(client, ctx)
+    round_, round_items = _cert_open_round(client, ctx, selection_set)
+    for item in round_items:
+        _cert_decide(client, ctx, item, "neg", error_tags={"error_found": False})
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]])
+    assert response.status_code == 422, response.text
+    assert "closed" in response.text
+
+
+def test_multiple_rounds_are_refused(client):
+    ctx = _cert_setup(client, "multiple-rounds", 6)
+    first = _cert_reviewed_round(
+        client, ctx, eligibility_filter={"include_stable_keys": ["w0000", "w0001", "w0002"]}
+    )
+    second = _cert_reviewed_round(client, ctx)
+
+    response = _cert_evaluate(client, ctx, round_ids=[first["id"], second["id"]])
+    assert response.status_code == 422, response.text
+    assert "one" in response.text.lower()
+
+
+def test_cycle_with_two_rounds_is_refused(client):
+    ctx = _cert_setup(client, "cycle-two-rounds", 6)
+    cycle = client.post(
+        "/api/cycles",
+        json={
+            "project_id": ctx["pid"],
+            "name": "audit cycle",
+            "task_version_id": ctx["tv"]["id"],
+            "source_dataset_version_id": ctx["dv"]["id"],
+            "operating_mode": "certified_audit",
+            "feedback_sources": [{"producer_type": "rule", "name": "heuristic"}],
+        },
+    )
+    assert cycle.status_code == 201, cycle.text
+    cycle_id = cycle.json()["id"]
+    for keys in (["w0000", "w0001", "w0002"], ["w0003", "w0004", "w0005"]):
+        selection_set = _cert_select(
+            client, ctx, eligibility_filter={"include_stable_keys": keys}, cycle_id=cycle_id
+        )
+        round_, round_items = _cert_open_round(client, ctx, selection_set, cycle_id=cycle_id)
+        decisions = [
+            _cert_decide(client, ctx, item, "neg", error_tags={"error_found": False})
+            for item in round_items
+        ]
+        _cert_close(client, ctx, round_, decisions)
+
+    response = _cert_evaluate(client, ctx, cycle_id=cycle_id)
+    assert response.status_code == 422, response.text
+
+
+def test_probability_one_with_unsampled_units_is_refused():
+    ipw_cert = certificate_evaluators.get("ipw_error_certificate")
+    units = [
+        SampledUnit(
+            unit=ScoredUnit(
+                unit_key=f"u-{i}",
+                dataset_item_ids=(i,),
+                utility=0.5,
+                predicted_minutes=1.0,
+                stratum=None,
+                reason={},
+            ),
+            rank=i,
+            inclusion_probability=1.0,
+            ipw_weight=1.0,
+            sampling_metadata={"sampling_law": "poisson_pps", "epsilon_floor": 1.0},
+        )
+        for i in range(1, 6)
+    ]
+    outcomes = {f"u-{i}": 0.0 for i in range(1, 6)}
+    with pytest.raises(ValidationError, match="probability 1"):
+        ipw_cert.evaluate(units, outcomes=outcomes, total_eligible_units=10)
+    with pytest.raises(ValidationError, match="more sampled units"):
+        ipw_cert.evaluate(units, outcomes=outcomes, total_eligible_units=4)
+    census = ipw_cert.evaluate(units, outcomes=outcomes, total_eligible_units=5)
+    assert census["upper_bound"] == pytest.approx(0.0)
+
+
+def test_checkpoint_only_finalization_is_counted(client):
+    ctx = _cert_setup(client, "checkpoint-only", 3)
+    feedback = _cert_feedback(client, ctx, lambda key: "neg")
+    selection_set = _cert_select(client, ctx)
+    round_, round_items = _cert_open_round(
+        client,
+        ctx,
+        selection_set,
+        feedback_set_id=feedback["id"],
+        assistance_policy="reveal_after_first_pass",
+    )
+    decisions = [
+        _cert_decide(client, ctx, item, "neg", is_initial_checkpoint=True) for item in round_items
+    ]
+    _cert_close(client, ctx, round_, decisions)
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]])
+    assert response.status_code == 200, response.text
+    assert response.json()["ipw_error_certificate"]["reviewed_unit_count"] == 3
+
+
+def test_certificate_unit_mode_must_match_selection_run(client):
+    ctx = _cert_setup(client, "unit-mode-match", 6, groups=lambda i: f"g{i // 3}")
+    round_ = _cert_reviewed_round(client, ctx)
+
+    response = _cert_evaluate(client, ctx, round_ids=[round_["id"]], unit_mode="group")
+    assert response.status_code == 422, response.text
+    assert "unit_mode" in response.text
+
+
+def test_server_decides_review_origin_for_sampled_items(client):
+    ctx = _cert_setup(client, "server-review-origin", 3)
+    selection_set = _cert_select(client, ctx)
+    _round, round_items = _cert_open_round(client, ctx, selection_set)
+    response = client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": ctx["pid"],
+            "round_item_id": round_items[0]["id"],
+            "output": "pos",
+            "review_origin": "opportunistic",
+        },
+    )
+    assert response.status_code == 422, response.text
+
+
+def test_ipw_interval_covers_known_error_rate_in_simulation():
+    ipw_cert = certificate_evaluators.get("ipw_error_certificate")
+    pps = sampling_laws.get("poisson_pps")
+    population = [
+        ScoredUnit(
+            unit_key=f"item-{idx}",
+            dataset_item_ids=(idx + 1,),
+            utility=0.9 if idx % 7 == 0 else 0.1 + (idx % 5) * 0.05,
+            predicted_minutes=1.0,
+            stratum=None,
+            reason={},
+        )
+        for idx in range(200)
+    ]
+    truth = {f"item-{idx}": 1.0 if idx % 10 == 3 else 0.0 for idx in range(200)}
+    true_rate = sum(truth.values()) / len(population)
+    assert true_rate == pytest.approx(0.10)
+
+    covered = 0
+    draws = 500
+    for seed in range(draws):
+        sample = pps.sample(
+            population,
+            budget=SamplingBudget(budget_mode="count", max_units=40),
+            seed=50_000 + seed,
+            epsilon_floor=0.05,
+        )
+        result = ipw_cert.evaluate(
+            sample,
+            outcomes={unit.unit.unit_key: truth[unit.unit.unit_key] for unit in sample},
+            total_eligible_units=len(population),
+            parameters={"confidence_level": 0.95, "epsilon_floor": 0.05},
+        )
+        if result["lower_bound"] - 1e-12 <= true_rate <= result["upper_bound"] + 1e-12:
+            covered += 1
+    assert covered / draws >= 0.95

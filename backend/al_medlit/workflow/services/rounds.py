@@ -1448,6 +1448,14 @@ def create_annotation_decision(
         )
         if already_superseded is not None:
             raise ConflictError("The selected annotation decision was already superseded")
+    if item.selection_probability is not None:
+        # Sampled items are reviewed because the protocol drew them; the client cannot
+        # relabel them as opportunistic and remove them from the estimate.
+        if data.review_origin != "protocol_sampled":
+            raise ValidationError(
+                "Items drawn by the sampling protocol are always protocol_sampled; "
+                f"review_origin {data.review_origin!r} is not allowed for this item"
+            )
     decision_data = data.model_dump(exclude={"feedback_decision"})
     content = {key: value for key, value in decision_data.items() if key != "project_id"}
     decision = models.RoundAnnotationDecision(

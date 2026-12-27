@@ -167,7 +167,7 @@ export default function LearningScreen({
   } | null>(null);
   const [openingRound, setOpeningRound] = useState(false);
 
-  const [certRoundIds, setCertRoundIds] = useState<number[]>([]);
+  const [certRoundId, setCertRoundId] = useState<number | null>(null);
   const [certRoundsTouched, setCertRoundsTouched] = useState(false);
   const [certSplitMapId, setCertSplitMapId] = useState<number | null>(null);
   const [certSplitMapTouched, setCertSplitMapTouched] = useState(false);
@@ -257,6 +257,11 @@ export default function LearningScreen({
     () => data.rounds.filter((item) => item.project_id === projectId),
     [data.rounds, projectId],
   );
+  // A certificate describes one finished round; open and draft rounds are not offered.
+  const closedProjectRounds = useMemo(
+    () => projectRounds.filter((item) => item.status === "closed"),
+    [projectRounds],
+  );
 
   const loadDescriptorsAndRuns = useCallback(async (): Promise<void> => {
     const expectedProjectId = projectId;
@@ -339,7 +344,7 @@ export default function LearningScreen({
     setCertError(null);
     setPriorFeedbackSetId(null);
     setCurrentFeedbackSetId(null);
-    setCertRoundIds([]);
+    setCertRoundId(null);
     setCertRoundsTouched(false);
     setCertSplitMapId(null);
     setCertSplitMapTouched(false);
@@ -439,23 +444,18 @@ export default function LearningScreen({
   }, [certSplitMapId, certSplitMapTouched, projectSplitMaps]);
 
   useEffect(() => {
-    const validIds = new Set(projectRounds.map((round) => round.id));
-    const pruned = certRoundIds.filter((id) => validIds.has(id));
-    if (pruned.length !== certRoundIds.length) {
-      setCertRoundIds(pruned);
+    if (certRoundId !== null && !closedProjectRounds.some((round) => round.id === certRoundId)) {
+      setCertRoundId(null);
       return;
     }
-    if (!certRoundsTouched && pruned.length === 0 && projectRounds.length > 0) {
-      const protocolRounds = projectRounds.filter(
-        (round) => round.selection_set_version_id !== null && round.status !== "cancelled",
+    if (!certRoundsTouched && certRoundId === null && closedProjectRounds.length > 0) {
+      const protocolRounds = closedProjectRounds.filter(
+        (round) => round.selection_set_version_id !== null,
       );
-      if (protocolRounds.length > 0) {
-        setCertRoundIds([protocolRounds[protocolRounds.length - 1].id]);
-      } else {
-        setCertRoundIds([projectRounds[projectRounds.length - 1].id]);
-      }
+      const preferred = protocolRounds.length > 0 ? protocolRounds : closedProjectRounds;
+      setCertRoundId(preferred[preferred.length - 1].id);
     }
-  }, [certRoundIds, certRoundsTouched, projectRounds]);
+  }, [certRoundId, certRoundsTouched, closedProjectRounds]);
 
   const selectedMode: OperatingModeDescriptor | undefined = useMemo(
     () => descriptors?.operating_modes.find((mode) => mode.key === operatingMode),
@@ -756,10 +756,12 @@ export default function LearningScreen({
 
   async function handleEvaluateCertificates(): Promise<void> {
     if (evaluatingCert) return;
-    const validIds = new Set(projectRounds.map((round) => round.id));
-    const effectiveRoundIds = certRoundIds.filter((id) => validIds.has(id));
-    if (effectiveRoundIds.length === 0) {
-      setCertError("Select at least one annotation round to evaluate certificates.");
+    const effectiveRoundId =
+      certRoundId !== null && closedProjectRounds.some((round) => round.id === certRoundId)
+        ? certRoundId
+        : null;
+    if (effectiveRoundId === null) {
+      setCertError("Select a closed annotation round to evaluate certificates.");
       return;
     }
     const validFeedbackIds = new Set(projectFeedbackSets.map((fs) => fs.id));
@@ -784,7 +786,7 @@ export default function LearningScreen({
     setEvaluatingCert(true);
     try {
       const result = await evaluateProjectCertificates(expectedProjectId, {
-        round_ids: effectiveRoundIds,
+        round_ids: [effectiveRoundId],
         split_map_id: effectiveSplitMapId,
         unit_mode: certUnitMode,
         estimator: certEstimator,
@@ -1401,27 +1403,28 @@ export default function LearningScreen({
           />
         ) : null}
 
-        {projectRounds.length === 0 ? (
+        {closedProjectRounds.length === 0 ? (
           <PlatformEmpty
-            title="No annotation rounds to certify"
-            detail="Complete at least one positive-propensity annotation round before evaluating error certificates."
+            title="No closed annotation rounds to certify"
+            detail="Close a positive-propensity annotation round, with every sampled item submitted, before evaluating error certificates."
           />
         ) : (
           <div className="platform-settings-form">
-            <fieldset className="platform-module-options">
-              <legend>Evaluated annotation rounds</legend>
-              {projectRounds.map((round) => (
+            <fieldset
+              className="platform-module-options"
+              role="radiogroup"
+              aria-label="Evaluated annotation round"
+            >
+              <legend>Evaluated annotation round</legend>
+              {closedProjectRounds.map((round) => (
                 <label key={round.id}>
                   <NativeInput
-                    type="checkbox"
-                    checked={certRoundIds.includes(round.id)}
-                    onChange={(event) => {
+                    type="radio"
+                    name="cert-evaluated-round"
+                    checked={certRoundId === round.id}
+                    onChange={() => {
                       setCertRoundsTouched(true);
-                      setCertRoundIds((current) =>
-                        event.target.checked
-                          ? [...current, round.id]
-                          : current.filter((id) => id !== round.id),
-                      );
+                      setCertRoundId(round.id);
                     }}
                   />
                   <span>

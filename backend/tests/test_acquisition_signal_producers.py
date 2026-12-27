@@ -2273,7 +2273,10 @@ def _concept_linking_topology_set(client, name: str) -> dict:
                         ],
                     },
                 },
-                {"stable_key": "unlinked", "payload": {"mention": "Novel syndrome", "candidates": []}},
+                {
+                    "stable_key": "unlinked",
+                    "payload": {"mention": "Novel syndrome", "candidates": []},
+                },
             ],
         },
     ).json()
