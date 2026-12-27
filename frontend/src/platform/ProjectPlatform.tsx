@@ -55,12 +55,17 @@ interface ProjectPlatformProps {
   progress: ProjectProgress | null;
   data: PlatformProjectData;
   loading: boolean;
+  refreshing?: boolean;
   busy: boolean;
   error: string | null;
+  mutationError?: string | null;
   access: AccessSnapshot;
   currentUserId: number | null;
   dialog: PlatformDialogKind;
-  onDialogChange: (dialog: PlatformDialogKind) => void;
+  onDialogChange: (
+    dialog: PlatformDialogKind,
+    options?: { feedbackSetId?: number | null },
+  ) => void;
   onProjectSelect: (projectId: number, tab: ProjectPlatformTab) => void;
   onNavigate: (path: string, mode?: "push" | "replace") => void;
   onOpenRound: (roundId: number) => void;
@@ -82,8 +87,10 @@ export default function ProjectPlatform({
   progress,
   data,
   loading,
+  refreshing = false,
   busy,
   error,
+  mutationError = null,
   access,
   currentUserId,
   dialog,
@@ -104,7 +111,11 @@ export default function ProjectPlatform({
   const queryId = (key: string): number | null => { const value = Number(params.get(key)); return Number.isSafeInteger(value) && value > 0 ? value : null; };
   const requestedTab = route?.tab ?? "overview";
   const effectiveModules = new Set(data.projectModules.effective);
-  const moduleConfigReady = data.projectModules.project_id === project.id;
+  const hasDataForCurrentProject = data.projectModules.project_id === project.id;
+  const moduleConfigReady = hasDataForCurrentProject;
+  const showInitialLoading = loading && !hasDataForCurrentProject;
+  const showInitialError = !showInitialLoading && Boolean(error) && !hasDataForCurrentProject;
+  const isRefreshing = refreshing || (loading && hasDataForCurrentProject);
   const visibleTabs = PROJECT_ROUTE_REGISTRY.filter(
     (item) =>
       canAccessProjectSection(access, item.id) &&
@@ -206,7 +217,7 @@ export default function ProjectPlatform({
           onCreateRound={(feedbackSetId) => {
             if (feedbackSetId) onNavigate(`/projects/${project.id}/rounds?feedbackSetId=${feedbackSetId}`);
             else if (params.has("feedbackSetId")) onNavigate(`/projects/${project.id}/rounds`);
-            onDialogChange("round");
+            onDialogChange("round", { feedbackSetId: feedbackSetId ?? null });
           }}
           onCreateTask={() => onDialogChange("task")}
           onSetupTask={canManageAnnotation ? setupTask : undefined}
@@ -226,15 +237,13 @@ export default function ProjectPlatform({
       break;
     case "rounds":
       content = (
-        <>
-        {canPerform(access, "learning:score") && !effectiveModules.has("learning") ? <p role="status">Model scoring is planned. The active learning module is not yet available in project settings.</p> : null}
         <AnnotateScreen
           view="rounds"
           data={data}
           onCreateRound={(feedbackSetId) => {
             if (feedbackSetId) onNavigate(`/projects/${project.id}/rounds?feedbackSetId=${feedbackSetId}`);
             else if (params.has("feedbackSetId")) onNavigate(`/projects/${project.id}/rounds`);
-            onDialogChange("round");
+            onDialogChange("round", { feedbackSetId: feedbackSetId ?? null });
           }}
           onCreateTask={() => onDialogChange("task")}
           onOpenRound={onOpenRound}
@@ -245,7 +254,6 @@ export default function ProjectPlatform({
           onCreateScore={() => onDialogChange("feedbackScore")}
           onRefresh={onRefresh}
         />
-        </>
       );
       break;
     case "learning":
@@ -385,17 +393,52 @@ export default function ProjectPlatform({
           ))}
         </nav>
         <main id="main-content" className="platform-main" tabIndex={-1}>
-          {error ? (
-            <Banner
-              status="error"
-              title="Project data could not be loaded"
-              description={error}
-              container="section"
-            />
-          ) : null}
-          {loading ? (
+          {showInitialLoading ? (
             <LoadingState label="Loading project resources…" />
-          ) : error ? <Button label="Retry loading project" onClick={() => void onRefresh()} /> : <div key={project.id}>{content}</div>}
+          ) : showInitialError ? (
+            <>
+              <Banner
+                status="error"
+                title="Project data could not be loaded"
+                description={error}
+                container="section"
+              />
+              <Button label="Retry loading project" onClick={() => void onRefresh()} />
+            </>
+          ) : (
+            <>
+              {isRefreshing ? (
+                <p className="platform-refresh-status" role="status" aria-live="polite">
+                  Refreshing project resources…
+                </p>
+              ) : null}
+              {error ? (
+                <Banner
+                  status="error"
+                  title="Project data could not be refreshed"
+                  description={error}
+                  container="section"
+                  endContent={
+                    <Button
+                      label="Retry"
+                      variant="secondary"
+                      isDisabled={isRefreshing}
+                      onClick={() => void onRefresh()}
+                    />
+                  }
+                />
+              ) : null}
+              {mutationError ? (
+                <Banner
+                  status="error"
+                  title="Project update could not be completed"
+                  description={mutationError}
+                  container="section"
+                />
+              ) : null}
+              <div key={project.id}>{content}</div>
+            </>
+          )}
         </main>
       </div>
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import httpx
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 from al_medlit.auth.models import User
 from al_medlit.auth.tenancy import assert_project_member, lock_project_member_for_mutation
 from al_medlit.core.database import begin_savepoint
-from al_medlit.core.exceptions import ConflictError, UnauthorizedError
+from al_medlit.core.exceptions import ConflictError, UnauthorizedError, ValidationError
 from al_medlit.corpus import service as corpus_service
 from al_medlit.corpus.models import Document
 from al_medlit.corpus.schemas import MAX_DOCUMENT_TITLE_LENGTH, DocumentCreate
@@ -112,6 +113,7 @@ def project_documents_by_pmid(
 def fetch_import(
     client: httpx.Client, pmids: list[str], *, existing: dict[str, ProjectPaper],
 ) -> FetchedImport:
+    pubmed.enforce_ncbi_batch_cap(pmids, label="PMIDs")
     normalized = normalize_pmids(pmids)
     missing = [pmid for pmid in normalized if pmid not in existing]
     metadata, pmcids, fulltext = _gather(client, missing) if missing else ({}, {}, {})
@@ -138,6 +140,7 @@ def _lock_import(db: Session, project_id: int) -> None:
 def preview_import(
     client: httpx.Client, pmids: list[str], *, existing: dict[str, ProjectPaper] | None = None,
 ) -> list[ImportPreviewItem]:
+    pubmed.enforce_ncbi_batch_cap(pmids, label="PMIDs")
     normalized = normalize_pmids(pmids)
     existing = existing or {}
     missing = [pmid for pmid in normalized if pmid not in existing]
@@ -189,6 +192,7 @@ def run_import(
     actor: ImportActor,
 ) -> ImportResponse:
     """Persist fetched papers and personal assignments in the caller's transaction."""
+    pubmed.enforce_ncbi_batch_cap(fetched.pmids, label="PMIDs")
     user = revalidate_import_actor(db, project_id, actor)
     lock_project_member_for_mutation(db, user, project_id, min_role="manager")
     if user.session_version != actor.session_version:
@@ -229,7 +233,6 @@ def run_import(
                     "pmcid": pmcid,
                     "journal": meta.journal,
                     "year": meta.year,
-                    "structure_source": body.structure_source,
                 },
                 structure_source_metadata=body.structure_source,
             )
@@ -307,6 +310,24 @@ def _append_duplicate_skip(
     )
 
 
+def _validation_error_reason(exc: PydanticValidationError | ValidationError) -> str:
+    if isinstance(exc, PydanticValidationError):
+        errors = exc.errors()
+        if errors:
+            parts: list[str] = []
+            for err in errors:
+                loc = ".".join(str(part) for part in err.get("loc", ()))
+                msg = str(err.get("msg", "")).strip()
+                if loc and msg:
+                    parts.append(f"{loc}: {msg}")
+                elif msg:
+                    parts.append(msg)
+            if parts:
+                return "; ".join(parts)
+    message = str(exc).strip()
+    return message or "Document validation failed"
+
+
 def _import_single_document(
     db: Session,
     response: ImportResponse,
@@ -340,6 +361,16 @@ def _import_single_document(
             document=winner,
             fallback_status=outcome_status,
             fallback_title=title,
+        )
+        return
+    except (PydanticValidationError, ValidationError) as exc:
+        response.skipped.append(
+            ImportOutcome(
+                pmid=pmid,
+                status="error",
+                title=title,
+                reason=_validation_error_reason(exc),
+            )
         )
         return
     response.created.append(

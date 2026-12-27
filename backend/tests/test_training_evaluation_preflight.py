@@ -467,7 +467,7 @@ def test_cancel_before_candidate_publication_prevents_a_late_candidate(db):
 
     with pytest.raises(
         ConflictError,
-        match="reservation cannot be committed from status 'released'",
+        match=r"is no longer active \(status='cancelled'\)",
     ):
         execute_training_run(
             db,

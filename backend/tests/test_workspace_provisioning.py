@@ -1564,6 +1564,7 @@ def test_workspace_governance_mutations_append_admin_events(auth_client, db):
         .all()
     )
     assert [event.event_type for event in events] == [
+        "workspace.team_created",
         "workspace.member_role_changed",
         "workspace.invite_created",
         "workspace.join_code_rotated",

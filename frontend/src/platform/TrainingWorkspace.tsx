@@ -922,6 +922,11 @@ function NewTraining({
           description="Choose where task, data, model, and artifact lineage will be owned."
         />
         {error ? <p role="alert" className="platform-form-warning">{error}</p> : null}
+        {error && contextsWorkspaceId !== workspaceId ? (
+          <div className="platform-row-actions">
+            <Button label="Retry" onClick={() => void loadContexts()} />
+          </div>
+        ) : null}
         <PlatformSection
           title="Training context"
           description="Standalone work uses a lightweight training-only project; annotation projects remain fully supported."
@@ -1143,7 +1148,43 @@ function TrainingData({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<TrainingDialog>(null);
-  const builderOpen = new URLSearchParams(search).get("flow") === "prepare" || Boolean(initialDatasetId);
+  const searchParams = new URLSearchParams(search);
+  const hasPrepareFlow = searchParams.get("flow") === "prepare";
+  const hasExplicitTabWithoutPrepare = searchParams.has("tab") && !hasPrepareFlow;
+  const [builderDismissed, setBuilderDismissed] = useState(false);
+  const prevPrepareTriggerRef = useRef({
+    search,
+    initialDatasetId,
+    initialDatasetVersionId,
+    initialTrainingDatasetVersionId,
+  });
+  useEffect(() => {
+    const prev = prevPrepareTriggerRef.current;
+    const changed =
+      prev.search !== search ||
+      prev.initialDatasetId !== initialDatasetId ||
+      prev.initialDatasetVersionId !== initialDatasetVersionId ||
+      prev.initialTrainingDatasetVersionId !== initialTrainingDatasetVersionId;
+    prevPrepareTriggerRef.current = {
+      search,
+      initialDatasetId,
+      initialDatasetVersionId,
+      initialTrainingDatasetVersionId,
+    };
+    if (changed && hasPrepareFlow) {
+      setBuilderDismissed(false);
+    }
+  }, [
+    hasPrepareFlow,
+    initialDatasetId,
+    initialDatasetVersionId,
+    initialTrainingDatasetVersionId,
+    search,
+  ]);
+  const builderOpen =
+    !builderDismissed &&
+    !hasExplicitTabWithoutPrepare &&
+    (hasPrepareFlow || Boolean(initialDatasetId));
   const [loadedProjectId, setLoadedProjectId] = useState<number | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   useEffect(() => {
@@ -1151,7 +1192,8 @@ function TrainingData({
     const timer = setTimeout(() => setSavedMessage(null), 5_000);
     return () => clearTimeout(timer);
   }, [savedMessage]);
-  const dataTab = new URLSearchParams(search).get("tab") === "source" ? "source" : "training";
+  const dataTab = searchParams.get("tab") === "source" ? "source" : "training";
+  const contextsRequestIdRef = useRef(0);
   const reloadRequestIdRef = useRef(0);
   const sessionGeneration = useRef(getSessionGeneration()).current;
   const reloadContextKey = `${workspaceId}:${contextsWorkspaceId ?? "none"}:${projectId}`;
@@ -1218,30 +1260,47 @@ function TrainingData({
     workspaceId,
   ]);
 
-  useEffect(() => {
-    let active = true;
+  const loadContexts = useCallback(async (): Promise<void> => {
+    const requestId = ++contextsRequestIdRef.current;
+    reloadRequestIdRef.current += 1;
     setContexts([]);
     setContextsWorkspaceId(null);
     setData(EMPTY_PLATFORM_PROJECT_DATA);
     setLoading(true);
-    void loadAllTrainingContexts(workspaceId, projects)
-      .then((result) => {
-        if (!active) return;
-        setContexts(result.items);
-        setContextsWorkspaceId(workspaceId);
-      })
-      .catch((caught: unknown) => {
-        if (active) {
-          setError(errorMessage(caught, "Unable to load training contexts."));
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    setError(null);
+    try {
+      const result = await loadAllTrainingContexts(workspaceId, projects);
+      if (
+        requestId !== contextsRequestIdRef.current ||
+        sessionGeneration !== getSessionGeneration()
+      ) {
+        return;
+      }
+      setContexts(result.items);
+      setContextsWorkspaceId(workspaceId);
+    } catch (caught) {
+      if (
+        requestId === contextsRequestIdRef.current &&
+        sessionGeneration === getSessionGeneration()
+      ) {
+        setError(errorMessage(caught, "Unable to load training contexts."));
+      }
+    } finally {
+      if (
+        requestId === contextsRequestIdRef.current &&
+        sessionGeneration === getSessionGeneration()
+      ) {
+        setLoading(false);
+      }
+    }
+  }, [projects, sessionGeneration, workspaceId]);
+
+  useEffect(() => {
+    void loadContexts();
     return () => {
-      active = false;
+      contextsRequestIdRef.current += 1;
     };
-  }, [projects, workspaceId]);
+  }, [loadContexts]);
 
   useEffect(() => {
     void reload().catch(() => undefined);
@@ -1282,9 +1341,14 @@ function TrainingData({
         actionLabel={!builderOpen && !loading && !error && projectId > 0 && loadedProjectId === projectId && (dataTab === "training" ? data.trainingDatasets.length > 0 : data.datasets.length > 0)
           ? dataTab === "training" ? "Create training dataset" : "Import source data"
           : undefined}
-        onAction={() => dataTab === "training"
-          ? onNavigate(`/training/data?projectId=${projectId}&flow=prepare`)
-          : setDialog("dataset")}
+        onAction={() => {
+          if (dataTab === "training") {
+            setBuilderDismissed(false);
+            onNavigate(`/training/data?projectId=${projectId}&flow=prepare`);
+          } else {
+            setDialog("dataset");
+          }
+        }}
       />
       <PlatformSection title="Project context">
         <div className="platform-form-grid">
@@ -1307,17 +1371,36 @@ function TrainingData({
         initialDatasetVersionId={initialDatasetVersionId} initialTaskVersionId={initialTaskVersionId} initialLabelSetVersionId={initialLabelSetVersionId}
         parent={data.trainingDatasets.find((version) => version.id === initialTrainingDatasetVersionId)}
         onImport={() => setDialog("dataset")} onDefineTask={canCreateTask ? () => setDialog("task") : undefined}
-        onCancel={() => onNavigate(`/training/data?projectId=${projectId}&tab=training`)}
+        onCancel={() => {
+          setBuilderDismissed(true);
+          onNavigate(`/training/data?projectId=${projectId}&tab=training`);
+        }}
         onCreated={async (version) => {
           if (reloadContextKeyRef.current !== reloadContextKey || sessionGeneration !== getSessionGeneration()) throw new Error("The training context changed. Your dataset remains saved in its original project.");
           setSavedMessage(`${version.name} · v${version.version_number ?? 1} saved. Choose Train model to launch training.`);
           const refreshed = await reload();
           if (!refreshed || reloadContextKeyRef.current !== reloadContextKey || sessionGeneration !== getSessionGeneration()) throw new Error("The training context changed. Your dataset remains saved in its original project.");
+          setBuilderDismissed(true);
           onNavigate(`/training/data?projectId=${projectId}&tab=training`);
         }} /> : null}
       {(loading || (projectId > 0 && loadedProjectId !== projectId && !error)) && !(builderOpen && loadedProjectId === projectId) ? (
         <LoadingState label="Loading training data…" />
-      ) : error ? null : projectId ? (builderOpen ? null : (
+      ) : error ? (
+        builderOpen && loadedProjectId === projectId ? null : (
+          <div className="platform-row-actions">
+            <Button
+              label="Retry"
+              onClick={() => {
+                if (contextsWorkspaceId !== workspaceId) {
+                  void loadContexts();
+                } else {
+                  void reload().catch(() => undefined);
+                }
+              }}
+            />
+          </div>
+        )
+      ) : projectId ? (builderOpen ? null : (
         <DataScreen
           data={loadedProjectId === projectId ? data : EMPTY_PLATFORM_PROJECT_DATA}
           legacyDocumentCount={0}
@@ -1337,10 +1420,17 @@ function TrainingData({
           onCreate={() => setDialog("dataset")}
           activeTab={dataTab}
           onTabChange={(tab) => onNavigate(`/training/data?projectId=${projectId}&tab=${tab}`)}
-          onCreateTraining={() => onNavigate(`/training/data?projectId=${projectId}&flow=prepare`)}
+          onCreateTraining={() => {
+            setBuilderDismissed(false);
+            onNavigate(`/training/data?projectId=${projectId}&flow=prepare`);
+          }}
           onTrain={(version) => onNavigate(`/training/new?projectId=${projectId}&trainingDatasetVersionId=${version.id}`)}
-          onNewTrainingVersion={(version) => onNavigate(`/training/data?projectId=${projectId}&flow=prepare&trainingDatasetId=${version.training_dataset_id}&trainingDatasetVersionId=${version.id}`)}
+          onNewTrainingVersion={(version) => {
+            setBuilderDismissed(false);
+            onNavigate(`/training/data?projectId=${projectId}&flow=prepare&trainingDatasetId=${version.training_dataset_id}&trainingDatasetVersionId=${version.id}`);
+          }}
           onPrepareTraining={(dataset) => {
+            setBuilderDismissed(false);
             onNavigate(`/training/data?projectId=${projectId}&flow=prepare&datasetId=${dataset.id}`);
           }}
         />
@@ -1415,41 +1505,49 @@ function TrainingRuntimes({
   const [storageEncryption, setStorageEncryption] = useState("{}");
   const [storageCache, setStorageCache] = useState("{}");
   const mutationRevision = useRef(0);
+  const contextsRequestIdRef = useRef(0);
+  const runtimesRequestIdRef = useRef(0);
   const operationContextRef = useRef({ workspaceId, projectId });
   operationContextRef.current = { workspaceId, projectId };
 
-  useEffect(() => {
-    let active = true;
+  const loadContexts = useCallback(async (): Promise<void> => {
+    const requestId = ++contextsRequestIdRef.current;
+    runtimesRequestIdRef.current += 1;
     setContexts([]);
     setContextsWorkspaceId(null);
     setProjectId(0);
     setData(EMPTY_PLATFORM_PROJECT_DATA);
     setLoading(true);
-    void loadAllTrainingContexts(workspaceId, projects)
-      .then((result) => {
-        if (!active) return;
-        setContexts(result.items);
-        setContextsWorkspaceId(workspaceId);
-        setProjectId(
-          result.items.some((item) => item.project_id === initialProjectId)
-            ? initialProjectId ?? 0
-            : result.items[0]?.project_id ?? 0,
-        );
-      })
-      .catch((caught: unknown) => {
-        if (active) {
-          setError(errorMessage(caught, "Unable to load runtime contexts."));
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+    setError(null);
+    try {
+      const result = await loadAllTrainingContexts(workspaceId, projects);
+      if (requestId !== contextsRequestIdRef.current) return;
+      setContexts(result.items);
+      setContextsWorkspaceId(workspaceId);
+      setProjectId(
+        result.items.some((item) => item.project_id === initialProjectId)
+          ? initialProjectId ?? 0
+          : result.items[0]?.project_id ?? 0,
+      );
+    } catch (caught) {
+      if (requestId === contextsRequestIdRef.current) {
+        setError(errorMessage(caught, "Unable to load runtime contexts."));
+      }
+    } finally {
+      if (requestId === contextsRequestIdRef.current) {
+        setLoading(false);
+      }
+    }
   }, [initialProjectId, projects, workspaceId]);
 
   useEffect(() => {
+    void loadContexts();
+    return () => {
+      contextsRequestIdRef.current += 1;
+    };
+  }, [loadContexts]);
+
+  const loadRuntimes = useCallback(async (): Promise<void> => {
     if (
       !projectId ||
       contextsWorkspaceId !== workspaceId ||
@@ -1458,31 +1556,53 @@ function TrainingRuntimes({
       setData(EMPTY_PLATFORM_PROJECT_DATA);
       return;
     }
-    let active = true;
+    const requestId = ++runtimesRequestIdRef.current;
     const revision = mutationRevision.current;
     setData(EMPTY_PLATFORM_PROJECT_DATA);
     setLoading(true);
     setError(null);
-    void loadPlatformProject(projectId, "train", workspaceId)
-      .then((result) => {
-        if (active) setData((current) => revision === mutationRevision.current ? result : {
-          ...result,
-          environments: [...new Map([...result.environments, ...current.environments].map((item) => [item.id, item])).values()],
-          storagePolicies: [...new Map([...result.storagePolicies, ...current.storagePolicies].map((item) => [item.id, item])).values()],
-        });
-      })
-      .catch((caught: unknown) => {
-        if (active) {
-          setError(errorMessage(caught, "Unable to load runtimes."));
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+    try {
+      const result = await loadPlatformProject(projectId, "train", workspaceId);
+      if (requestId !== runtimesRequestIdRef.current) return;
+      setData((current) =>
+        revision === mutationRevision.current
+          ? result
+          : {
+              ...result,
+              environments: [
+                ...new Map(
+                  [...result.environments, ...current.environments].map((item) => [
+                    item.id,
+                    item,
+                  ]),
+                ).values(),
+              ],
+              storagePolicies: [
+                ...new Map(
+                  [...result.storagePolicies, ...current.storagePolicies].map(
+                    (item) => [item.id, item],
+                  ),
+                ).values(),
+              ],
+            },
+      );
+    } catch (caught) {
+      if (requestId === runtimesRequestIdRef.current) {
+        setError(errorMessage(caught, "Unable to load runtimes."));
+      }
+    } finally {
+      if (requestId === runtimesRequestIdRef.current) {
+        setLoading(false);
+      }
+    }
   }, [contexts, contextsWorkspaceId, projectId, workspaceId]);
+
+  useEffect(() => {
+    void loadRuntimes();
+    return () => {
+      runtimesRequestIdRef.current += 1;
+    };
+  }, [loadRuntimes]);
 
   useEffect(() => {
     setStatusMessage(null);
@@ -1656,6 +1776,20 @@ function TrainingRuntimes({
         </div>
       </PlatformSection>
       {error ? <p role="alert" className="platform-form-warning">{error}</p> : null}
+      {error && !loading && !provisioning ? (
+        <div className="platform-row-actions">
+          <Button
+            label="Retry"
+            onClick={() => {
+              if (contextsWorkspaceId !== workspaceId) {
+                void loadContexts();
+              } else {
+                void loadRuntimes();
+              }
+            }}
+          />
+        </div>
+      ) : null}
       {statusMessage ? (
         <p role="status" className="platform-form-success">
           {statusMessage}
@@ -1998,8 +2132,10 @@ function TrainingRunDetail({
       }
       return;
     }
-    if (!background) setLoading(true);
-    setError(null);
+    if (!background) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const result = await findWorkspaceTrainingRun(
         workspaceId,

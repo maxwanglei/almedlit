@@ -1,6 +1,7 @@
 from collections.abc import Generator
+from pathlib import Path
 
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, SessionTransaction, sessionmaker
 
@@ -75,6 +76,32 @@ def init_db(bind: Engine | None = None) -> None:
     Base.metadata.create_all(bind=bind or engine)
 
 
+def _resolve_alembic_backend_root() -> Path:
+    candidates: list[Path] = []
+    module_path = Path(__file__).resolve()
+    if len(module_path.parents) >= 3:
+        candidates.append(module_path.parents[2])
+    cwd = Path.cwd().resolve()
+    candidates.append(cwd)
+    candidates.append(cwd / "backend")
+
+    seen: set[Path] = set()
+    checked: list[str] = []
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        checked.append(str(candidate))
+        if (candidate / "alembic.ini").is_file() and (candidate / "migrations").is_dir():
+            return candidate
+
+    searched = ", ".join(checked)
+    raise RuntimeError(
+        "Unable to locate Alembic configuration (`alembic.ini` and `migrations/`) "
+        f"while verifying database schema readiness. Searched: {searched}"
+    )
+
+
 def ensure_schema_ready(bind: Engine | None = None) -> None:
     """Verify that the configured database already has the expected schema.
 
@@ -95,4 +122,33 @@ def ensure_schema_ready(bind: Engine | None = None) -> None:
         raise RuntimeError(
             "Database schema is not initialized. Run `alembic upgrade head` "
             f"before continuing. Missing tables: {missing}"
+        )
+
+    if "alembic_version" not in existing_tables:
+        raise RuntimeError(
+            "Database schema is missing Alembic version metadata. Run "
+            "`alembic upgrade head` before continuing."
+        )
+
+    with inspection_engine.connect() as connection:
+        current_revisions = {
+            row[0]
+            for row in connection.execute(text("SELECT version_num FROM alembic_version"))
+            if row[0]
+        }
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    backend_root = _resolve_alembic_backend_root()
+    alembic_config = Config(str(backend_root / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(backend_root / "migrations"))
+    expected_heads = set(ScriptDirectory.from_config(alembic_config).get_heads())
+    if current_revisions != expected_heads:
+        current_desc = ", ".join(sorted(current_revisions)) or "<none>"
+        expected_desc = ", ".join(sorted(expected_heads)) or "<none>"
+        raise RuntimeError(
+            "Database schema is out of date "
+            f"(current Alembic revision: {current_desc}; expected head: {expected_desc}). "
+            "Run `alembic upgrade head` before continuing."
         )

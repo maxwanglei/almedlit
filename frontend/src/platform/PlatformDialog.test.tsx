@@ -602,6 +602,78 @@ describe("PlatformDialog accessibility", () => {
     expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Selection strategy" }).value).toBe("uncertainty");
   });
 
+  it("reinitializes RoundForm when initialFeedbackSetVersionId changes from feedback set A to feedback set B", () => {
+    const complete = async (): Promise<void> => undefined;
+    const data = learningProjectData();
+    data.feedbackRuns = [
+      ...data.feedbackRuns,
+      {
+        ...data.feedbackRuns[0],
+        id: 74,
+        output_feedback_set_version_id: 75,
+        completed_at: "2026-08-19T12:00:00Z",
+      },
+    ];
+    data.feedbackSets = [
+      ...data.feedbackSets,
+      {
+        ...data.feedbackSets[0],
+        id: 75,
+        feedback_run_id: 74,
+        version_number: 2,
+        content_hash: "feedback-hash-2",
+      },
+    ];
+    const { rerender } = render(
+      <PlatformDialog
+        kind="round"
+        data={data}
+        busy={false}
+        initialFeedbackSetVersionId={73}
+        onClose={vi.fn()}
+        onCreateDataset={complete}
+        onCreateRound={complete}
+        onScoreFeedback={complete}
+        onCreateTask={complete}
+      />,
+    );
+    expect(
+      screen.getByRole<HTMLSelectElement>("combobox", { name: /Model feedback set/ }).value,
+    ).toBe("73");
+
+    rerender(
+      <PlatformDialog
+        kind="round"
+        data={data}
+        busy={false}
+        initialFeedbackSetVersionId={75}
+        onClose={vi.fn()}
+        onCreateDataset={complete}
+        onCreateRound={complete}
+        onScoreFeedback={complete}
+        onCreateTask={complete}
+      />,
+    );
+    expect(
+      screen.getByRole<HTMLSelectElement>("combobox", { name: /Model feedback set/ }).value,
+    ).toBe("75");
+
+    rerender(
+      <PlatformDialog
+        kind="round"
+        data={data}
+        busy={false}
+        initialFeedbackSetVersionId={null}
+        onClose={vi.fn()}
+        onCreateDataset={complete}
+        onCreateRound={complete}
+        onScoreFeedback={complete}
+        onCreateTask={complete}
+      />,
+    );
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: /Full dataset/ }).checked).toBe(true);
+  });
+
   it("rotates creationIntentId when round draft fields change after a failed submit", async () => {
     const user = userEvent.setup();
     const intents: string[] = [];
@@ -636,5 +708,90 @@ describe("PlatformDialog accessibility", () => {
     await user.click(screen.getByRole("button", { name: "Create" }));
     await waitFor(() => expect(onCreateRound).toHaveBeenCalledTimes(3));
     expect(intents[2]).not.toBe(intents[0]);
+  });
+
+  it("renders distinct task labels with name, version, and kind in round and feedback scoring dialogs", () => {
+    const complete = async (): Promise<void> => undefined;
+    const base = learningProjectData();
+    const data: PlatformProjectData = {
+      ...base,
+      taskDefinitions: [
+        {
+          id: 11,
+          project_id: 1,
+          key: "abstract_screening",
+          name: "Abstract screening",
+          description: null,
+        },
+        {
+          id: 13,
+          project_id: 1,
+          key: "trial_eligibility",
+          name: "Trial eligibility",
+          description: null,
+        },
+      ],
+      taskVersions: [
+        base.taskVersions[0],
+        {
+          ...base.taskVersions[0],
+          id: 14,
+          task_definition_id: 13,
+          version_number: 1,
+          content_hash: "task-hash-2",
+        },
+        {
+          ...base.taskVersions[0],
+          id: 15,
+          task_definition_id: 999,
+          version_number: 2,
+          task_kind: "span_extraction",
+          annotation_ui: { preset: "document_entities" },
+          content_hash: "task-hash-3",
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <PlatformDialog
+        kind="round"
+        data={data}
+        busy={false}
+        onClose={vi.fn()}
+        onCreateDataset={complete}
+        onCreateRound={complete}
+        onScoreFeedback={complete}
+        onCreateTask={complete}
+      />,
+    );
+    const roundTaskSelect = screen.getByRole<HTMLSelectElement>("combobox", {
+      name: "Task version",
+    });
+    expect(Array.from(roundTaskSelect.options).map((option) => option.textContent)).toEqual([
+      "Abstract screening · v1 · Classification",
+      "Trial eligibility · v1 · Classification",
+      "Named entities (NER) · v2",
+    ]);
+
+    rerender(
+      <PlatformDialog
+        kind="feedbackScore"
+        data={data}
+        busy={false}
+        onClose={vi.fn()}
+        onCreateDataset={complete}
+        onCreateRound={complete}
+        onScoreFeedback={complete}
+        onCreateTask={complete}
+      />,
+    );
+    const scoringTaskSelect = screen.getByRole<HTMLSelectElement>("combobox", {
+      name: "Classification task",
+    });
+    expect(Array.from(scoringTaskSelect.options).map((option) => option.textContent)).toEqual([
+      "Select a task",
+      "Abstract screening · v1 · Classification",
+      "Trial eligibility · v1 · Classification",
+    ]);
   });
 });

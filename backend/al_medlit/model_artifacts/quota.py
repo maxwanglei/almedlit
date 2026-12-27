@@ -183,10 +183,26 @@ def set_workspace_artifact_quota(
         raise ConflictError(
             "Artifact quota cannot be lower than current physical usage plus reservations"
         )
+    previous_limit_bytes = quota.limit_bytes
+    previous_reservation_ttl_seconds = quota.reservation_ttl_seconds
     quota.limit_bytes = limit_bytes
     if reservation_ttl_seconds is not None:
         quota.reservation_ttl_seconds = reservation_ttl_seconds
     quota.updated_by_user_id = actor_user_id
+    from al_medlit.administration.events import record_admin_event
+
+    record_admin_event(
+        db,
+        event_type="workspace.artifact_quota_updated",
+        actor_user_id=actor_user_id,
+        workspace_id=workspace_id,
+        details={
+            "previous_limit_bytes": previous_limit_bytes,
+            "limit_bytes": quota.limit_bytes,
+            "previous_reservation_ttl_seconds": previous_reservation_ttl_seconds,
+            "reservation_ttl_seconds": quota.reservation_ttl_seconds,
+        },
+    )
     db.flush()
     return quota
 
@@ -302,6 +318,35 @@ def renew_artifact_reservation(
     reservation.expires_at = effective_now + timedelta(
         seconds=quota.reservation_ttl_seconds
     )
+    db.flush()
+    return reservation
+
+
+def extend_active_artifact_reservation(
+    db: Session,
+    *,
+    reservation_id: int,
+    now: datetime | None = None,
+) -> ArtifactStorageReservation:
+    """Extend an active reservation lease while its upload is still in progress.
+
+    As long as the reservation row is still ``active`` (its bytes remain held
+    by ``quota.reserved_bytes`` and no sweeper has expired or released it),
+    push its ``expires_at`` forward before expiring other stale reservations.
+    """
+
+    quota, reservation = _locked_reservation(db, reservation_id)
+    effective_now = now or datetime.now(UTC)
+    if reservation.status != _ACTIVE_STATUS:
+        _expire_locked(db, quota, now=effective_now)
+        raise ConflictError(
+            f"Artifact reservation cannot be extended from status '{reservation.status}'"
+        )
+    reservation.expires_at = effective_now + timedelta(
+        seconds=quota.reservation_ttl_seconds
+    )
+    db.flush()
+    _expire_locked(db, quota, now=effective_now)
     db.flush()
     return reservation
 

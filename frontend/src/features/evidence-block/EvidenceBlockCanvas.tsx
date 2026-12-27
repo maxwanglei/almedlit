@@ -39,6 +39,7 @@ import type {
   EvidenceBlockTaskSettingsV1,
   EvidenceCandidatePrediction,
   EvidenceCommandSummary,
+  EvidenceMergeRequest,
   InferenceRunSummary,
   PredictionReviewAction,
   EvidenceReviewCoverage,
@@ -76,7 +77,8 @@ interface EvidenceBlockCanvasProps {
   onAnnotationsChanged: (upserted: Annotation[], removedIds?: number[]) => void;
   onRefreshAnnotations: () => Promise<void>;
   onActiveAssignmentChange?: (assignment: TaskAssignment | null) => void;
-  onSaveStatusChange?: (status: "saving" | "saved" | "error") => void;
+  onSaveStatusChange?: (status: "idle" | "saving" | "saved" | "error") => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 interface TargetOption {
@@ -379,6 +381,7 @@ export default function EvidenceBlockCanvas({
   onRefreshAnnotations,
   onActiveAssignmentChange,
   onSaveStatusChange,
+  onDirtyChange,
 }: EvidenceBlockCanvasProps): React.ReactElement {
   const access = useAccess();
   const inferenceEnabled = access.ready && hasEffectiveCapability(access, "inference");
@@ -389,8 +392,16 @@ export default function EvidenceBlockCanvas({
   const [coverage, setCoverage] = useState<EvidenceReviewCoverage | null>(null);
   const [note, setNote] = useState("");
   const [labels, setLabels] = useState<string[]>([]);
+  const [labelsEditedForMerge, setLabelsEditedForMerge] = useState(false);
+  const [noteEditedForMerge, setNoteEditedForMerge] = useState(false);
   const [selectionIntent, setSelectionIntent] = useState<"block" | "review">("block");
   const [checkedBlockIds, setCheckedBlockIds] = useState<number[]>([]);
+  const checkedBlockIdsKey = checkedBlockIds.join(",");
+
+  useEffect(() => {
+    setLabelsEditedForMerge(false);
+    setNoteEditedForMerge(false);
+  }, [checkedBlockIdsKey]);
   const [dragging, setDragging] = useState(false);
   const [inferenceRuns, setInferenceRuns] = useState<InferenceRunSummary[]>([]);
   const [inferenceRunsError, setInferenceRunsError] = useState<string | null>(null);
@@ -413,6 +424,13 @@ export default function EvidenceBlockCanvas({
   const mutationIdRef = useRef(0);
   const setBusyRef = useRef(setBusy);
   setBusyRef.current = setBusy;
+  const onSaveStatusChangeRef = useRef(onSaveStatusChange);
+  onSaveStatusChangeRef.current = onSaveStatusChange;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+  const syncBusy = useCallback((): void => {
+    setBusyRef.current(inFlightMutationRef.current || loadingStructureRef.current);
+  }, []);
   const isBusy = busy || mutating;
 
   const selection = useEvidenceBlockStore((state) => state.selection);
@@ -433,16 +451,22 @@ export default function EvidenceBlockCanvas({
       commandLoadGeneration.current += 1;
       scopeVersionRef.current += 1;
       mutationIdRef.current += 1;
-      if (inFlightMutationRef.current || loadingStructureRef.current) {
-        inFlightMutationRef.current = false;
-        loadingStructureRef.current = false;
-        setBusyRef.current(false);
+      const hadInFlightMutation = inFlightMutationRef.current;
+      const hadActivity = hadInFlightMutation || loadingStructureRef.current;
+      inFlightMutationRef.current = false;
+      loadingStructureRef.current = false;
+      if (hadActivity) {
+        syncBusy();
       }
+      if (hadInFlightMutation) {
+        onSaveStatusChangeRef.current?.("idle");
+      }
+      onDirtyChangeRef.current?.(false);
       setScope(null);
       clearSelection();
       selectAnnotation(null);
     };
-  }, [clearSelection, selectAnnotation, setScope]);
+  }, [clearSelection, selectAnnotation, setScope, syncBusy]);
 
   const documentAssignments = useMemo(
     () =>
@@ -548,16 +572,19 @@ export default function EvidenceBlockCanvas({
     if (inFlightMutationRef.current) {
       inFlightMutationRef.current = false;
       setMutating(false);
-      setBusyRef.current(false);
+      syncBusy();
+      onSaveStatusChangeRef.current?.("idle");
     }
     setNote("");
     setLabels([]);
+    setLabelsEditedForMerge(false);
+    setNoteEditedForMerge(false);
     setCheckedBlockIds([]);
     setSelectedPredictionId(null);
     setSelectionIntent("block");
     setPendingDiscardAction(null);
     setDragging(false);
-  }, [document.id, selectedTargetVersionId, structureVersionId]);
+  }, [document.id, selectedTargetVersionId, structureVersionId, syncBusy]);
 
   const compatibleInferenceRuns = useMemo(
     () =>
@@ -705,7 +732,7 @@ export default function EvidenceBlockCanvas({
     if (selectedTargetVersionId === null || structureVersionId === null) {
       if (loadingStructureRef.current) {
         loadingStructureRef.current = false;
-        setBusy(false);
+        syncBusy();
       }
       setStructure(null);
       setCoverage(null);
@@ -727,7 +754,7 @@ export default function EvidenceBlockCanvas({
       structureVersionId,
     });
     loadingStructureRef.current = true;
-    setBusy(true);
+    syncBusy();
     setError(null);
     Promise.all([
       loadCompleteStructure(document.id, structureVersionId, isCancelled),
@@ -737,14 +764,26 @@ export default function EvidenceBlockCanvas({
         selectedTargetVersionId,
         structureVersionId,
         selectedAssignment?.guideline_version_id,
-      ).catch(() => null),
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        (reason: unknown) => ({ ok: false as const, reason }),
+      ),
     ])
-      .then(([nextStructure, nextCoverage]) => {
+      .then(([nextStructure, coverageResult]) => {
         if (isCancelled() || nextStructure === null) {
           return;
         }
         setStructure(nextStructure);
-        setCoverage(nextCoverage);
+        if (coverageResult.ok) {
+          setCoverage(coverageResult.value);
+        } else {
+          setCoverage(null);
+          setError(
+            coverageResult.reason instanceof Error
+              ? coverageResult.reason.message
+              : "Unable to load review coverage.",
+          );
+        }
       })
       .catch((error: unknown) => {
         if (!isCancelled()) {
@@ -754,7 +793,7 @@ export default function EvidenceBlockCanvas({
       .finally(() => {
         if (!isCancelled()) {
           loadingStructureRef.current = false;
-          setBusy(false);
+          syncBusy();
         }
       });
 
@@ -763,7 +802,7 @@ export default function EvidenceBlockCanvas({
       loadGeneration.current += 1;
       if (loadingStructureRef.current) {
         loadingStructureRef.current = false;
-        setBusy(false);
+        syncBusy();
       }
     };
   }, [
@@ -773,16 +812,20 @@ export default function EvidenceBlockCanvas({
     selectAnnotation,
     selectedAssignment?.guideline_version_id,
     selectedTargetVersionId,
-    setBusy,
     setError,
     setScope,
     structureVersionId,
+    syncBusy,
   ]);
 
   useEffect(() => {
     const stopDragging = (): void => setDragging(false);
     window.addEventListener("pointerup", stopDragging);
-    return () => window.removeEventListener("pointerup", stopDragging);
+    window.addEventListener("pointercancel", stopDragging);
+    return () => {
+      window.removeEventListener("pointerup", stopDragging);
+      window.removeEventListener("pointercancel", stopDragging);
+    };
   }, []);
 
   const targetBlocks = useMemo(
@@ -829,6 +872,10 @@ export default function EvidenceBlockCanvas({
   const editorReadOnly = !assignmentEditable || Boolean(selectedBlock && !selectedBlockEditable);
 
   useEffect(() => {
+    onDirtyChangeRef.current?.(blockEditDirty);
+  }, [blockEditDirty]);
+
+  useEffect(() => {
     if (!blockEditDirty) {
       setPendingDiscardAction(null);
     }
@@ -851,6 +898,8 @@ export default function EvidenceBlockCanvas({
       setSelectedPredictionId(null);
       setNote("");
       setLabels([]);
+      setLabelsEditedForMerge(false);
+      setNoteEditedForMerge(false);
       setPendingDiscardAction(null);
       if (options?.clearChecked) {
         setCheckedBlockIds([]);
@@ -877,6 +926,8 @@ export default function EvidenceBlockCanvas({
       );
       setLabels(block.labels ?? []);
       setNote(block.note ?? "");
+      setLabelsEditedForMerge(false);
+      setNoteEditedForMerge(false);
       setPendingDiscardAction(null);
     },
     [resetSelectionAndEditor, selectAnnotation, setSelection],
@@ -912,13 +963,16 @@ export default function EvidenceBlockCanvas({
     prevTargetBlockIdsRef.current = currentIds;
   }, [resetSelectionAndEditor, selectedAnnotationId, targetBlocks]);
 
-  function guardDirtyBlockSwitch(nextAction: () => void): void {
-    if (!blockEditDirty) {
-      nextAction();
-      return;
-    }
-    setPendingDiscardAction(() => nextAction);
-  }
+  const guardDirtyBlockSwitch = useCallback(
+    (nextAction: () => void): void => {
+      if (!blockEditDirty) {
+        nextAction();
+        return;
+      }
+      setPendingDiscardAction(() => nextAction);
+    },
+    [blockEditDirty],
+  );
   const selectedSentences = useMemo(
     () =>
       selection
@@ -970,24 +1024,26 @@ export default function EvidenceBlockCanvas({
 
       inFlightMutationRef.current = true;
       setMutating(true);
-      setBusy(true);
-      onSaveStatusChange?.("saving");
+      syncBusy();
+      onSaveStatusChangeRef.current?.("saving");
       setError(null);
       try {
         await operation(isCurrent);
         if (!isCurrent()) return;
         await refreshCommands();
         if (!isCurrent()) return;
-        onSaveStatusChange?.("saved");
+        onSaveStatusChangeRef.current?.("saved");
       } catch (error) {
         if (!isCurrent()) return;
-        onSaveStatusChange?.("error");
+        onSaveStatusChangeRef.current?.("error");
         setError(error instanceof Error ? error.message : "Evidence block operation failed.");
       } finally {
-        if (mountedRef.current && mutationIdRef.current === myMutationId) {
+        if (mutationIdRef.current === myMutationId) {
           inFlightMutationRef.current = false;
-          setMutating(false);
-          setBusy(false);
+          if (mountedRef.current) {
+            setMutating(false);
+          }
+          syncBusy();
         }
       }
     },
@@ -996,12 +1052,11 @@ export default function EvidenceBlockCanvas({
       assignmentEditable,
       busy,
       mutating,
-      onSaveStatusChange,
       refreshCommands,
       selectedTargetVersionId,
-      setBusy,
       setError,
       structureVersionId,
+      syncBusy,
     ],
   );
 
@@ -1015,30 +1070,42 @@ export default function EvidenceBlockCanvas({
   );
 
   const executeHistoryCommand = useCallback(
-    async (action: "undo" | "redo"): Promise<void> => {
+    (action: "undo" | "redo"): void => {
       const command = action === "undo" ? commandToUndo : commandToRedo;
       if (isBusy || commandLoading || !assignmentEditable || !command || selectedTargetVersionId === null || structureVersionId === null) {
         return;
       }
-      await mutate(async (isCurrent) => {
-        if (action === "undo") {
-          await undoEvidenceCommand(command.command_group_key);
-        } else {
-          await redoEvidenceCommand(command.command_group_key);
-        }
-        if (!isCurrent()) return;
-        await onRefreshAnnotations();
-        if (!isCurrent()) return;
-        const nextCoverage = await getEvidenceReviewCoverage(
-          projectId,
-          document.id,
-          selectedTargetVersionId,
-          structureVersionId,
-          selectedAssignment?.guideline_version_id,
-        ).catch(() => null);
-        if (!isCurrent()) return;
-        setCoverage(nextCoverage);
-        resetSelectionAndEditor({ clearChecked: true });
+      guardDirtyBlockSwitch(() => {
+        void mutate(async (isCurrent) => {
+          if (action === "undo") {
+            await undoEvidenceCommand(command.command_group_key);
+          } else {
+            await redoEvidenceCommand(command.command_group_key);
+          }
+          if (!isCurrent()) return;
+          await onRefreshAnnotations();
+          if (!isCurrent()) return;
+          try {
+            const nextCoverage = await getEvidenceReviewCoverage(
+              projectId,
+              document.id,
+              selectedTargetVersionId,
+              structureVersionId,
+              selectedAssignment?.guideline_version_id,
+            );
+            if (!isCurrent()) return;
+            setCoverage(nextCoverage);
+          } catch (caught: unknown) {
+            if (!isCurrent()) return;
+            setCoverage(null);
+            setError(
+              caught instanceof Error
+                ? caught.message
+                : "Unable to load review coverage.",
+            );
+          }
+          resetSelectionAndEditor({ clearChecked: true });
+        });
       });
     },
     [
@@ -1047,6 +1114,7 @@ export default function EvidenceBlockCanvas({
       commandToRedo,
       commandToUndo,
       document.id,
+      guardDirtyBlockSwitch,
       isBusy,
       mutate,
       onRefreshAnnotations,
@@ -1054,6 +1122,7 @@ export default function EvidenceBlockCanvas({
       resetSelectionAndEditor,
       selectedAssignment?.guideline_version_id,
       selectedTargetVersionId,
+      setError,
       structureVersionId,
     ],
   );
@@ -1065,10 +1134,6 @@ export default function EvidenceBlockCanvas({
         commandLoading ||
         window.document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]')
       ) return;
-      if (eventShortcut(event) === settings.keyboard_shortcuts.cancel) {
-        cancelEditState();
-        return;
-      }
       const target = event.target as HTMLElement | null;
       if (
         target instanceof HTMLInputElement ||
@@ -1078,6 +1143,10 @@ export default function EvidenceBlockCanvas({
       ) {
         return;
       }
+      if (eventShortcut(event) === settings.keyboard_shortcuts.cancel) {
+        guardDirtyBlockSwitch(() => cancelEditState());
+        return;
+      }
       const undoShortcut =
         (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z" && !event.shiftKey;
       const redoShortcut =
@@ -1085,12 +1154,12 @@ export default function EvidenceBlockCanvas({
         ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y");
       if (undoShortcut || redoShortcut) {
         event.preventDefault();
-        void executeHistoryCommand(redoShortcut ? "redo" : "undo");
+        executeHistoryCommand(redoShortcut ? "redo" : "undo");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cancelEditState, commandLoading, executeHistoryCommand, isBusy, settings.keyboard_shortcuts.cancel]);
+  }, [cancelEditState, commandLoading, executeHistoryCommand, guardDirtyBlockSwitch, isBusy, settings.keyboard_shortcuts.cancel]);
 
   function adjustSelection(
     action: "expand-start" | "expand-end" | "contract-start" | "contract-end",
@@ -1255,15 +1324,30 @@ export default function EvidenceBlockCanvas({
       setError("Choose at least two adjacent evidence blocks to merge.");
       return;
     }
+    const firstLabels = selected[0].evidence_block?.labels ?? [];
+    const firstNote = (selected[0].evidence_block?.note ?? "").trim();
+    const labelsDiffer = selected
+      .slice(1)
+      .some((block) => !sameLabelSet(firstLabels, block.evidence_block?.labels ?? []));
+    const notesDiffer = selected
+      .slice(1)
+      .some((block) => (block.evidence_block?.note ?? "").trim() !== firstNote);
+    if ((labelsDiffer && !labelsEditedForMerge) || (notesDiffer && !noteEditedForMerge)) {
+      setError(
+        "These blocks have different labels or notes. Set the ones to keep, then merge again.",
+      );
+      return;
+    }
+    const payload: EvidenceMergeRequest = {
+      annotation_ids: selected.map((block) => block.id),
+      expected_revisions: Object.fromEntries(
+        selected.map((block) => [block.id, block.evidence_block?.revision ?? 1]),
+      ),
+      ...(labelsEditedForMerge ? { labels } : {}),
+      ...(noteEditedForMerge ? { note: note.trim() || null } : {}),
+    };
     await mutate(async (isCurrent) => {
-      const merged = await mergeEvidenceBlocks({
-        annotation_ids: selected.map((block) => block.id),
-        expected_revisions: Object.fromEntries(
-          selected.map((block) => [block.id, block.evidence_block?.revision ?? 1]),
-        ),
-        labels,
-        note: note.trim() || null,
-      });
+      const merged = await mergeEvidenceBlocks(payload);
       if (!isCurrent()) return;
       onAnnotationsChanged([merged], selected.map((block) => block.id));
       setCheckedBlockIds([]);
@@ -1356,6 +1440,9 @@ export default function EvidenceBlockCanvas({
   }
 
   function chooseSentence(event: React.PointerEvent, sentence: DocumentStructureSentence): void {
+    if (event.button !== 0) {
+      return;
+    }
     event.preventDefault();
     if (event.shiftKey && selection) {
       setSelection(
@@ -1372,9 +1459,9 @@ export default function EvidenceBlockCanvas({
 
   function choosePrediction(prediction: EvidenceCandidatePrediction): void {
     guardDirtyBlockSwitch(() => {
+      resetSelectionAndEditor();
       setSelectionIntent("block");
       setSelectedPredictionId(prediction.id);
-      selectAnnotation(null);
       setSelection(
         prediction.start_sentence_id,
         prediction.end_sentence_id,
@@ -1392,6 +1479,8 @@ export default function EvidenceBlockCanvas({
         selectAnnotation(null);
         setLabels([]);
         setNote("");
+        setLabelsEditedForMerge(false);
+        setNoteEditedForMerge(false);
       }
     };
     if (intent === "review") {
@@ -1407,14 +1496,6 @@ export default function EvidenceBlockCanvas({
     ) {
       return;
     }
-    const shortcut = eventShortcut(event);
-    const shortcuts = settings.keyboard_shortcuts;
-    if (shortcut === shortcuts.cancel) {
-      event.preventDefault();
-      event.stopPropagation();
-      cancelEditState();
-      return;
-    }
     const target = event.target as HTMLElement;
     if (
       target instanceof HTMLInputElement ||
@@ -1423,6 +1504,14 @@ export default function EvidenceBlockCanvas({
       target.isContentEditable ||
       isBusy
     ) {
+      return;
+    }
+    const shortcut = eventShortcut(event);
+    const shortcuts = settings.keyboard_shortcuts;
+    if (shortcut === shortcuts.cancel) {
+      event.preventDefault();
+      event.stopPropagation();
+      guardDirtyBlockSwitch(() => cancelEditState());
       return;
     }
     const action = Object.entries(shortcuts).find(([, value]) => value === shortcut)?.[0];
@@ -1717,7 +1806,10 @@ export default function EvidenceBlockCanvas({
           <span>Note</span>
           <NativeInput
             value={note}
-            onChange={(event) => setNote(event.target.value)}
+            onChange={(event) => {
+              setNote(event.target.value);
+              setNoteEditedForMerge(true);
+            }}
             disabled={editorReadOnly}
           />
         </label>
@@ -1732,13 +1824,14 @@ export default function EvidenceBlockCanvas({
                   type="button"
                   aria-pressed={active}
                   title={label.description ?? undefined}
-                  onClick={() =>
+                  onClick={() => {
                     setLabels((current) =>
                       active
                         ? current.filter((item) => item !== label.name)
                         : [...current, label.name],
-                    )
-                  }
+                    );
+                    setLabelsEditedForMerge(true);
+                  }}
                 >
                   <i style={{ backgroundColor: safeLabelColor(label.color) }} />
                   {label.name}
@@ -1895,13 +1988,15 @@ export default function EvidenceBlockCanvas({
                     disabled={
                       !assignmentEditable || Boolean(block.locked || annotation.status === "gold")
                     }
-                    onChange={(event) =>
+                    onChange={(event) => {
                       setCheckedBlockIds((current) =>
                         event.target.checked
                           ? [...current, annotation.id]
                           : current.filter((id) => id !== annotation.id),
-                      )
-                    }
+                      );
+                      setLabelsEditedForMerge(false);
+                      setNoteEditedForMerge(false);
+                    }}
                   />
                   merge
                 </label>
@@ -1919,6 +2014,8 @@ export default function EvidenceBlockCanvas({
                       );
                       setLabels(block.labels);
                       setNote(block.note ?? "");
+                      setLabelsEditedForMerge(false);
+                      setNoteEditedForMerge(false);
                     };
                     if (annotation.id === selectedAnnotationId) {
                       selectBlock();

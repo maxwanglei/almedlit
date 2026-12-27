@@ -199,6 +199,33 @@ def approve_guideline_atom(
         raise NotFoundError(str(exc)) from exc
 
 
+@router.post("/guideline-atoms/{atom_id}/reject", response_model=GuidelineAtomRead)
+def reject_guideline_atom(
+    atom_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    atom = get_member_accessible_project_resource(
+        db,
+        current_user,
+        GuidelineAtom,
+        atom_id,
+        detail="GuidelineAtom not found",
+    )
+    _lock_project_access_and_capability(db, current_user, atom.project_id)
+    get_project_scoped_resource(
+        db,
+        GuidelineAtom,
+        atom_id,
+        project_id=atom.project_id,
+        detail="GuidelineAtom not found",
+    )
+    try:
+        return service.reject_guideline_atom(db, atom_id)
+    except ValueError as exc:
+        raise NotFoundError(str(exc)) from exc
+
+
 @router.post("/training-actions", response_model=TrainingActionRead)
 def create_training_action(
     payload: TrainingActionCreate,

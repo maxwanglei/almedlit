@@ -11,6 +11,7 @@ import {
   getAcquisitionDescriptors,
   listSelectionRuns,
   materializeSelectionRun,
+  transitionRound,
 } from "./api";
 import {
   formatCount,
@@ -23,6 +24,7 @@ import {
 } from "./components";
 import type {
   AcquisitionDescriptors,
+  AnnotationRound,
   AssistancePolicy,
   CertificateEvaluation,
   OperatingModeDescriptor,
@@ -138,6 +140,7 @@ export default function LearningScreen({
 }: LearningScreenProps): React.ReactElement {
   const [descriptors, setDescriptors] = useState<AcquisitionDescriptors | null>(null);
   const [selectionRuns, setSelectionRuns] = useState<SelectionRun[]>([]);
+  const [selectionRunsAvailable, setSelectionRunsAvailable] = useState(false);
   const [loadingDescriptors, setLoadingDescriptors] = useState(true);
   const [descriptorError, setDescriptorError] = useState<string | null>(null);
 
@@ -164,6 +167,7 @@ export default function LearningScreen({
   const [materializedResult, setMaterializedResult] = useState<{
     run: SelectionRun;
     selectionSet: SelectionSet;
+    assistancePolicy: AssistancePolicy;
   } | null>(null);
   const [openingRound, setOpeningRound] = useState(false);
 
@@ -189,8 +193,23 @@ export default function LearningScreen({
   projectRef.current = projectId;
   const userRef = useRef(currentUserId);
   userRef.current = currentUserId;
+  const canManageRoundsRef = useRef(canManageRounds);
+  canManageRoundsRef.current = canManageRounds;
+  const prevSelectionRunsContextRef = useRef({
+    projectId,
+    currentUserId,
+    canManageRounds,
+  });
   const contextGenerationRef = useRef(0);
   const requestIdRef = useRef(0);
+  const runsRequestIdRef = useRef(0);
+  const certRequestIdRef = useRef(0);
+  const localMaterializedRunsRef = useRef<Map<number, SelectionRun>>(new Map());
+  const createdRoundsBySelectionSetRef = useRef<
+    Map<number, Pick<AnnotationRound, "id" | "status">>
+  >(new Map());
+  const roundRequestKeysRef = useRef<Map<number, string>>(new Map());
+  const roundAttemptSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -198,6 +217,8 @@ export default function LearningScreen({
       mountedRef.current = false;
       contextGenerationRef.current += 1;
       requestIdRef.current += 1;
+      runsRequestIdRef.current += 1;
+      certRequestIdRef.current += 1;
     };
   }, []);
 
@@ -245,6 +266,10 @@ export default function LearningScreen({
     () => data.splitMaps.filter((item) => item.project_id === projectId),
     [data.splitMaps, projectId],
   );
+  const projectFeedbackRuns = useMemo(
+    () => data.feedbackRuns.filter((item) => item.project_id === projectId),
+    [data.feedbackRuns, projectId],
+  );
   const projectFeedbackSets = useMemo(
     () => data.feedbackSets.filter((item) => item.project_id === projectId),
     [data.feedbackSets, projectId],
@@ -263,19 +288,81 @@ export default function LearningScreen({
     [projectRounds],
   );
 
+  const mergeSelectionRuns = useCallback(
+    (expectedProjectId: number, serverRuns: SelectionRun[]): SelectionRun[] => {
+      const scopedServerRuns = serverRuns.filter(
+        (run) => run.project_id === expectedProjectId,
+      );
+      const serverIds = new Set(scopedServerRuns.map((run) => run.id));
+      const localExtras: SelectionRun[] = [];
+      for (const localRun of localMaterializedRunsRef.current.values()) {
+        if (localRun.project_id === expectedProjectId && !serverIds.has(localRun.id)) {
+          localExtras.push(localRun);
+        }
+      }
+      return [...localExtras, ...scopedServerRuns];
+    },
+    [],
+  );
+
+  const refreshSelectionRuns = useCallback(
+    async (
+      expectedProjectId: number,
+      expectedUserId: number | null,
+      expectedGen: number,
+    ): Promise<void> => {
+      if (!canManageRoundsRef.current) {
+        runsRequestIdRef.current += 1;
+        if (isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) {
+          setSelectionRuns([]);
+          setSelectionRunsAvailable(false);
+        }
+        return;
+      }
+      const runsReqId = ++runsRequestIdRef.current;
+      try {
+        const loadedRuns = await listSelectionRuns(expectedProjectId);
+        if (
+          runsReqId !== runsRequestIdRef.current ||
+          !isCurrentContext(expectedProjectId, expectedUserId, expectedGen) ||
+          !canManageRoundsRef.current
+        ) {
+          return;
+        }
+        setSelectionRuns(mergeSelectionRuns(expectedProjectId, loadedRuns));
+        setSelectionRunsAvailable(true);
+      } catch {
+        if (
+          runsReqId !== runsRequestIdRef.current ||
+          !isCurrentContext(expectedProjectId, expectedUserId, expectedGen)
+        ) {
+          return;
+        }
+        setSelectionRuns([]);
+        setSelectionRunsAvailable(false);
+      }
+    },
+    [isCurrentContext, mergeSelectionRuns],
+  );
+
   const loadDescriptorsAndRuns = useCallback(async (): Promise<void> => {
     const expectedProjectId = projectId;
     const expectedUserId = currentUserId;
     const expectedGen = contextGenerationRef.current;
     const reqId = ++requestIdRef.current;
+    const runsReqId = ++runsRequestIdRef.current;
+    const shouldFetchRuns = canManageRoundsRef.current;
     setLoadingDescriptors(true);
     setDescriptorError(null);
     try {
-      const [loadedDescriptors, loadedRuns] = await Promise.all([
+      const [loadedDescriptors, runsOutcome] = await Promise.all([
         getAcquisitionDescriptors(),
-        canManageRounds
-          ? listSelectionRuns(expectedProjectId).catch(() => [] as SelectionRun[])
-          : Promise.resolve([] as SelectionRun[]),
+        shouldFetchRuns
+          ? listSelectionRuns(expectedProjectId).then(
+              (runs) => ({ available: true as const, runs }),
+              () => ({ available: false as const, runs: [] as SelectionRun[] }),
+            )
+          : Promise.resolve({ available: false as const, runs: [] as SelectionRun[] }),
       ]);
       if (
         reqId !== requestIdRef.current ||
@@ -284,7 +371,15 @@ export default function LearningScreen({
         return;
       }
       setDescriptors(loadedDescriptors);
-      setSelectionRuns(loadedRuns);
+      if (runsReqId === runsRequestIdRef.current) {
+        if (runsOutcome.available && canManageRoundsRef.current) {
+          setSelectionRuns(mergeSelectionRuns(expectedProjectId, runsOutcome.runs));
+          setSelectionRunsAvailable(true);
+        } else {
+          setSelectionRuns([]);
+          setSelectionRunsAvailable(false);
+        }
+      }
       const firstMode = loadedDescriptors.operating_modes[0];
       if (firstMode) {
         const defaultMode =
@@ -325,10 +420,54 @@ export default function LearningScreen({
         setLoadingDescriptors(false);
       }
     }
-  }, [canManageRounds, currentUserId, isCurrentContext, projectId]);
+  }, [currentUserId, isCurrentContext, mergeSelectionRuns, projectId]);
 
   useEffect(() => {
+    const prev = prevSelectionRunsContextRef.current;
+    prevSelectionRunsContextRef.current = { projectId, currentUserId, canManageRounds };
+    if (prev.projectId !== projectId || prev.currentUserId !== currentUserId) {
+      return;
+    }
+    if (!prev.canManageRounds && canManageRounds) {
+      void refreshSelectionRuns(projectId, currentUserId, contextGenerationRef.current);
+    } else if (prev.canManageRounds && !canManageRounds) {
+      runsRequestIdRef.current += 1;
+      setSelectionRuns([]);
+      setSelectionRunsAvailable(false);
+    }
+  }, [canManageRounds, currentUserId, projectId, refreshSelectionRuns]);
+
+  const prevRoundsCountRef = useRef({
+    projectId,
+    currentUserId,
+    count: projectRounds.length,
+  });
+
+  useEffect(() => {
+    const prev = prevRoundsCountRef.current;
+    prevRoundsCountRef.current = {
+      projectId,
+      currentUserId,
+      count: projectRounds.length,
+    };
+    if (
+      prev.projectId === projectId &&
+      prev.currentUserId === currentUserId &&
+      prev.count !== projectRounds.length &&
+      canManageRounds
+    ) {
+      void refreshSelectionRuns(projectId, currentUserId, contextGenerationRef.current);
+    }
+  }, [canManageRounds, currentUserId, projectId, projectRounds.length, refreshSelectionRuns]);
+
+  useEffect(() => {
+    localMaterializedRunsRef.current.clear();
+    createdRoundsBySelectionSetRef.current.clear();
+    roundRequestKeysRef.current.clear();
+    runsRequestIdRef.current += 1;
+    certRequestIdRef.current += 1;
     setSelectionRuns([]);
+    setSelectionRunsAvailable(false);
     setDatasetVersionId(0);
     setTaskVersionId(0);
     setSplitMapId(null);
@@ -352,8 +491,28 @@ export default function LearningScreen({
     return () => {
       contextGenerationRef.current += 1;
       requestIdRef.current += 1;
+      runsRequestIdRef.current += 1;
+      certRequestIdRef.current += 1;
     };
   }, [loadDescriptorsAndRuns]);
+
+  useEffect(() => {
+    certRequestIdRef.current += 1;
+    setCertificateResult(null);
+    setCertError(null);
+    setEvaluatingCert(false);
+  }, [
+    certRoundId,
+    certSplitMapId,
+    certEstimator,
+    certUnitMode,
+    targetErrorCeiling,
+    maxExpertHours,
+    maxRepeatErrorRate,
+    flipPlateauThreshold,
+    priorFeedbackSetId,
+    currentFeedbackSetId,
+  ]);
 
   useEffect(() => {
     if (
@@ -396,15 +555,45 @@ export default function LearningScreen({
     }
   }, [matchingSplitMaps, splitMapId]);
 
-  const matchingFeedbackSets = useMemo(
-    () =>
-      projectFeedbackSets.filter(
-        (item) =>
-          (!datasetVersionId || item.dataset_version_id === datasetVersionId) &&
-          (!taskVersionId || item.task_version_id === taskVersionId),
-      ),
-    [datasetVersionId, projectFeedbackSets, taskVersionId],
-  );
+  const matchingFeedbackSets = useMemo(() => {
+    const runById = new Map(projectFeedbackRuns.map((run) => [run.id, run]));
+    const cycleById = new Map(projectCycles.map((cycle) => [cycle.id, cycle]));
+    return projectFeedbackSets.filter((item) => {
+      if (datasetVersionId && item.dataset_version_id !== datasetVersionId) return false;
+      if (taskVersionId && item.task_version_id !== taskVersionId) return false;
+      if (item.candidate_count <= 0) return false;
+      const run = runById.get(item.feedback_run_id);
+      if (
+        !run ||
+        run.status !== "completed" ||
+        run.output_feedback_set_version_id !== item.id ||
+        run.dataset_version_id !== item.dataset_version_id ||
+        run.task_version_id !== item.task_version_id
+      ) {
+        return false;
+      }
+      if (run.cycle_id !== null) {
+        const cycle = cycleById.get(run.cycle_id);
+        if (
+          !cycle ||
+          cycle.status === "cancelled" ||
+          cycle.source_dataset_version_id !== item.dataset_version_id ||
+          cycle.task_version_id !== item.task_version_id ||
+          (cycle.operating_mode && cycle.operating_mode !== operatingMode)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [
+    datasetVersionId,
+    operatingMode,
+    projectCycles,
+    projectFeedbackRuns,
+    projectFeedbackSets,
+    taskVersionId,
+  ]);
 
   useEffect(() => {
     if (
@@ -430,18 +619,33 @@ export default function LearningScreen({
     }
   }, [currentFeedbackSetId, priorFeedbackSetId, projectFeedbackSets]);
 
+  const selectedCertRound = useMemo(
+    () => closedProjectRounds.find((round) => round.id === certRoundId) ?? null,
+    [certRoundId, closedProjectRounds],
+  );
+
+  const certSplitMaps = useMemo(
+    () =>
+      selectedCertRound
+        ? projectSplitMaps.filter(
+            (item) => item.dataset_version_id === selectedCertRound.dataset_version_id,
+          )
+        : [],
+    [projectSplitMaps, selectedCertRound],
+  );
+
   useEffect(() => {
     if (
       certSplitMapId !== null &&
-      !projectSplitMaps.some((item) => item.id === certSplitMapId)
+      !certSplitMaps.some((item) => item.id === certSplitMapId)
     ) {
-      setCertSplitMapId(null);
+      setCertSplitMapId(certSplitMaps[0]?.id ?? null);
       return;
     }
-    if (!certSplitMapTouched && certSplitMapId === null && projectSplitMaps.length > 0) {
-      setCertSplitMapId(projectSplitMaps[0].id);
+    if (!certSplitMapTouched && certSplitMapId === null && certSplitMaps.length > 0) {
+      setCertSplitMapId(certSplitMaps[0].id);
     }
-  }, [certSplitMapId, certSplitMapTouched, projectSplitMaps]);
+  }, [certSplitMapId, certSplitMapTouched, certSplitMaps]);
 
   useEffect(() => {
     if (certRoundId !== null && !closedProjectRounds.some((round) => round.id === certRoundId)) {
@@ -672,14 +876,25 @@ export default function LearningScreen({
     const expectedProjectId = projectId;
     const expectedUserId = currentUserId;
     const expectedGen = contextGenerationRef.current;
+    const capturedAssistancePolicy: AssistancePolicy = selectedMode?.lock_assistance_policy
+      ? selectedMode.default_assistance_policy
+      : assistancePolicy;
+    const selectedFeedbackSet =
+      feedbackSetVersionId !== null
+        ? matchingFeedbackSets.find((item) => item.id === feedbackSetVersionId)
+        : undefined;
+    const selectedFeedbackRun = selectedFeedbackSet
+      ? projectFeedbackRuns.find((run) => run.id === selectedFeedbackSet.feedback_run_id)
+      : undefined;
     setLaunchingSelection(true);
     try {
       const createdRun = await createSelectionRun({
         project_id: expectedProjectId,
         dataset_version_id: datasetVersionId,
         task_version_id: taskVersionId,
+        cycle_id: selectedFeedbackRun?.cycle_id ?? undefined,
         split_map_id: splitMapId,
-        feedback_set_version_id: feedbackSetVersionId,
+        feedback_set_version_id: selectedFeedbackSet?.id ?? null,
         operating_mode: operatingMode,
         strategy: selectedUtility.key,
         parameters,
@@ -691,12 +906,28 @@ export default function LearningScreen({
         createdRun.id,
       );
       if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
-      setMaterializedResult({ run: createdRun, selectionSet: materialized });
-      setSelectionRuns((prev) => [
-        { ...createdRun, status: "completed" },
-        ...prev.filter((item) => item.id !== createdRun.id),
-      ]);
+      const completedRun: SelectionRun = { ...createdRun, status: "completed" };
+      localMaterializedRunsRef.current.set(completedRun.id, completedRun);
+      setMaterializedResult({
+        run: createdRun,
+        selectionSet: materialized,
+        assistancePolicy: capturedAssistancePolicy,
+      });
+      if (canManageRoundsRef.current) {
+        setSelectionRuns((prev) =>
+          mergeSelectionRuns(expectedProjectId, [
+            completedRun,
+            ...prev.filter((item) => item.id !== completedRun.id),
+          ]),
+        );
+      }
       await onRefresh();
+      if (
+        isCurrentContext(expectedProjectId, expectedUserId, expectedGen) &&
+        canManageRoundsRef.current
+      ) {
+        void refreshSelectionRuns(expectedProjectId, expectedUserId, expectedGen);
+      }
     } catch (caught) {
       if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
       setSelectionError(
@@ -719,27 +950,83 @@ export default function LearningScreen({
     setOpeningRound(true);
     setSelectionError(null);
     try {
-      const { run, selectionSet } = materializedResult;
-      const modePolicy = selectedMode?.lock_assistance_policy
-        ? selectedMode.default_assistance_policy
-        : assistancePolicy;
+      const { run, selectionSet, assistancePolicy: capturedPolicy } = materializedResult;
+      const runMode = descriptors?.operating_modes.find(
+        (mode) => mode.key === run.operating_mode,
+      );
+      const modePolicy = runMode?.lock_assistance_policy
+        ? runMode.default_assistance_policy
+        : capturedPolicy;
       const effectivePolicy: AssistancePolicy =
         run.feedback_set_version_id == null ? "blind" : modePolicy;
-      const createdRound = await createRoundFromSelectionSet(expectedProjectId, {
-        name: `${formatStatus(run.operating_mode ?? operatingMode)} — ${formatStatus(run.strategy)} v${selectionSet.version_number}`,
-        datasetVersionId: run.dataset_version_id,
-        taskVersionId: run.task_version_id,
-        selectionSetVersionId: selectionSet.id,
-        cycleId: run.cycle_id ?? null,
-        feedbackSetVersionId: run.feedback_set_version_id ?? null,
-        assistancePolicy: effectivePolicy,
-        annotatorUserIds: [],
-        openToAllAnnotators: true,
-      });
-      if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
+
+      const findReusableRound = (): Pick<AnnotationRound, "id" | "status"> | null => {
+        const remembered = createdRoundsBySelectionSetRef.current.get(selectionSet.id);
+        if (remembered) {
+          const serverMatch = projectRounds.find((item) => item.id === remembered.id);
+          if (serverMatch) {
+            if (serverMatch.status !== "cancelled") {
+              return serverMatch;
+            }
+            createdRoundsBySelectionSetRef.current.delete(selectionSet.id);
+            roundRequestKeysRef.current.delete(selectionSet.id);
+          } else if (remembered.status !== "cancelled") {
+            return remembered;
+          }
+        }
+        const serverMatches = projectRounds.filter(
+          (item) =>
+            item.selection_set_version_id === selectionSet.id &&
+            item.status !== "cancelled",
+        );
+        if (serverMatches.length === 0) return null;
+        return (
+          serverMatches.find((item) => item.status === "open") ??
+          serverMatches.find((item) => item.status === "draft") ??
+          serverMatches[serverMatches.length - 1]
+        );
+      };
+
+      let targetRound = findReusableRound();
+      if (targetRound) {
+        if (targetRound.status === "draft") {
+          targetRound = await transitionRound(expectedProjectId, targetRound.id, "open");
+          if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
+          createdRoundsBySelectionSetRef.current.set(selectionSet.id, targetRound);
+        }
+      } else {
+        let requestKey = roundRequestKeysRef.current.get(selectionSet.id);
+        if (!requestKey) {
+          const attemptSuffix =
+            roundAttemptSeqRef.current === 0 ? "" : `-${roundAttemptSeqRef.current}`;
+          roundAttemptSeqRef.current += 1;
+          requestKey = `selection-set-${expectedProjectId}-${selectionSet.id}${attemptSuffix}`;
+          roundRequestKeysRef.current.set(selectionSet.id, requestKey);
+        }
+        targetRound = await createRoundFromSelectionSet(expectedProjectId, {
+          name: `${formatStatus(run.operating_mode ?? operatingMode)} — ${formatStatus(run.strategy)} v${selectionSet.version_number}`,
+          datasetVersionId: run.dataset_version_id,
+          taskVersionId: run.task_version_id,
+          selectionSetVersionId: selectionSet.id,
+          cycleId: run.cycle_id ?? null,
+          feedbackSetVersionId: run.feedback_set_version_id ?? null,
+          assistancePolicy: effectivePolicy,
+          annotatorUserIds: [],
+          openToAllAnnotators: true,
+          requestKey,
+          onCreated: (created) => {
+            if (isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) {
+              createdRoundsBySelectionSetRef.current.set(selectionSet.id, created);
+            }
+          },
+        });
+        if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
+        createdRoundsBySelectionSetRef.current.set(selectionSet.id, targetRound);
+      }
+
       await onRefresh();
       if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
-      onOpenRound(createdRound.id);
+      onOpenRound(targetRound.id);
     } catch (caught) {
       if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
       setSelectionError(
@@ -761,6 +1048,7 @@ export default function LearningScreen({
         ? certRoundId
         : null;
     if (effectiveRoundId === null) {
+      setCertificateResult(null);
       setCertError("Select a closed annotation round to evaluate certificates.");
       return;
     }
@@ -773,7 +1061,7 @@ export default function LearningScreen({
       currentFeedbackSetId !== null && validFeedbackIds.has(currentFeedbackSetId)
         ? currentFeedbackSetId
         : null;
-    const validSplitIds = new Set(projectSplitMaps.map((sm) => sm.id));
+    const validSplitIds = new Set(certSplitMaps.map((sm) => sm.id));
     const effectiveSplitMapId =
       certSplitMapId !== null && validSplitIds.has(certSplitMapId)
         ? certSplitMapId
@@ -782,6 +1070,7 @@ export default function LearningScreen({
     const expectedProjectId = projectId;
     const expectedUserId = currentUserId;
     const expectedGen = contextGenerationRef.current;
+    const certReqId = ++certRequestIdRef.current;
     setCertError(null);
     setEvaluatingCert(true);
     try {
@@ -804,17 +1093,31 @@ export default function LearningScreen({
           ? Number(flipPlateauThreshold)
           : null,
       });
-      if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
+      if (
+        certReqId !== certRequestIdRef.current ||
+        !isCurrentContext(expectedProjectId, expectedUserId, expectedGen)
+      ) {
+        return;
+      }
       setCertificateResult(result);
     } catch (caught) {
-      if (!isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) return;
+      if (
+        certReqId !== certRequestIdRef.current ||
+        !isCurrentContext(expectedProjectId, expectedUserId, expectedGen)
+      ) {
+        return;
+      }
+      setCertificateResult(null);
       setCertError(
         caught instanceof Error
           ? caught.message
           : "Certificate evaluation could not be completed.",
       );
     } finally {
-      if (isCurrentContext(expectedProjectId, expectedUserId, expectedGen)) {
+      if (
+        certReqId === certRequestIdRef.current &&
+        isCurrentContext(expectedProjectId, expectedUserId, expectedGen)
+      ) {
         setEvaluatingCert(false);
       }
     }
@@ -1343,7 +1646,7 @@ export default function LearningScreen({
             },
             {
               label: "Selection runs",
-              value: selectionRuns.length,
+              value: selectionRunsAvailable ? selectionRuns.length : "—",
               detail: formatCount(
                 projectRounds.filter((r) => r.selection_set_version_id !== null).length,
                 "protocol round",
@@ -1451,7 +1754,7 @@ export default function LearningScreen({
                   }}
                 >
                   <option value="">No split map filter</option>
-                  {projectSplitMaps.map((sm) => (
+                  {certSplitMaps.map((sm) => (
                     <option key={sm.id} value={sm.id}>
                       {sm.name} ({sm.strategy})
                     </option>

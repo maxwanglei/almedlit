@@ -40,15 +40,31 @@ describe("ModuleSwitcher", () => {
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
-  it("is hidden when no module is available", () => {
-    const { container } = render(
+  it("hides desktop navigation while keeping mobile navigation available when no module is available", () => {
+    const desktop = render(
       <ModuleSwitcher
+        presentation="desktop"
         modules={[]}
         currentModuleId={null}
         onNavigate={vi.fn()}
       />,
     );
-    expect(container.innerHTML).toBe("");
+    expect(desktop.container.innerHTML).toBe("");
+    desktop.unmount();
+
+    render(
+      <ModuleSwitcher
+        presentation="responsive"
+        modules={[]}
+        currentModuleId={null}
+        onNavigate={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("navigation", { name: "Primary" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Open navigation menu" }),
+    ).toBeTruthy();
   });
 
   it("releases the mobile drawer before opening workspace management", async () => {
@@ -108,9 +124,9 @@ describe("ModuleSwitcher", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
-  it("cleans up scroll lock, key listeners, and animation frame when modules disappear or switching to desktop", () => {
+  it("cleans up scroll lock, key listeners, and animation frame when switching to desktop or unmounting", () => {
     const cancelSpy = vi.spyOn(window, "cancelAnimationFrame");
-    const { rerender } = render(
+    const { rerender, unmount } = render(
       <ModuleSwitcher
         presentation="mobile"
         modules={modules}
@@ -152,21 +168,119 @@ describe("ModuleSwitcher", () => {
         modules={[]}
         currentModuleId={null}
         onNavigate={vi.fn()}
+        onLogout={vi.fn()}
       />,
     );
+    expect(screen.getByRole("dialog", { name: "Navigation" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Go to" })).toBeNull();
+    expect(document.body.style.overflow).toBe("hidden");
+
+    unmount();
     expect(document.body.style.overflow).toBe("");
     expect(cancelSpy).toHaveBeenCalled();
-
-    rerender(
-      <ModuleSwitcher
-        presentation="mobile"
-        modules={modules}
-        currentModuleId="my-work"
-        onNavigate={vi.fn()}
-      />,
-    );
-    expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull();
     cancelSpy.mockRestore();
+  });
+
+  it("supports mobile drawer focus management, Escape, Tab trap, workspace controls, and sign out with zero modules", async () => {
+    const onNavigate = vi.fn();
+    const onManage = vi.fn();
+    const onLogout = vi.fn();
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback: FrameRequestCallback) => {
+        callback(0);
+        return 1;
+      });
+
+    try {
+      render(
+        <>
+          <button type="button">Outside trigger</button>
+          <ModuleSwitcher
+            presentation="mobile"
+            modules={[]}
+            currentModuleId={null}
+            workspaceSwitcher={(
+              <button type="button" onClick={onManage}>
+                Add workspace
+              </button>
+            )}
+            workspaceSettings={{
+              id: "workspace-settings",
+              label: "Workspace Settings",
+              path: "/workspace-settings",
+            }}
+            onNavigate={onNavigate}
+            onLogout={onLogout}
+          />
+        </>,
+      );
+
+      const trigger = screen.getByRole("button", {
+        name: "Open navigation menu",
+      });
+      fireEvent.click(trigger);
+
+      const drawer = screen.getByRole("dialog", { name: "Navigation" });
+      expect(screen.queryByRole("heading", { name: "Go to" })).toBeNull();
+      expect(
+        screen.queryByRole("navigation", { name: "Mobile primary navigation" }),
+      ).toBeNull();
+      expect(
+        within(drawer).getByRole("heading", { name: "Switch workspace" }),
+      ).toBeTruthy();
+      expect(document.body.style.overflow).toBe("hidden");
+
+      const closeButton = within(drawer).getByRole("button", {
+        name: "Close navigation menu",
+      });
+      const signOutButton = within(drawer).getByRole("button", {
+        name: "Sign out",
+      });
+      expect(document.activeElement).toBe(closeButton);
+
+      // Shift+Tab from first wraps to last; Tab from last wraps to first.
+      fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(signOutButton);
+      fireEvent.keyDown(document, { key: "Tab" });
+      expect(document.activeElement).toBe(closeButton);
+
+      // Escape closes drawer, releases scroll lock, and restores focus to trigger.
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull(),
+      );
+      expect(document.body.style.overflow).toBe("");
+      expect(document.activeElement).toBe(trigger);
+
+      // Workspace Settings link navigates and closes drawer.
+      fireEvent.click(trigger);
+      fireEvent.click(
+        screen.getByRole("link", { name: "Workspace Settings" }),
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull(),
+      );
+      expect(onNavigate).toHaveBeenCalledWith("/workspace-settings");
+
+      // Workspace switcher button triggers action and closes drawer.
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("button", { name: "Add workspace" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull(),
+      );
+      expect(onManage).toHaveBeenCalledOnce();
+
+      // Sign out button logs out and closes drawer.
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull(),
+      );
+      expect(onLogout).toHaveBeenCalledOnce();
+    } finally {
+      rafSpy.mockRestore();
+    }
   });
 
   it("brings Tab focus back inside the mobile drawer when focus is outside", () => {

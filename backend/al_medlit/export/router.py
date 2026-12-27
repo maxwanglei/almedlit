@@ -123,16 +123,27 @@ def download_export(
         CorpusSnapshotDocument.split == "test",
     ).first() is not None:
         assert_project_member(db, current_user, export.project_id, min_role="manager")
+    artifact = export.artifact
+    storage_key = artifact.storage_key
+    content_type = artifact.content_type
+    content_hash = artifact.content_hash
+    _ = artifact.size_bytes
+    file_name = export.file_name
+    # Detach loaded export/artifact metadata and return the DB connection to
+    # the pool before storage checksum verification and body streaming.
+    db.expunge(artifact)
+    db.expunge(export)
+    db.close()
     service.verify_export(storage, export)
     try:
-        stream = storage.iter_bytes(export.artifact.storage_key)
+        stream = storage.iter_bytes(storage_key)
     except ObjectNotFoundError as exc:
         raise NotFoundError("Export object not found") from exc
     return StreamingResponse(
         stream,
-        media_type=export.artifact.content_type,
+        media_type=content_type,
         headers={
-            "Content-Disposition": _download_content_disposition(export.file_name),
-            "X-Checksum-SHA256": export.artifact.content_hash,
+            "Content-Disposition": _download_content_disposition(file_name),
+            "X-Checksum-SHA256": content_hash,
         },
     )

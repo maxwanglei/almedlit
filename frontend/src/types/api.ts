@@ -4,7 +4,8 @@ export type AnnotationType =
   | "doc_label"
   | "sentence_label"
   | "passage_label"
-  | "evidence_block";
+  | "evidence_block"
+  | "table_cell";
 
 export type AnnotationSource = "human" | "model" | "llm";
 export type AnnotationStatus = "draft" | "accepted" | "rejected" | "gold";

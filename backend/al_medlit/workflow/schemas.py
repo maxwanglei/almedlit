@@ -1,6 +1,7 @@
 """API contracts for the canonical learning workflow."""
 
 import math
+import re
 import secrets
 from datetime import datetime
 from typing import Any, Literal
@@ -13,6 +14,43 @@ from al_medlit.workflow.acquisition import (
     operating_modes,
     validate_pool_policy,
 )
+
+PG_INT32_MIN = -(2**31)
+PG_INT32_MAX = 2**31 - 1
+PG_INT64_MAX = 2**63 - 1
+MAX_DATASET_JSON_DEPTH = 64
+_UNSAFE_TEXT_RE = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _validate_json_tree(value: Any, *, path: str = "$", depth: int = 0) -> None:
+    if depth > MAX_DATASET_JSON_DEPTH:
+        raise CoreValidationError(
+            f"Dataset value at {path} exceeds maximum nesting depth of {MAX_DATASET_JSON_DEPTH}"
+        )
+    if value is None or isinstance(value, (bool, int)):
+        return
+    if isinstance(value, str):
+        if _UNSAFE_TEXT_RE.search(value):
+            raise CoreValidationError(
+                f"Dataset value at {path} cannot contain NUL characters or lone UTF-16 surrogates"
+            )
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise CoreValidationError(f"Dataset value at {path} must be finite")
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _validate_json_tree(item, path=f"{path}[{idx}]", depth=depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or _UNSAFE_TEXT_RE.search(key):
+                raise CoreValidationError(
+                    f"Dataset object key at {path} must be a valid UTF-8 string without NUL"
+                )
+            _validate_json_tree(item, path=f"{path}.{key}", depth=depth + 1)
+        return
 
 TaskKind = Literal[
     "regression",
@@ -38,6 +76,19 @@ AssistancePolicy = Literal[
 
 class InputModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _validate_project_id_bounds(self):
+        if type(self).__name__.endswith("Read"):
+            return self
+        project_id = getattr(self, "project_id", None)
+        if (
+            isinstance(project_id, int)
+            and not isinstance(project_id, bool)
+            and (project_id < 1 or project_id > PG_INT64_MAX)
+        ):
+            raise ValueError(f"project_id must be between 1 and {PG_INT64_MAX}")
+        return self
 
 
 class ReadModel(BaseModel):
@@ -156,6 +207,31 @@ class DatasetVersionCreate(InputModel):
     artifact_package_id: int | None = None
     items: list[DatasetItemCreate] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _validate_dataset_version_content(self):
+        for field_name, text_val in (
+            ("source_uri", self.source_uri),
+            ("source_revision", self.source_revision),
+        ):
+            if text_val is not None and _UNSAFE_TEXT_RE.search(text_val):
+                raise CoreValidationError(
+                    f"{field_name} cannot contain NUL characters or lone UTF-16 surrogates"
+                )
+        _validate_json_tree(self.data_schema, path="$.data_schema")
+        _validate_json_tree(self.provenance, path="$.provenance")
+        _validate_json_tree(self.license_info, path="$.license_info")
+        for idx, item in enumerate(self.items):
+            if _UNSAFE_TEXT_RE.search(item.stable_key):
+                raise CoreValidationError(
+                    f"items[{idx}].stable_key cannot contain NUL or lone UTF-16 surrogates"
+                )
+            if item.group_key is not None and _UNSAFE_TEXT_RE.search(item.group_key):
+                raise CoreValidationError(
+                    f"items[{idx}].group_key cannot contain NUL or lone UTF-16 surrogates"
+                )
+            _validate_json_tree(item.payload, path=f"$.items[{idx}].payload")
+        return self
+
 
 class DatasetVersionRead(ReadModel):
     project_id: int
@@ -251,7 +327,7 @@ class SplitMapCreate(InputModel):
     dataset_version_id: int
     name: str = Field(min_length=1, max_length=255)
     strategy: str = Field(min_length=1, max_length=60)
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
     group_key_field: str | None = Field(default=None, max_length=255)
     assignments: dict[
         str,
@@ -315,7 +391,7 @@ class TrainingDatasetComposeCreate(InputModel):
     label_set_version_id: int | None = Field(default=None, ge=1)
     train_percent: float = Field(gt=0, lt=100)
     validation_percent: float = Field(gt=0, lt=100)
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
 
     @field_validator("name", "input_field")
     @classmethod
@@ -477,7 +553,11 @@ class SelectionRunCreate(InputModel):
     strategy: str = Field(min_length=1, max_length=60)
     parameters: dict = Field(default_factory=dict)
     eligibility_filter: dict = Field(default_factory=dict)
-    seed: int = Field(default_factory=lambda: secrets.randbits(31))
+    seed: int = Field(
+        default_factory=lambda: secrets.randbits(31),
+        ge=PG_INT32_MIN,
+        le=PG_INT32_MAX,
+    )
 
     @field_validator("operating_mode")
     @classmethod
@@ -691,6 +771,7 @@ class RoundWorkGuidelineLabel(InputModel):
     name: str
     version_number: int
     status: str
+    markdown: str | None = None
 
 
 class RoundWorkProjectLabel(InputModel):
@@ -981,7 +1062,7 @@ class ModelVersionCreate(InputModel):
     metrics: dict = Field(default_factory=dict)
     runtime_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     code_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
     checkpoint_package_id: int | None = None
 
 
@@ -1084,7 +1165,7 @@ class TrainingRunCreate(InputModel):
     parent_model_version_id: int | None = None
     evaluation_plan: dict = Field(default_factory=dict)
     config: dict = Field(default_factory=dict)
-    seed: int = 42
+    seed: int = Field(default=42, ge=PG_INT32_MIN, le=PG_INT32_MAX)
     artifact_reservation_bytes: int | None = Field(default=None, ge=1)
 
 

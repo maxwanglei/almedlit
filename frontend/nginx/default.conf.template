@@ -47,6 +47,10 @@ server {
     index index.html;
 
     location ~ ^/api/projects/[0-9]+/base-models/upload/?$ {
+        limit_req zone=al_medlit_upload_req burst=5 nodelay;
+        limit_req_status 429;
+        limit_conn al_medlit_upload_conn 2;
+        limit_conn_status 429;
         client_max_body_size 65g;
         proxy_request_buffering off;
         proxy_read_timeout 3600s;

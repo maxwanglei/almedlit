@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -24,9 +25,12 @@ from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring as _safe_fromstring
 
 from al_medlit.core.config import settings
+from al_medlit.core.exceptions import ValidationError
 from al_medlit.corpus.schemas import MAX_DOCUMENT_TITLE_LENGTH
 
 MAX_PMID_LENGTH = 64
+MAX_PMIDS_PER_REQUEST = 1000
+_FOUR_DIGIT_YEAR_RE = re.compile(r"\b(\d{4})\b")
 
 
 def is_valid_pmid_token(token: str) -> bool:
@@ -61,7 +65,7 @@ class JATSBody:
     structure_source: dict
 
 
-_JATS_BLOCK_TAGS = {"p", "title"}
+_JATS_BLOCK_TAGS = {"p", "title", "th", "td", "caption"}
 _TEXT_BLOCK_TAGS = _JATS_BLOCK_TAGS | {
     "boxed-text", "break", "caption", "def", "def-item", "def-list",
     "disp-formula", "disp-formula-group", "disp-quote", "fig", "fig-group",
@@ -131,6 +135,20 @@ def _parse_abstract(article: ET.Element) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_pub_year(pub_date: ET.Element | None) -> str:
+    if pub_date is None:
+        return ""
+    year = _text(pub_date.find("./Year"))
+    if year:
+        return year
+    medline_date = _text(pub_date.find("./MedlineDate"))
+    if medline_date:
+        match = _FOUR_DIGIT_YEAR_RE.search(medline_date)
+        if match:
+            return match.group(1)
+    return ""
+
+
 def parse_pubmed_xml(xml: str) -> dict[str, PubMedMeta]:
     """Parse an efetch ``db=pubmed`` PubmedArticleSet into PMID -> metadata."""
     root = _safe_fromstring(xml)
@@ -147,8 +165,30 @@ def parse_pubmed_xml(xml: str) -> dict[str, PubMedMeta]:
             pmid=pmid,
             title=_text(article.find("./ArticleTitle"))[:MAX_DOCUMENT_TITLE_LENGTH],
             journal=_text(article.find("./Journal/Title")),
-            year=_text(article.find("./Journal/JournalIssue/PubDate/Year")),
+            year=_extract_pub_year(article.find("./Journal/JournalIssue/PubDate")),
             abstract=_parse_abstract(article),
+        )
+    for book_doc in root.findall(".//BookDocument"):
+        pmid = _text(book_doc.find("./PMID"))
+        if not is_valid_pmid_token(pmid) or pmid in out:
+            continue
+        book = book_doc.find("./Book")
+        article_title = _text(book_doc.find("./ArticleTitle"))
+        book_title = _text(book.find("./BookTitle")) if book is not None else ""
+        publisher = (
+            _text(book.find("./Publisher/PublisherName"))
+            if book is not None
+            else ""
+        )
+        year = _extract_pub_year(
+            book.find("./PubDate") if book is not None else None
+        ) or _extract_pub_year(book_doc.find("./ContributionDate"))
+        out[pmid] = PubMedMeta(
+            pmid=pmid,
+            title=(article_title or book_title)[:MAX_DOCUMENT_TITLE_LENGTH],
+            journal=book_title or publisher,
+            year=year,
+            abstract=_parse_abstract(book_doc),
         )
     return out
 
@@ -181,15 +221,20 @@ def _element_locator(
     element: ET.Element,
     body: ET.Element,
     parents: dict[ET.Element, ET.Element],
+    sibling_indices: dict[ET.Element, int] | None = None,
 ) -> str:
     parts: list[str] = []
     current = element
     while current is not body:
-        parent = parents[current]
         tag = _local_tag(current)
-        siblings = [child for child in parent if _local_tag(child) == tag]
-        parts.append(f"{tag}[{siblings.index(current) + 1}]")
-        current = parent
+        if sibling_indices is not None and current in sibling_indices:
+            index = sibling_indices[current]
+        else:
+            parent = parents[current]
+            siblings = [child for child in parent if _local_tag(child) == tag]
+            index = siblings.index(current) + 1
+        parts.append(f"{tag}[{index}]")
+        current = parents[current]
     return "/body/" + "/".join(reversed(parts))
 
 
@@ -197,6 +242,7 @@ def _section_path(
     element: ET.Element,
     body: ET.Element,
     parents: dict[ET.Element, ET.Element],
+    section_title_cache: dict[ET.Element, str] | None = None,
 ) -> list[str]:
     sections: list[ET.Element] = []
     current = parents.get(element)
@@ -207,14 +253,29 @@ def _section_path(
 
     path: list[str] = []
     for section in reversed(sections):
-        title = next(
-            (child for child in section if _local_tag(child) == "title"),
-            None,
-        )
-        title_text = _text(title)
+        if section_title_cache is not None and section in section_title_cache:
+            title_text = section_title_cache[section]
+        else:
+            title = next(
+                (child for child in section if _local_tag(child) == "title"),
+                None,
+            )
+            title_text = _text(title)
+            if section_title_cache is not None:
+                section_title_cache[section] = title_text
         if title_text:
             path.append(title_text)
     return path
+
+
+def _jats_block_kind(tag: str) -> str:
+    if tag == "title":
+        return "section_title"
+    if tag in {"th", "td"}:
+        return "table_cell"
+    if tag == "caption":
+        return "caption"
+    return "paragraph"
 
 
 def extract_jats_body(article: ET.Element) -> JATSBody | None:
@@ -223,12 +284,23 @@ def extract_jats_body(article: ET.Element) -> JATSBody | None:
     if body is None:
         return None
 
-    parents = {child: parent for parent in body.iter() for child in parent}
+    parents: dict[ET.Element, ET.Element] = {}
+    sibling_indices: dict[ET.Element, int] = {}
+    for parent in body.iter():
+        tag_counts: dict[str, int] = {}
+        for child in parent:
+            parents[child] = parent
+            child_tag = _local_tag(child)
+            count = tag_counts.get(child_tag, 0) + 1
+            tag_counts[child_tag] = count
+            sibling_indices[child] = count
+
+    section_title_cache: dict[ET.Element, str] = {}
     raw_blocks: list[dict] = []
     block_texts: list[str] = []
     for node, text in _jats_blocks(body):
         tag = _local_tag(node)
-        section_path = _section_path(node, body, parents)
+        section_path = _section_path(node, body, parents, section_title_cache)
         block_texts.append(text)
         raw_blocks.append(
             {
@@ -236,8 +308,8 @@ def extract_jats_body(article: ET.Element) -> JATSBody | None:
                 "section_title": section_path[-1] if section_path else None,
                 "section_kind": "jats",
                 "locator": {
-                    "jats_path": _element_locator(node, body, parents),
-                    "block_kind": "section_title" if tag == "title" else "paragraph",
+                    "jats_path": _element_locator(node, body, parents, sibling_indices),
+                    "block_kind": _jats_block_kind(tag),
                 },
             }
         )
@@ -467,10 +539,18 @@ def _get(client: httpx.Client, url: str, params: dict[str, str]) -> httpx.Respon
     raise AssertionError("NCBI retry loop exhausted without a result")
 
 
+def enforce_ncbi_batch_cap(ids: list[str], *, label: str = "PMIDs") -> None:
+    if len(ids) > MAX_PMIDS_PER_REQUEST:
+        raise ValidationError(
+            f"At most {MAX_PMIDS_PER_REQUEST} {label} may be requested per import"
+        )
+
+
 def fetch_pubmed_metadata(
     client: httpx.Client, pmids: list[str]
 ) -> dict[str, PubMedMeta]:
     """Batched efetch ``db=pubmed`` -> PMID -> metadata."""
+    enforce_ncbi_batch_cap(pmids, label="PMIDs")
     metadata: dict[str, PubMedMeta] = {}
     for batch in batched(pmids, NCBI_BATCH_SIZE):
         params = {
@@ -487,6 +567,7 @@ def fetch_pubmed_metadata(
 
 def resolve_pmcids(client: httpx.Client, pmids: list[str]) -> dict[str, str]:
     """Batched PMC ID Converter -> PMID -> PMCID (only those with a PMCID)."""
+    enforce_ncbi_batch_cap(pmids, label="PMIDs")
     pmcids: dict[str, str] = {}
     for batch in batched(pmids, NCBI_BATCH_SIZE):
         params = {
@@ -516,6 +597,7 @@ def fetch_pmc_documents(
     pmcids: list[str],
 ) -> dict[str, JATSBody]:
     """Batched PMC fetch retaining canonical JATS section/paragraph locators."""
+    enforce_ncbi_batch_cap(pmcids, label="PMCIDs")
     documents: dict[str, JATSBody] = {}
     for batch in batched(pmcids, NCBI_BATCH_SIZE):
         ids = ",".join(pmcid.removeprefix("PMC") for pmcid in batch)

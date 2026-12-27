@@ -1,5 +1,6 @@
 import hashlib
 import secrets
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import NamedTuple
@@ -22,7 +23,19 @@ LOGIN_THROTTLED_EVENT = "auth.login_throttled"
 MAX_AUDITED_USERNAME_LENGTH = 120
 
 
+def _is_valid_lookup_username(username: str) -> bool:
+    if "\x00" in username:
+        return False
+    try:
+        username.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def get_user_by_username(db: Session, username: str) -> User | None:
+    if not _is_valid_lookup_username(username):
+        return None
     return db.query(User).filter(User.username == username).first()
 
 
@@ -76,6 +89,8 @@ class _LoginAccount(NamedTuple):
 
 
 def _load_login_account(db: Session, username: str) -> _LoginAccount | None:
+    if not _is_valid_lookup_username(username):
+        return None
     row = (
         db.query(
             User.id,
@@ -90,7 +105,13 @@ def _load_login_account(db: Session, username: str) -> _LoginAccount | None:
     return _LoginAccount(*row) if row is not None else None
 
 
-def authenticate_user(db: Session, username: str, password: str) -> User | None:
+def authenticate_user(
+    db: Session,
+    username: str,
+    password: str,
+    *,
+    extra_lock_user_ids: Iterable[int] = (),
+) -> User | None:
     """Return the locked account when the password is right, or None.
 
     This ends the caller's transaction, so call it before staging any change.
@@ -110,18 +131,27 @@ def authenticate_user(db: Session, username: str, password: str) -> User | None:
     if not valid or user_has_forbidden_bootstrap_password(account):
         return None
 
-    # Password reset and bootstrap password rotation use the same User-row lock.
-    # Acquire the lock only after verification passes so failed logins cannot
-    # hold User row locks during bcrypt, then refresh via populate_existing()
-    # and re-verify if the hash rotated concurrently so an old password can
-    # never succeed or overwrite a newer password with a legacy-hash upgrade.
-    locked_user = (
-        db.query(User)
-        .filter(User.id == account.id)
-        .populate_existing()
-        .with_for_update()
-        .first()
+    # Password reset, invite acceptance, and bootstrap password rotation share
+    # canonical ascending User.id lock ordering. Acquire the lock(s) only after
+    # verification passes so failed logins cannot hold User row locks during
+    # bcrypt, then refresh via populate_existing() and re-verify if the hash
+    # rotated concurrently so an old password can never succeed or overwrite a
+    # newer password with a legacy-hash upgrade.
+    lock_user_ids = sorted(
+        {account.id, *(uid for uid in extra_lock_user_ids if uid is not None)}
     )
+    locked_users = {
+        candidate.id: candidate
+        for candidate in (
+            db.query(User)
+            .filter(User.id.in_(lock_user_ids))
+            .order_by(User.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+    }
+    locked_user = locked_users.get(account.id)
     if locked_user is None or not locked_user.is_active:
         return None
     if locked_user.password_hash != account.password_hash:
@@ -149,13 +179,15 @@ def _username_fingerprint(username: str) -> str:
     log in the clear, so unresolvable attempts are recorded only as a digest.
     """
 
-    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(username.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
 
 
 def _lock_login_identity(db: Session, username: str) -> None:
     # Unknown accounts have no User row to serialize failure accounting.
     if db.get_bind().dialect.name == "postgresql":
-        digest = hashlib.sha256(f"al-medlit:login:{username}".encode()).digest()
+        digest = hashlib.sha256(
+            f"al-medlit:login:{username}".encode("utf-8", errors="surrogatepass")
+        ).digest()
         identity_key = int.from_bytes(digest[:8], "big", signed=True)
         db.execute(
             text("SELECT pg_advisory_xact_lock(:identity_key)"),
@@ -299,7 +331,13 @@ def record_login_success(db: Session, user: User) -> None:
     )
 
 
-def authenticate_login(db: Session, username: str, password: str) -> User:
+def authenticate_login(
+    db: Session,
+    username: str,
+    password: str,
+    *,
+    extra_lock_user_ids: Iterable[int] = (),
+) -> User:
     """Apply password-login controls before any other request mutations.
 
     Rejected credentials commit their failure audit before raising. Successful
@@ -308,7 +346,16 @@ def authenticate_login(db: Session, username: str, password: str) -> User:
     """
 
     username = username.strip()
-    user = authenticate_user(db, username, password)
+    extra_lock_ids = tuple(extra_lock_user_ids)
+    if extra_lock_ids:
+        user = authenticate_user(
+            db,
+            username,
+            password,
+            extra_lock_user_ids=extra_lock_ids,
+        )
+    else:
+        user = authenticate_user(db, username, password)
     # Taken only after bcrypt, so attempts on one name queue for the few audit
     # queries below and not for each other's password hashing.
     _lock_login_identity(db, username)

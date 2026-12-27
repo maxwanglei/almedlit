@@ -44,6 +44,23 @@ function documentName(documents: DocumentSummary[], documentId: number): string 
   );
 }
 
+function labelsForSelection(
+  blocks: EvidenceComparisonBlock[] | undefined,
+  ids: number[],
+): string {
+  if (!blocks || ids.length === 0) return "";
+  const unique = new Set<string>();
+  for (const id of ids) {
+    const block = blocks.find((item) => item.annotation_id === id);
+    if (!block) continue;
+    for (const label of block.labels) {
+      const trimmed = label.trim();
+      if (trimmed) unique.add(trimmed);
+    }
+  }
+  return [...unique].join(", ");
+}
+
 export default function EvidenceAdjudicationPanel({
   projectId,
   documents,
@@ -94,6 +111,7 @@ export default function EvidenceAdjudicationPanel({
   const [customEnd, setCustomEnd] = useState("");
   const [note, setNote] = useState("");
   const [goldLabels, setGoldLabels] = useState("");
+  const [goldLabelsEdited, setGoldLabelsEdited] = useState(false);
   const [busy, setBusy] = useState(false);
   const [rangeError, setRangeError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -121,6 +139,7 @@ export default function EvidenceAdjudicationPanel({
     setComparison(null);
     setSelectedAnnotationIds([]);
     setGoldLabels("");
+    setGoldLabelsEdited(false);
     setError(null);
     setRangeError(null);
     setStatus(null);
@@ -145,13 +164,20 @@ export default function EvidenceAdjudicationPanel({
       );
       if (!isCurrent()) return;
       setComparison(result);
-      setSelectedAnnotationIds((current) =>
-        current.filter((id) =>
-          result.blocks.some(
-            (block) => block.annotation_id === id && block.status !== "gold",
-          ),
+      const validIds = selectedAnnotationIds.filter((id) =>
+        result.blocks.some(
+          (block) => block.annotation_id === id && block.status !== "gold",
         ),
       );
+      setSelectedAnnotationIds(validIds);
+      if (selectedAnnotationIds.length > 0) {
+        if (validIds.length === 0) {
+          setGoldLabels("");
+          setGoldLabelsEdited(false);
+        } else if (!goldLabelsEdited) {
+          setGoldLabels(labelsForSelection(result.blocks, validIds));
+        }
+      }
     } catch (caught) {
       if (!isCurrent()) return;
       setComparison(null);
@@ -166,15 +192,18 @@ export default function EvidenceAdjudicationPanel({
   }
 
   function toggleSource(annotationId: number): void {
-    if (!selectedAnnotationIds.includes(annotationId)) {
-      const block = comparison?.blocks.find((item) => item.annotation_id === annotationId);
-      if (block) setGoldLabels([...new Set([...goldLabels.split(",").map((label) => label.trim()).filter(Boolean), ...block.labels])].join(", "));
+    const nextIds = selectedAnnotationIds.includes(annotationId)
+      ? selectedAnnotationIds.filter((id) => id !== annotationId)
+      : [...selectedAnnotationIds, annotationId];
+    setSelectedAnnotationIds(nextIds);
+    if (nextIds.length === 0) {
+      setGoldLabels("");
+      setGoldLabelsEdited(false);
+      return;
     }
-    setSelectedAnnotationIds((current) =>
-      current.includes(annotationId)
-        ? current.filter((id) => id !== annotationId)
-        : [...current, annotationId],
-    );
+    if (!goldLabelsEdited) {
+      setGoldLabels(labelsForSelection(comparison?.blocks, nextIds));
+    }
   }
 
   async function createGold(): Promise<void> {
@@ -317,6 +346,7 @@ export default function EvidenceAdjudicationPanel({
       setStatus(`Gold evidence block #${created.id} created`);
       setSelectedAnnotationIds([]);
       setGoldLabels("");
+      setGoldLabelsEdited(false);
       setNote("");
       await loadComparison();
       if (isCurrentScope()) setStatus(`Gold evidence block #${created.id} created`);
@@ -464,7 +494,18 @@ export default function EvidenceAdjudicationPanel({
                 </label>
                 {strategy === "custom" ? (
                   <>
-                    <label><span>Gold labels</span><NativeInput value={goldLabels} disabled={busy} placeholder="Comma-separated labels" onChange={(event) => setGoldLabels(event.target.value)} /></label>
+                    <label>
+                      <span>Gold labels</span>
+                      <NativeInput
+                        value={goldLabels}
+                        disabled={busy}
+                        placeholder="Comma-separated labels"
+                        onChange={(event) => {
+                          setGoldLabels(event.target.value);
+                          setGoldLabelsEdited(true);
+                        }}
+                      />
+                    </label>
                     <label>
                       <span>Start sentence ordinal</span>
                       <NativeInput

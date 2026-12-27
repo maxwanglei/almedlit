@@ -26,11 +26,19 @@ export default function WorkspaceSwitcher({
   ariaLabel = "Workspace",
 }: WorkspaceSwitcherProps): React.ReactElement | null {
   const [selection, setSelection] = useState<{ activeId: number | null; selectedId: number } | null>(null);
-  const selectedId = selection?.activeId === activeWorkspaceId && memberships.some((membership) => membership.workspace_id === selection.selectedId)
-    ? selection.selectedId
-    : activeWorkspaceId;
+  const activeInMemberships =
+    activeWorkspaceId !== null &&
+    memberships.some((membership) => membership.workspace_id === activeWorkspaceId);
+  const defaultSelectedId = activeInMemberships
+    ? activeWorkspaceId
+    : (memberships[0]?.workspace_id ?? null);
+  const selectedId =
+    selection?.activeId === activeWorkspaceId &&
+    memberships.some((membership) => membership.workspace_id === selection.selectedId)
+      ? selection.selectedId
+      : defaultSelectedId;
   useEffect(() => { setSelection(null); }, [activeWorkspaceId]);
-  if (memberships.length === 0 || activeWorkspaceId === null) {
+  if (memberships.length === 0) {
     return onManageWorkspaces ? (
       <Button
         label="Add workspace"
@@ -48,8 +56,8 @@ export default function WorkspaceSwitcher({
         <span>Workspace</span>
         <NativeSelect
           aria-label={ariaLabel}
-          value={selectedId ?? activeWorkspaceId}
-          disabled={memberships.length === 1}
+          value={selectedId ?? ""}
+          disabled={memberships.length === 1 && memberships[0]?.workspace_id === activeWorkspaceId}
           onChange={(event) => setSelection({ activeId: activeWorkspaceId, selectedId: Number(event.target.value) })}
         >
           {memberships.map((membership) => (

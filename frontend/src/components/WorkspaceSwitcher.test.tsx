@@ -100,4 +100,40 @@ describe("WorkspaceSwitcher", () => {
 
     expect(screen.getByRole<HTMLOptionElement>("option").text).toBe("Personal · Model trainer");
   });
+
+  it("keeps a single fallback membership unlocked and actionable when activeWorkspaceId is not in memberships", () => {
+    const onWorkspaceChange = vi.fn();
+    render(
+      <WorkspaceSwitcher
+        memberships={[memberships[0]]}
+        activeWorkspaceId={20}
+        onWorkspaceChange={onWorkspaceChange}
+      />,
+    );
+
+    const selector = screen.getByLabelText("Workspace") as HTMLSelectElement;
+    expect(selector.disabled).toBe(false);
+    expect(selector.value).toBe("10");
+
+    const switchButton = screen.getByRole("button", { name: "Switch workspace" });
+    fireEvent.click(switchButton);
+    expect(onWorkspaceChange).toHaveBeenCalledExactlyOnceWith(10);
+  });
+
+  it("renders an actionable fallback switcher when memberships exist and activeWorkspaceId is null", () => {
+    const onWorkspaceChange = vi.fn();
+    render(
+      <WorkspaceSwitcher
+        memberships={[memberships[0]]}
+        activeWorkspaceId={null}
+        onWorkspaceChange={onWorkspaceChange}
+      />,
+    );
+
+    const selector = screen.getByLabelText("Workspace") as HTMLSelectElement;
+    expect(selector.disabled).toBe(false);
+    expect(selector.value).toBe("10");
+    fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+    expect(onWorkspaceChange).toHaveBeenCalledExactlyOnceWith(10);
+  });
 });

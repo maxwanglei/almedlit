@@ -24,6 +24,7 @@ from al_medlit.workflow.acquisition import (
     sampling_laws,
     signal_producers,
 )
+from al_medlit.workflow.acquisition.registries import validate_plugin_compatibility
 
 from .common import (
     _canonical_hash,
@@ -80,13 +81,44 @@ _SENSITIVE_TRAINING_CONFIG_FRAGMENTS = {
 }
 
 
+_BASE_ACQUISITION_PARAMETER_KEYS = {
+    "unit_mode",
+    "default_item_minutes",
+    "sampling_law",
+    "epsilon_floor",
+    "stratum_field",
+    "budget_mode",
+    "signal_producers",
+}
+_GROUP_PARAMETER_KEYS = {
+    "group_reducer",
+    "group_top_k",
+    "group_bonus",
+}
+_MINUTE_BUDGET_PARAMETER_KEYS = {
+    "max_expert_minutes",
+}
+
+
 def _validate_selection_parameters(
     parameters: dict,
     eligible_count: int,
     strategy: str,
     utility_descriptor: PluginDescriptor | None = None,
+    law_descriptor: PluginDescriptor | None = None,
 ) -> int | None:
-    allowed = {"limit", "batch_size"} | _ACQUISITION_PARAMETER_KEYS
+    unit_mode = parameters.get("unit_mode", "item")
+    if unit_mode not in {"item", "group"}:
+        raise ValidationError("Selection unit_mode must be 'item' or 'group'")
+    budget_mode = parameters.get("budget_mode", "count")
+    if budget_mode not in {"count", "expert_minutes"}:
+        raise ValidationError("Selection budget_mode must be 'count' or 'expert_minutes'")
+
+    allowed = {"limit", "batch_size"} | _BASE_ACQUISITION_PARAMETER_KEYS
+    if unit_mode == "group":
+        allowed |= _GROUP_PARAMETER_KEYS
+    if budget_mode == "expert_minutes":
+        allowed |= _MINUTE_BUDGET_PARAMETER_KEYS
     if strategy in _FEEDBACK_SELECTION_STRATEGIES:
         allowed.add("candidate_key")
     if strategy in {"diversity", "hybrid_uncertainty_diversity"}:
@@ -107,8 +139,10 @@ def _validate_selection_parameters(
                 allowed.update(str(key) for key in producer_props)
 
     allow_additional = False
-    if utility_descriptor is not None:
-        schema = utility_descriptor.parameter_schema or {}
+    for descriptor in (utility_descriptor, law_descriptor):
+        if descriptor is None:
+            continue
+        schema = descriptor.parameter_schema or {}
         props = schema.get("properties")
         if isinstance(props, Mapping):
             allowed.update(str(key) for key in props)
@@ -139,10 +173,6 @@ def _validate_selection_parameters(
     allow_hash_fallback = parameters.get("allow_stable_hash_fallback")
     if allow_hash_fallback is not None and not isinstance(allow_hash_fallback, bool):
         raise ValidationError("Selection allow_stable_hash_fallback must be a boolean")
-
-    budget_mode = parameters.get("budget_mode", "count")
-    if budget_mode not in {"count", "expert_minutes"}:
-        raise ValidationError("Selection budget_mode must be 'count' or 'expert_minutes'")
 
     return explicit_limit
 
@@ -183,6 +213,7 @@ def _unavailable_selection_item_ids(
         models.AnnotationRound.project_id == run.project_id,
         models.AnnotationRound.dataset_version_id.in_(related_versions),
         models.AnnotationRound.task_version_id == run.task_version_id,
+        models.AnnotationRound.status != "cancelled",
     )
     unavailable = {
         item_id
@@ -448,14 +479,42 @@ def _validate_embedding_dimensions(
     return next(iter(dimensions))
 
 
+MAX_EMBEDDING_DISTANCE_CALCULATIONS = 20_000_000
+
+
 def _rank_embedding_diversity(
     embeddings: dict[int, tuple[tuple[float, ...], models.FeedbackCandidate, str]],
     item_by_id: dict[int, models.DatasetItem],
     limit: int,
+    *,
+    include_remaining: bool = False,
 ) -> list[tuple[models.DatasetItem, float, float, dict]]:
     dimension = _validate_embedding_dimensions(embeddings)
+    pool_size = len(embeddings)
+    greedy_limit = min(max(limit, 0), pool_size)
+    if include_remaining:
+        planned_calculations = (
+            pool_size
+            + greedy_limit * pool_size
+            - greedy_limit * (greedy_limit + 1) // 2
+        )
+    elif greedy_limit > 0:
+        planned_calculations = (
+            pool_size
+            + (greedy_limit - 1) * pool_size
+            - (greedy_limit - 1) * greedy_limit // 2
+        )
+    else:
+        planned_calculations = 0
+    if planned_calculations > MAX_EMBEDDING_DISTANCE_CALCULATIONS:
+        raise ValidationError(
+            "Embedding diversity ranking requires "
+            f"{planned_calculations:,} distance calculations, exceeding the "
+            f"limit of {MAX_EMBEDDING_DISTANCE_CALCULATIONS:,}; reduce the "
+            "selection limit or precompute diversity_score"
+        )
     centroid = tuple(
-        sum(value[0][axis] for value in embeddings.values()) / len(embeddings)
+        sum(value[0][axis] for value in embeddings.values()) / pool_size
         for axis in range(dimension)
     )
     remaining = dict(embeddings)
@@ -464,11 +523,11 @@ def _rank_embedding_diversity(
             item_id: _embedding_distance(embedding, centroid)
             for item_id, (embedding, _, _) in remaining.items()
         }
-        if limit > 0
+        if greedy_limit > 0 or include_remaining
         else {}
     )
     ranked: list[tuple[models.DatasetItem, float, float, dict]] = []
-    while remaining and len(ranked) < limit:
+    while remaining and len(ranked) < greedy_limit:
         item_id = min(
             remaining,
             key=lambda item_id: (
@@ -501,12 +560,48 @@ def _rank_embedding_diversity(
                 },
             )
         )
-        if len(ranked) >= limit:
+        if len(ranked) >= greedy_limit and not include_remaining:
             break
         for remaining_id, (vector, _, _) in remaining.items():
             distance = _embedding_distance(vector, embedding)
             scores[remaining_id] = (
                 min(scores[remaining_id], distance) if len(ranked) > 1 else distance
+            )
+    if include_remaining and remaining:
+        tail_metric = (
+            "minimum_distance_to_selected" if ranked else "distance_to_centroid"
+        )
+        ordered_remaining = sorted(
+            remaining,
+            key=lambda item_id: (
+                -scores[item_id],
+                item_by_id[item_id].stable_key,
+                item_id,
+            ),
+        )
+        for item_id in ordered_remaining:
+            item = item_by_id[item_id]
+            _embedding, candidate, source = remaining[item_id]
+            score = scores[item_id]
+            ranked.append(
+                (
+                    item,
+                    score,
+                    1.0,
+                    {
+                        **_signal_reason(
+                            "diversity",
+                            "embedding",
+                            score,
+                            candidate,
+                            source,
+                        ),
+                        "algorithm": "greedy_max_min",
+                        "distance_metric": "euclidean",
+                        "ranking_metric": tail_metric,
+                        "embedding_dimension": dimension,
+                    },
+                )
             )
     return ranked
 
@@ -605,18 +700,38 @@ def _materialized_selection_items(
         )
 
     parameters = dict(run.parameters or {})
-    explicit_limit = _validate_selection_parameters(
-        parameters,
-        len(eligible),
-        run.strategy,
-        utility_plugin.descriptor,
-    )
-
     unit_mode = parameters.get("unit_mode", "item")
     sampling_law_key = parameters.get("sampling_law", mode.default_sampling_law)
     if not isinstance(sampling_law_key, str) or not sampling_law_key:
         raise ValidationError("Selection sampling_law must be a non-empty string")
     law_plugin = sampling_laws.get(sampling_law_key)
+    explicit_limit = _validate_selection_parameters(
+        parameters,
+        len(eligible),
+        run.strategy,
+        utility_plugin.descriptor,
+        law_plugin.descriptor,
+    )
+    task = _scoped(db, models.TaskVersion, run.task_version_id, run.project_id, "Task version")
+    validate_plugin_compatibility(
+        utility_plugin.descriptor,
+        task_kind=task.task_kind,
+        unit_mode=unit_mode,
+        operating_mode=mode.key,
+    )
+    validate_plugin_compatibility(
+        law_plugin.descriptor,
+        task_kind=task.task_kind,
+        unit_mode=unit_mode,
+        operating_mode=mode.key,
+    )
+    for producer_key in parameters.get("signal_producers") or []:
+        validate_plugin_compatibility(
+            signal_producers.get_descriptor(producer_key),
+            task_kind=task.task_kind,
+            unit_mode=unit_mode,
+            operating_mode=mode.key,
+        )
     epsilon_floor = parameters.get("epsilon_floor", mode.default_epsilon_floor)
     if mode.require_positive_propensity:
         if (
@@ -643,13 +758,17 @@ def _materialized_selection_items(
     )
 
     resolved_item_limit = len(eligible) if explicit_limit is None else explicit_limit
+    only_top_limit_needed = (
+        sampling_law_key == "deterministic_top_k"
+        and unit_mode == "item"
+        and budget_mode == "count"
+    )
     candidates = _feedback_selection_candidates(db, run, eligible)
     context_params: dict[str, Any] = {
         **parameters,
         "_resolved_limit": resolved_item_limit,
-        "_diversity_greedy_limit": (
-            resolved_item_limit if is_legacy_rapid else len(eligible)
-        ),
+        "_diversity_greedy_limit": resolved_item_limit,
+        "_diversity_include_remaining": not only_top_limit_needed,
     }
     initial_context = UtilityContext(
         db=db,
@@ -672,11 +791,13 @@ def _materialized_selection_items(
         context = initial_context
 
     scored_items = utility_plugin.score(context)
+    item_reason_by_id = {item.id: dict(reason) for item, _utility, reason in scored_items}
     scored_units = aggregate_scored_units(
         scored_items,
         unit_mode=unit_mode,
         stratum_field=parameters.get("stratum_field"),
         parameters=parameters,
+        seed=run.seed,
     )
 
     if budget_mode == "expert_minutes":
@@ -722,8 +843,13 @@ def _materialized_selection_items(
     for sampled in sampled_units:
         for item_id in sampled.unit.dataset_item_ids:
             item_rank += 1
+            base_reason = (
+                {**sampled.unit.reason, **item_reason_by_id[item_id]}
+                if item_id in item_reason_by_id
+                else dict(sampled.unit.reason)
+            )
             reason: dict[str, Any] = {
-                **sampled.unit.reason,
+                **base_reason,
                 "operating_mode": mode.key,
                 "sampling_law": sampling_law_key,
             }
@@ -738,6 +864,14 @@ def _materialized_selection_items(
                 reason["unit_rank"] = sampled.rank
                 reason["group_item_ids"] = list(sampled.unit.dataset_item_ids)
                 reason["predicted_minutes"] = sampled.unit.predicted_minutes
+                for group_meta_key in (
+                    "group_reducer",
+                    "group_size",
+                    "representative_item_id",
+                    "group_utility",
+                ):
+                    if group_meta_key in sampled.unit.reason:
+                        reason[group_meta_key] = sampled.unit.reason[group_meta_key]
             elif budget_mode == "expert_minutes":
                 reason["budget_mode"] = "expert_minutes"
                 reason["predicted_minutes"] = sampled.unit.predicted_minutes

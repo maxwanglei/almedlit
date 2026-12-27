@@ -300,6 +300,14 @@ class IpwErrorCertificatePlugin:
             if not isinstance(seconds_map.get(s.unit.unit_key, 0.0), bool)
             and isinstance(seconds_map.get(s.unit.unit_key, 0.0), int | float)
         )
+        raw_extra_seconds = params.get("extra_review_seconds", 0.0)
+        if (
+            not isinstance(raw_extra_seconds, bool)
+            and isinstance(raw_extra_seconds, int | float)
+            and math.isfinite(float(raw_extra_seconds))
+            and float(raw_extra_seconds) > 0.0
+        ):
+            total_seconds += float(raw_extra_seconds)
         total_expert_hours = total_seconds / 3600.0
         errors_per_hour = (
             (raw_error_sum / total_expert_hours) if total_expert_hours > 0.0 else None
@@ -753,6 +761,7 @@ class _ExtractedRoundReviewBundle:
     repeat_error_units: set[str]
     review_seconds_by_unit: dict[str, float]
     total_protocol_reviews: int
+    extra_submitted_review_seconds: float = 0.0
 
 
 def _resolve_working_pool_items(
@@ -1062,6 +1071,59 @@ def _extract_reviews_from_rounds(
         else:
             latest_by_item_id[ds_item.id] = (decision, round_item, ann_round, ds_item)
 
+    # Sum review time across ALL submitted decisions on the round (every submitted
+    # annotator/adjudicator plus any initial checkpoints preceding submitted revisions).
+    counted_decisions: dict[
+        int, tuple[models.RoundAnnotationDecision, models.DatasetItem, bool]
+    ] = {
+        dec.id: (dec, ds_item, dec.review_origin == "opportunistic")
+        for dec, _ri, _rnd, ds_item in rows
+    }
+    submitted_pairs = {(dec.round_item_id, dec.annotator_user_id) for dec, _ri, _rnd, _it in rows}
+    submitted_round_item_ids = sorted({ri.id for _dec, ri, _rnd, _it in rows})
+    superseded_ids = {
+        dec.supersedes_decision_id
+        for dec, _ri, _rnd, _it in rows
+        if dec.supersedes_decision_id is not None
+    }
+    if submitted_round_item_ids:
+        item_by_round_item_id = {ri.id: ds_item for _dec, ri, _rnd, ds_item in rows}
+        for batch in _chunked(submitted_round_item_ids):
+            for prior_dec in (
+                db.query(models.RoundAnnotationDecision)
+                .filter(
+                    models.RoundAnnotationDecision.project_id == project_id,
+                    models.RoundAnnotationDecision.round_item_id.in_(batch),
+                    models.RoundAnnotationDecision.is_initial_checkpoint.is_(True),
+                )
+                .all()
+            ):
+                if prior_dec.id in counted_decisions:
+                    continue
+                if (
+                    prior_dec.id in superseded_ids
+                    or (prior_dec.round_item_id, prior_dec.annotator_user_id) in submitted_pairs
+                ):
+                    counted_decisions[prior_dec.id] = (
+                        prior_dec,
+                        item_by_round_item_id[prior_dec.round_item_id],
+                        prior_dec.review_origin == "opportunistic",
+                    )
+
+    all_unit_seconds: dict[str, float] = {}
+    extra_submitted_seconds = 0.0
+    for dec, ds_item, is_opp in counted_decisions.values():
+        sec = float(dec.active_review_seconds or 0.0) + float(dec.evidence_marking_seconds or 0.0)
+        if is_opp:
+            extra_submitted_seconds += sec
+        else:
+            u_key = (
+                ds_item.stable_key
+                if unit_mode == "item"
+                else (ds_item.group_key or ds_item.stable_key)
+            )
+            all_unit_seconds[u_key] = all_unit_seconds.get(u_key, 0.0) + sec
+
     def _item_error_and_repeat(
         decision: models.RoundAnnotationDecision,
         ann_round: models.AnnotationRound,
@@ -1189,9 +1251,7 @@ def _extract_reviews_from_rounds(
             review_origins[unit_key] = decision.review_origin
             if is_rep:
                 repeat_error_units.add(unit_key)
-            review_seconds_by_unit[unit_key] = float(decision.active_review_seconds or 0.0) + float(
-                decision.evidence_marking_seconds or 0.0
-            )
+            review_seconds_by_unit[unit_key] = all_unit_seconds.get(unit_key, 0.0)
     else:
         grouped_rows: dict[
             str,
@@ -1268,7 +1328,6 @@ def _extract_reviews_from_rounds(
 
             err_vals: list[float] = []
             any_repeat = False
-            tot_sec = 0.0
             for m_dec, _m_ri, m_round, m_item in members:
                 e_val, r_flag = _item_error_and_repeat(m_dec, m_round, m_item)
                 if e_val is None:
@@ -1276,9 +1335,6 @@ def _extract_reviews_from_rounds(
                     continue
                 err_vals.append(e_val)
                 any_repeat = any_repeat or r_flag
-                tot_sec += float(m_dec.active_review_seconds or 0.0) + float(
-                    m_dec.evidence_marking_seconds or 0.0
-                )
 
             sampled_units.append(
                 SampledUnit(
@@ -1302,7 +1358,7 @@ def _extract_reviews_from_rounds(
             review_origins[g_key] = "protocol_sampled"
             if any_repeat:
                 repeat_error_units.add(g_key)
-            review_seconds_by_unit[g_key] = tot_sec
+            review_seconds_by_unit[g_key] = all_unit_seconds.get(g_key, 0.0)
 
     if items_without_outcome:
         raise ValidationError(
@@ -1340,6 +1396,7 @@ def _extract_reviews_from_rounds(
         repeat_error_units=repeat_error_units,
         review_seconds_by_unit=review_seconds_by_unit,
         total_protocol_reviews=len(latest_by_item_id),
+        extra_submitted_review_seconds=extra_submitted_seconds,
     )
 
 
@@ -1533,6 +1590,7 @@ def evaluate_project_certificates(
             "review_origins": current_bundle.review_origins,
             "repeat_error_units": current_bundle.repeat_error_units,
             "review_seconds_by_unit": current_bundle.review_seconds_by_unit,
+            "extra_review_seconds": current_bundle.extra_submitted_review_seconds,
         },
     )
 
@@ -1706,7 +1764,10 @@ def evaluate_project_certificates(
             },
         )
         observed_flip_rate = float(blast_result["changed_fraction"])
-        prior_hours = sum(prior_bundle.review_seconds_by_unit.values()) / 3600.0
+        prior_hours = (
+            sum(prior_bundle.review_seconds_by_unit.values())
+            + prior_bundle.extra_submitted_review_seconds
+        ) / 3600.0
         if set(r.id for r in prior_rounds).isdisjoint({r.id for r in resolved_rounds}):
             total_hours += prior_hours
 

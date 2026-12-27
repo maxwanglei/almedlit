@@ -32,6 +32,7 @@ from .registries import (
     AcquisitionRegistryBundle,
     OperatingModeRegistry,
     load_external_acquisition_plugins,
+    lock_builtin_acquisition_registries,
 )
 from .sampling_laws import register_builtin_sampling_laws
 from .unit_aggregation import aggregate_scored_units
@@ -56,7 +57,7 @@ register_builtin_egl_plugins(
 )
 register_builtin_sampling_laws(sampling_laws)
 register_builtin_certificate_evaluators(certificate_evaluators)
-load_external_acquisition_plugins()
+lock_builtin_acquisition_registries()
 
 __all__ = [
     "AcquisitionPluginRegistry",

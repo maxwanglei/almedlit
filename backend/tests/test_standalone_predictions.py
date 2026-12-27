@@ -535,7 +535,7 @@ def test_review_excludes_only_submitted_decisions_and_can_explicitly_revisit(cli
             ),
             scope.actor,
         )
-    db.get(models.AnnotationRound, initial["round_id"]).status = "cancelled"
+    db.get(models.AnnotationRound, initial["round_id"]).status = "closed"
     db.commit()
     result = predictions.create_review_round(
         db,

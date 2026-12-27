@@ -13,7 +13,7 @@ import type {
 import { PlatformPageHeader, PlatformSection, formatStatus } from "./components";
 import type { PlatformProjectData, ProjectModule } from "./types";
 
-type ReleasedProjectModule = Exclude<ProjectModule, "learning" | "guidelines">;
+type ReleasedProjectModule = Exclude<ProjectModule, "guidelines">;
 
 const MODULE_OPTIONS: Array<{
   id: ReleasedProjectModule;
@@ -22,10 +22,23 @@ const MODULE_OPTIONS: Array<{
 }> = [
   { id: "data", label: "Data", description: "Versioned source data and label sets." },
   { id: "annotate", label: "Annotation", description: "Tasks, rounds, and human decisions." },
+  {
+    id: "learning",
+    label: "Active learning",
+    description: "Uncertainty scoring, governed selection, and error certificates.",
+  },
   { id: "train", label: "Training", description: "Independent training workspace access." },
   { id: "models", label: "Models", description: "Named model identities and versions." },
   { id: "activity", label: "Activity", description: "Project lineage and released activity." },
 ];
+
+const MODULE_DEPENDENCIES: Partial<
+  Record<ReleasedProjectModule, readonly ProjectModule[]>
+> = {
+  annotate: ["data"],
+  learning: ["data", "annotate"],
+  train: ["data", "models"],
+};
 
 const MODULE_DEPENDENTS: Partial<
   Record<ReleasedProjectModule, readonly ProjectModule[]>
@@ -36,15 +49,16 @@ const MODULE_DEPENDENTS: Partial<
 };
 
 const MODULE_CAPABILITIES: Record<ReleasedProjectModule, string[]> = {
-  data: ["annotation", "training", "inference", "lineage"],
+  data: ["annotation", "training", "inference", "active_learning", "lineage"],
   annotate: ["annotation"],
+  learning: ["active_learning"],
   train: ["training"],
   models: ["training", "inference", "lineage"],
   activity: ["lineage"],
 };
 
 function released(module: ProjectModule): module is ReleasedProjectModule {
-  return module !== "learning" && module !== "guidelines";
+  return module !== "guidelines";
 }
 
 export default function SettingsScreen({
@@ -170,6 +184,9 @@ export default function SettingsScreen({
     const selected = new Set(data.projectModules.selected);
     if (enabled) {
       selected.add(module);
+      for (const dependency of MODULE_DEPENDENCIES[module] ?? []) {
+        selected.add(dependency);
+      }
     } else {
       selected.delete(module);
       for (const dependent of MODULE_DEPENDENTS[module] ?? []) selected.delete(dependent);
@@ -199,20 +216,25 @@ export default function SettingsScreen({
   }
 
   async function saveDefaults(): Promise<void> {
+    const settingsPatch: Record<string, unknown> = {};
+    const currentEnvironmentId = project.settings.default_environment_id ?? null;
+    const nextEnvironmentId = environmentId ? Number(environmentId) : null;
+    if (nextEnvironmentId !== currentEnvironmentId) {
+      settingsPatch.default_environment_id = nextEnvironmentId;
+    }
+    const currentStoragePolicyId = project.settings.default_storage_policy_id ?? null;
+    const nextStoragePolicyId = storagePolicyId ? Number(storagePolicyId) : null;
+    if (nextStoragePolicyId !== currentStoragePolicyId) {
+      settingsPatch.default_storage_policy_id = nextStoragePolicyId;
+    }
+    const currentEvaluationSplit = String(
+      project.settings.default_evaluation_split ?? "validation",
+    );
+    if (evaluationSplit !== currentEvaluationSplit) {
+      settingsPatch.default_evaluation_split = evaluationSplit;
+    }
     await runSave(
-      () =>
-        onUpdateProject({
-          settings: {
-            ...project.settings,
-            default_environment_id: environmentId
-              ? Number(environmentId)
-              : null,
-            default_storage_policy_id: storagePolicyId
-              ? Number(storagePolicyId)
-              : null,
-            default_evaluation_split: evaluationSplit,
-          },
-        }),
+      () => onUpdateProject({ settings: settingsPatch }),
       "Training defaults saved.",
       "Project defaults could not be saved.",
     );

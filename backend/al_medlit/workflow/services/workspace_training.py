@@ -17,7 +17,6 @@ from al_medlit.model_artifacts import quota as artifact_quota
 from al_medlit.model_artifacts import service as artifact_service
 from al_medlit.model_artifacts.models import (
     ArtifactPackage,
-    ArtifactStorageReservation,
     BaseModelAsset,
 )
 from al_medlit.project.models import Project
@@ -753,41 +752,52 @@ def _archive_abandoned_training_candidate(
 ) -> None:
     if run.output_model_version_id is not None:
         return
-    candidate = (
-        db.query(ArtifactPackage)
-        .join(
-            ArtifactStorageReservation,
-            ArtifactStorageReservation.artifact_package_id == ArtifactPackage.id,
-        )
-        .filter(
-            ArtifactStorageReservation.id == run.artifact_reservation_id,
-            ArtifactStorageReservation.owner_type == "training_run",
-            ArtifactStorageReservation.owner_id == run.id,
-            ArtifactPackage.project_id == run.project_id,
-            ArtifactPackage.package_kind == "model_candidate",
-        )
-        .one_or_none()
-    )
-    if candidate is None or candidate.metadata_.get("training_run_id") != run.id:
-        return
-    cleanup = {"artifact_package_id": candidate.id, "status": "archived"}
-    try:
-        with db.begin_nested():
-            artifact_service.request_artifact_package_archive(
-                db,
-                package=candidate,
-                actor_user_id=run.created_by_user_id,
-                reason=f"Training run ended as {run.status} without an output model",
-                now=now,
-                release_automatic_candidate_pin=True,
+    abandoned_packages = [
+        package
+        for package in (
+            db.query(ArtifactPackage)
+            .filter(
+                ArtifactPackage.project_id == run.project_id,
+                ArtifactPackage.package_kind.in_(
+                    ("model_candidate", "trained_model", "peft_adapter")
+                ),
             )
-    except ConflictError as exc:
-        cleanup = {
-            **cleanup,
-            "status": "protected",
-            "reason": str(exc),
-        }
-    run.runtime_snapshot = {**run.runtime_snapshot, "candidate_cleanup": cleanup}
+            .order_by(ArtifactPackage.id.desc())
+            .all()
+        )
+        if package.metadata_.get("training_run_id") == run.id
+        and (package.retention is None or package.retention.archived_at is None)
+    ]
+    if not abandoned_packages:
+        return
+    cleanups: list[dict] = []
+    for package in abandoned_packages:
+        cleanup: dict = {"artifact_package_id": package.id, "status": "archived"}
+        try:
+            with db.begin_nested():
+                artifact_service.request_artifact_package_archive(
+                    db,
+                    package=package,
+                    actor_user_id=run.created_by_user_id,
+                    reason=f"Training run ended as {run.status} without an output model",
+                    now=now,
+                    release_automatic_candidate_pin=True,
+                )
+        except ConflictError as exc:
+            cleanup = {
+                **cleanup,
+                "status": "protected",
+                "reason": str(exc),
+            }
+        cleanups.append(cleanup)
+    primary = next(
+        (entry for entry in cleanups if entry["status"] == "protected"),
+        cleanups[0],
+    )
+    snapshot = {**run.runtime_snapshot, "candidate_cleanup": primary}
+    if len(cleanups) > 1:
+        snapshot["abandoned_package_cleanups"] = cleanups
+    run.runtime_snapshot = snapshot
 
 
 def transition_training_run(

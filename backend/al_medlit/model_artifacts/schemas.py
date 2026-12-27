@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -259,6 +260,19 @@ class BaseModelUploadFile(BaseModel):
     size_bytes: int | None = Field(default=None, ge=0)
     metadata: dict = Field(default_factory=dict)
 
+    @field_validator("content_type")
+    @classmethod
+    def validate_ascii_content_type(cls, value: str) -> str:
+        if (
+            not value.strip()
+            or not value.isascii()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        ):
+            raise ValueError(
+                "Package file content_type must contain printable ASCII characters only"
+            )
+        return value
+
 
 class BaseModelUploadCreate(BaseModelCatalogFields):
     package_format: str = Field(
@@ -274,8 +288,21 @@ class BaseModelUploadCreate(BaseModelCatalogFields):
     @model_validator(mode="after")
     def unique_paths(self):
         paths = [item.relative_path for item in self.files]
-        if len(paths) != len(set(paths)):
+        path_set = set(paths)
+        if len(paths) != len(path_set):
             raise ValueError("Base-model upload paths must be unique")
+        for relative_path in path_set:
+            parent = PurePosixPath(relative_path).parent
+            while str(parent) not in {".", ""}:
+                parent_str = str(parent)
+                if parent_str in path_set:
+                    raise ValueError(
+                        f"Base-model upload path {relative_path!r} "
+                        f"conflicts with file {parent_str!r}"
+                    )
+                if parent.parent == parent:
+                    break
+                parent = parent.parent
         return self
 
 

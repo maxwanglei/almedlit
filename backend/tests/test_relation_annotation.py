@@ -1196,7 +1196,31 @@ def test_list_annotations_and_corrections_support_bounded_pagination(client):
 
 def test_table_cell_annotations_can_participate_in_relations_and_updates(client):
     project = _create_project(client, "table-cell-relation-endpoints")
-    document = _create_document(client, project["id"], DOCUMENT_TEXT)
+    document_resp = client.post(
+        "/api/documents",
+        json={
+            "project_id": project["id"],
+            "title": "Table cell test document",
+            "text": DOCUMENT_TEXT,
+            "metadata_": {
+                "structure_source": {
+                    "tables": [
+                        {
+                            "table_id": "table_1",
+                            "title": "Table 1. Assay measurements",
+                            "headers": ["Drug", "IC50 (uM)"],
+                            "rows": [
+                                ["Ibuprofen", "10 uM"],
+                                ["Aspirin", "20 uM"],
+                            ],
+                        }
+                    ]
+                }
+            },
+        },
+    )
+    assert document_resp.status_code == 200, document_resp.text
+    document = document_resp.json()
 
     # Reject table_cell missing both offsets and cell_locator
     missing_both = client.post(

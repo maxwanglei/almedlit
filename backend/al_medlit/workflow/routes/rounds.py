@@ -12,6 +12,7 @@ from al_medlit.core.exceptions import ConflictError, NotFoundError
 from al_medlit.project.models import Project
 from al_medlit.workflow import models, schemas, service
 from al_medlit.workflow.services.common import _canonical_hash
+from al_medlit.workflow.services.holdouts import input_schema_fields
 
 from .shared import (
     _read,
@@ -197,14 +198,7 @@ def list_round_work_items(
         current_user,
     )
     task = db.get(models.TaskVersion, annotation_round.task_version_id)
-    fields = set(task.input_schema.get("properties", {}))
-    if not fields:
-        fields = {
-            key for key, value in task.input_schema.items()
-            if isinstance(value, str)
-            and key not in {"type", "$schema", "$id", "title", "description"}
-        }
-    fields = fields or {"text"}
+    fields = set(input_schema_fields(task.input_schema if task is not None else {})) or {"text"}
     dataset = db.get(models.DatasetVersion, annotation_round.dataset_version_id)
     if dataset.source_format == "project_corpus":
         fields.update({"document_id", "title", "external_id"})
@@ -333,7 +327,7 @@ def transition_round(
             .first()
         )
         if candidate is not None:
-            related_user_ids = list(candidate[0] or [])
+            related_user_ids = sorted(set(candidate[0] or []))
         _write(
             db,
             current_user,
@@ -346,13 +340,18 @@ def transition_round(
             return service.transition_annotation_round(
                 db, project_id, round_id, payload.status
             )
+        locked_user_ids = (
+            set(related_user_ids)
+            if current_user.is_superuser
+            else {current_user.id, *related_user_ids}
+        )
         try:
             return service.transition_annotation_round(
                 db,
                 project_id,
                 round_id,
                 payload.status,
-                locked_user_ids={current_user.id, *related_user_ids},
+                locked_user_ids=locked_user_ids,
             )
         except service.RoundAssigneesChangedError:
             db.rollback()

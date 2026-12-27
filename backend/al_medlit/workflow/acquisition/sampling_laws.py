@@ -58,16 +58,33 @@ def _utility_density(unit: ScoredUnit) -> float:
     return unit.utility / max(unit.predicted_minutes, 1e-9)
 
 
+def _is_random_strategy_units(units: Sequence[ScoredUnit]) -> bool:
+    return bool(units) and all(unit.reason.get("strategy") == "random" for unit in units)
+
+
+def _seeded_unit_order_key(seed: int, unit_key: str) -> tuple[float, str]:
+    digest = hashlib.sha256(f"{seed}\x00unit_order\x00{unit_key}".encode()).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    return (rng.random(), unit_key)
+
+
 def _greedy_minute_pack(
     units: Sequence[ScoredUnit],
     *,
     max_expert_minutes: float,
     max_units: int | None = None,
+    seed: int | None = None,
 ) -> list[ScoredUnit]:
-    density_ranked = sorted(
-        units,
-        key=lambda u: (-_utility_density(u), -u.utility, u.unit_key),
-    )
+    if seed is not None and _is_random_strategy_units(units):
+        density_ranked = sorted(
+            units,
+            key=lambda u: _seeded_unit_order_key(seed, u.unit_key),
+        )
+    else:
+        density_ranked = sorted(
+            units,
+            key=lambda u: (-_utility_density(u), -u.utility, u.unit_key),
+        )
     selected: list[ScoredUnit] = []
     consumed = 0.0
     for unit in density_ranked:
@@ -233,6 +250,7 @@ class DeterministicTopKSamplingLaw:
                 units,
                 max_expert_minutes=max_minutes,
                 max_units=budget.max_units,
+                seed=seed,
             )
             return [
                 SampledUnit(
@@ -256,11 +274,15 @@ class DeterministicTopKSamplingLaw:
             for unit in units
         ) and all(unit.reason.get("unit_mode") != "group" for unit in units)
 
-        ordered = (
-            list(units)
-            if preserve_order
-            else sorted(units, key=lambda u: (-u.utility, u.unit_key))
-        )
+        if preserve_order:
+            ordered = list(units)
+        elif _is_random_strategy_units(units):
+            ordered = sorted(
+                units,
+                key=lambda u: (-u.utility, *_seeded_unit_order_key(seed, u.unit_key)),
+            )
+        else:
+            ordered = sorted(units, key=lambda u: (-u.utility, u.unit_key))
         chosen = ordered[:target_count]
         is_uniform_random = all(unit.reason.get("strategy") == "random" for unit in chosen)
         uniform_prob = target_count / len(units) if is_uniform_random else 1.0
@@ -441,7 +463,15 @@ class PoissonPPSSamplingLaw:
             seed=seed,
         )
         chosen_pairs = [(candidate_units[idx], probabilities[idx]) for idx in chosen_indices]
-        chosen_pairs.sort(key=lambda pair: (-pair[0].utility, pair[0].unit_key))
+        if _is_random_strategy_units(candidate_units):
+            chosen_pairs.sort(
+                key=lambda pair: (
+                    -pair[0].utility,
+                    *_seeded_unit_order_key(seed, pair[0].unit_key),
+                )
+            )
+        else:
+            chosen_pairs.sort(key=lambda pair: (-pair[0].utility, pair[0].unit_key))
 
         return [
             SampledUnit(
@@ -560,6 +590,12 @@ class StratifiedPropensitySamplingLaw:
             "Partitions eligible units by stratum with proportional, equal, or explicit "
             "quotas, redistributes excess quota, and runs Poisson PPS per stratum."
         ),
+        parameter_schema={
+            "properties": {
+                "stratum_quotas": {"type": "object"},
+                "allocation": {"type": "string", "enum": ["proportional", "equal"]},
+            }
+        },
         certified_propensity=True,
     )
 
@@ -599,6 +635,13 @@ class StratifiedPropensitySamplingLaw:
             by_stratum.setdefault(s_key, []).append(unit)
 
         strata_sizes = {s_key: len(members) for s_key, members in by_stratum.items()}
+        if explicit_quotas is not None:
+            unknown_strata = sorted(set(explicit_quotas) - set(by_stratum))
+            if unknown_strata:
+                raise ValidationError(
+                    "stratum_quotas references strata not present in the eligible pool: "
+                    + ", ".join(unknown_strata[:5])
+                )
         if budget.budget_mode == "expert_minutes":
             quotas = _allocate_conservative_minute_stratum_quotas(
                 by_stratum,
@@ -672,7 +715,12 @@ class StratifiedPropensitySamplingLaw:
                     )
                 )
 
-        combined.sort(key=lambda s: (-s.unit.utility, s.unit.unit_key))
+        if _is_random_strategy_units(units):
+            combined.sort(
+                key=lambda s: (-s.unit.utility, *_seeded_unit_order_key(seed, s.unit.unit_key))
+            )
+        else:
+            combined.sort(key=lambda s: (-s.unit.utility, s.unit.unit_key))
         return [
             SampledUnit(
                 unit=s.unit,

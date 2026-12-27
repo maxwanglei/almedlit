@@ -5,11 +5,7 @@ from __future__ import annotations
 import pytest
 
 from al_medlit.workflow import models
-from al_medlit.workflow.services.holdouts import (
-    input_schema_fields,
-    mapped_input_token,
-    protected_dataset_item_ids,
-)
+from al_medlit.workflow.services.holdouts import protected_dataset_item_ids
 from tests.test_training_preparation import _prepare, _request, _source
 
 _TEXT = {"type": "string"}
@@ -136,6 +132,8 @@ def test_protected_test_items_match_across_incomplete_schemas(client, db, name):
 
 
 def test_input_schema_fields_reads_properties_or_shorthand_keys():
+    from al_medlit.workflow.services.holdouts import input_schema_fields
+
     assert input_schema_fields({"properties": {"text": {}, "title": {}}}) == ["text", "title"]
     assert input_schema_fields({"required": ["text"], "properties": {"text": {}}}) == ["text"]
     assert input_schema_fields({"text": "string", "title": "string"}) == ["text", "title"]
@@ -145,6 +143,8 @@ def test_input_schema_fields_reads_properties_or_shorthand_keys():
 
 
 def test_mapped_input_token_hashes_only_present_fields():
+    from al_medlit.workflow.services.holdouts import mapped_input_token
+
     both = mapped_input_token({"text": "x", "title": "t"}, {"text": "text", "title": "title"})
     only_text = mapped_input_token({"text": "x"}, {"text": "text", "title": "title"})
     none_title = mapped_input_token(

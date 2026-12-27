@@ -192,6 +192,7 @@ def _submitted_keys(db: Session, run: models.FeedbackRun) -> set[str]:
             models.AnnotationRound.project_id == run.project_id,
             models.AnnotationRound.dataset_version_id.in_(related_versions),
             models.AnnotationRound.task_version_id == run.task_version_id,
+            models.AnnotationRound.status != "cancelled",
             models.RoundItem.project_id == run.project_id,
             models.RoundAnnotationDecision.decision_kind != "adjudication",
             models.RoundAnnotationDecision.id.in_(submitted_ids),

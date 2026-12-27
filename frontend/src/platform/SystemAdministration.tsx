@@ -483,17 +483,34 @@ function UsersAdministration(): ReactElement {
   const load = useCallback(async (): Promise<void> => {
     void refreshVersion;
     const requestId = ++loadIdRef.current;
+    let steppingBack = false;
     setLoading(true);
     setError(null);
     try {
       const nextPage = await listAdminUsers(query);
-      if (requestId === loadIdRef.current) setPage(nextPage);
+      if (requestId !== loadIdRef.current) return;
+      if (nextPage.items.length === 0 && nextPage.total > 0) {
+        const lastValidPage = Math.max(
+          1,
+          Math.ceil(nextPage.total / (nextPage.page_size || PAGE_SIZE)),
+        );
+        if ((query.page ?? 1) > lastValidPage) {
+          steppingBack = true;
+          setQuery((current) =>
+            (current.page ?? 1) > lastValidPage
+              ? { ...current, page: lastValidPage }
+              : current,
+          );
+          return;
+        }
+      }
+      setPage(nextPage);
     } catch (caught) {
       if (requestId === loadIdRef.current) {
         setError(messageFrom(caught, "Users could not be loaded."));
       }
     } finally {
-      if (requestId === loadIdRef.current) setLoading(false);
+      if (requestId === loadIdRef.current && !steppingBack) setLoading(false);
     }
   }, [query, refreshVersion]);
 

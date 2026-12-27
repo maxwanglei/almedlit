@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from sqlalchemy import tuple_
 from sqlalchemy.orm import Session
@@ -21,6 +22,56 @@ from .preparation import (
 
 _NON_TEST_SPLITS = {"train", "validation", "pool"}
 _VERSION_QUERY_BATCH_SIZE = 400
+_JSON_SCHEMA_KEYWORDS = frozenset({
+    "$schema",
+    "$id",
+    "$ref",
+    "$defs",
+    "definitions",
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "const",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "patternProperties",
+    "minProperties",
+    "maxProperties",
+})
+
+
+def input_schema_fields(schema: Any) -> list[str]:
+    """Return input field names from either a JSON Schema or shorthand field map."""
+    if not isinstance(schema, dict):
+        return []
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        return [key for key in properties if isinstance(key, str) and key]
+    if any(key in _JSON_SCHEMA_KEYWORDS for key in schema):
+        return []
+    return [key for key in schema if isinstance(key, str) and key]
+
+
+def mapped_input_token(payload: Any, mapping: Mapping[str, str]) -> str | None:
+    """Hash present mapped input fields into a canonical identity token."""
+    if not isinstance(payload, dict) or not mapping:
+        return None
+    mapped = {
+        target: payload[source]
+        for target, source in mapping.items()
+        if source in payload and payload[source] is not None
+    }
+    if not mapped:
+        if all(source in payload for source in mapping.values()):
+            mapped = {target: payload[source] for target, source in mapping.items()}
+        else:
+            return None
+    return f"input:{_canonical_hash(mapped)}"
 
 
 def lock_holdout_policy(db: Session, project_id: int) -> None:
@@ -168,11 +219,8 @@ def protected_dataset_item_ids(
     }
     task = db.get(models.TaskVersion, task_version_id)
     schema = task.input_schema if task is not None else {}
-    fields = schema.get("properties") if "type" in schema else schema
-    input_mapping = (
-        {field: field for field in fields}
-        if isinstance(fields, dict) and fields else {"text": "text"}
-    )
+    fields = input_schema_fields(schema)
+    input_mapping = {field: field for field in fields} if fields else {"text": "text"}
     for version_id, version in versions.items():
         current = [item for item in candidates.values() if item.dataset_version_id == version_id]
         constraints = source_split_constraints(
@@ -256,9 +304,10 @@ def source_split_constraints(
     identity_tokens: set[str] = set()
     for item in items:
         ids, tokens = _item_identity(dataset_version, item, current_provenance)
-        if input_mapping and all(field in item.payload for field in input_mapping.values()):
-            payload = {target: item.payload[field] for target, field in input_mapping.items()}
-            tokens.add(f"input:{_canonical_hash(payload)}")
+        if input_mapping:
+            token = mapped_input_token(item.payload, input_mapping)
+            if token is not None:
+                tokens.add(token)
         identities.append((item, ids, tokens))
         identity_ids.update(ids)
         identity_tokens.update(tokens)
@@ -272,11 +321,30 @@ def source_split_constraints(
         )
     learning_ids: set[int] = set()
     learning_tokens: set[str] = set()
-    mapped_inputs = None
+    mapped_inputs: list[tuple[str, list[Any]]] | None = None
     if input_mapping:
-        target, source_field = next(iter(input_mapping.items()))
-        values = [item.payload[source_field] for item in items if source_field in item.payload]
-        mapped_inputs = (target, list({_canonical_hash(value): value for value in values}.values()))
+        mapped_inputs = []
+        has_all_none_item = any(
+            isinstance(item.payload, dict)
+            and all(
+                source_field in item.payload and item.payload[source_field] is None
+                for source_field in input_mapping.values()
+            )
+            for item in items
+        )
+        for target, source_field in input_mapping.items():
+            values = [
+                item.payload[source_field]
+                for item in items
+                if isinstance(item.payload, dict)
+                and source_field in item.payload
+                and item.payload[source_field] is not None
+            ]
+            if has_all_none_item:
+                values.append(None)
+            if values:
+                deduped = list({_canonical_hash(value): value for value in values}.values())
+                mapped_inputs.append((target, deduped))
     for record in historical_assignments(
         db, dataset_version.project_id, task_version_id, training_only=True,
         identity_ids=identity_ids, identity_tokens=identity_tokens,
@@ -286,14 +354,25 @@ def source_split_constraints(
         ids, tokens = _item_identity(
             record.version, item, {item.stable_key: record.provenance}
         )
-        if input_mapping:
-            fields = {
-                target: target if target in item.payload else record.input_field
+        if input_mapping and isinstance(item.payload, dict):
+            hist_mapping = {
+                target: target
                 for target in input_mapping
+                if target in item.payload and item.payload[target] is not None
             }
-            if all(isinstance(field, str) and field in item.payload for field in fields.values()):
-                payload = {target: item.payload[field] for target, field in fields.items()}
-                tokens.add(f"input:{_canonical_hash(payload)}")
+            if not hist_mapping and all(target in item.payload for target in input_mapping):
+                hist_mapping = {target: target for target in input_mapping}
+            if (
+                not hist_mapping
+                and len(input_mapping) == 1
+                and isinstance(record.input_field, str)
+                and record.input_field in item.payload
+                and item.payload[record.input_field] is not None
+            ):
+                hist_mapping = {next(iter(input_mapping)): record.input_field}
+            token = mapped_input_token(item.payload, hist_mapping)
+            if token is not None:
+                tokens.add(token)
         if record.protected:
             protected_ids.update(ids)
             protected_tokens.update(tokens)

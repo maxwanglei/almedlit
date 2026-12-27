@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from al_medlit.core.storage import ObjectStorage
@@ -69,13 +70,51 @@ def _record_orphan_safely(db: Session, storage_key: str, error: BaseException) -
         db.rollback()
 
 
+def _iso_utc(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _record_cleanup_failure_safely(
+    db: Session,
+    run_id: int,
+    *,
+    error: BaseException,
+    now: datetime,
+    failure_backoff_seconds: int,
+) -> None:
+    try:
+        run = lock_inference_run(db, run_id)
+        if not _is_cleanup_eligible(run):
+            db.rollback()
+            return
+        retry_after = now + timedelta(seconds=max(0, failure_backoff_seconds))
+        failure_count = int(run.metrics.get("remote_cleanup_failure_count") or 0) + 1
+        run.metrics = {
+            **run.metrics,
+            "remote_cleanup_failed_at": _iso_utc(now),
+            "remote_cleanup_retry_after": _iso_utc(retry_after),
+            "remote_cleanup_failure_count": failure_count,
+            "remote_cleanup_last_error": (str(error) or type(error).__name__)[:500],
+        }
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Unable to record remote cleanup backoff for run %s", run_id)
+    finally:
+        db.rollback()
+
+
 def cleanup_remote_inference_jobs(
     db: Session,
     storage: ObjectStorage,
     *,
     limit: int = 100,
+    now: datetime | None = None,
+    failure_backoff_seconds: int = 3600,
 ) -> int:
-    cutoff = datetime.now(UTC) - timedelta(days=7)
+    effective_now = now or datetime.now(UTC)
+    cutoff = effective_now - timedelta(days=7)
+    now_iso = _iso_utc(effective_now)
     candidates = [
         _CleanupCandidate(
             run_id=run.id,
@@ -105,8 +144,12 @@ def cleanup_remote_inference_jobs(
                     )
                 ),
                 InferenceRun.metrics["remote_cleanup_completed_at"].as_string().is_(None),
+                or_(
+                    InferenceRun.metrics["remote_cleanup_retry_after"].as_string().is_(None),
+                    InferenceRun.metrics["remote_cleanup_retry_after"].as_string() <= now_iso,
+                ),
             )
-            .order_by(InferenceRun.id)
+            .order_by(InferenceRun.completed_at.asc(), InferenceRun.id.asc())
             .limit(min(max(limit, 1), 1000))
             .all()
         )
@@ -186,16 +229,25 @@ def cleanup_remote_inference_jobs(
             if not _is_cleanup_eligible(run):
                 db.rollback()
                 continue
-            run.metrics = {
-                **run.metrics,
-                "remote_cleanup_completed_at": datetime.now(UTC).isoformat(),
-            }
+            updated_metrics = dict(run.metrics)
+            updated_metrics.pop("remote_cleanup_retry_after", None)
+            updated_metrics.pop("remote_cleanup_failed_at", None)
+            updated_metrics.pop("remote_cleanup_last_error", None)
+            updated_metrics["remote_cleanup_completed_at"] = _iso_utc(effective_now)
+            run.metrics = updated_metrics
             db.commit()
             cleaned += 1
         except Exception as exc:
             db.rollback()
             if uploaded_key is not None:
                 _record_orphan_safely(db, uploaded_key, exc)
+            _record_cleanup_failure_safely(
+                db,
+                candidate.run_id,
+                error=exc,
+                now=effective_now,
+                failure_backoff_seconds=failure_backoff_seconds,
+            )
             logger.exception("Unable to clean remote inference run %s", candidate.run_id)
     detached_profiles = [
         _DetachedComputeProfile(

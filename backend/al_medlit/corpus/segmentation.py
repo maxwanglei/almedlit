@@ -15,10 +15,12 @@ from typing import Any
 
 from pydantic import ValidationError as PydanticValidationError
 
+from al_medlit.core.exceptions import ValidationError
 from al_medlit.corpus.schemas import TableSectionLocator
 
 SEGMENTER_NAME = "builtin"
 SEGMENTER_VERSION = "1.0.0"
+MAX_SECTION_KIND_LENGTH = 40
 
 _BLANK_LINES = re.compile(r"(?:\r?\n[ \t]*){2,}")
 _CLOSING_PUNCTUATION = frozenset('"\'\u2019\u201d)]}')
@@ -82,7 +84,30 @@ class SegmentedDocument:
     sentence_count: int
 
 
+def validate_clean_text(value: str, field_name: str = "text") -> str:
+    """Reject NUL bytes and lone UTF-16 surrogates with a 422 ValidationError."""
+    if "\x00" in value:
+        raise ValidationError(f"{field_name} must not contain NUL bytes")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            f"{field_name} must not contain lone UTF-16 surrogates"
+        ) from exc
+    return value
+
+
+def _validate_section_kind(value: str) -> str:
+    validate_clean_text(value, "section_kind")
+    if len(value) > MAX_SECTION_KIND_LENGTH:
+        raise ValidationError(
+            f"section_kind must be at most {MAX_SECTION_KIND_LENGTH} characters"
+        )
+    return value
+
+
 def text_sha256(text: str) -> str:
+    validate_clean_text(text, "text")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -218,12 +243,15 @@ def _valid_jats_blocks(
         if section_title is not None and not isinstance(section_title, str):
             return []
         section_kind = raw.get("section_kind")
-        if section_kind is not None and not isinstance(section_kind, str):
-            return []
+        if section_kind is not None:
+            if not isinstance(section_kind, str):
+                return []
+            _validate_section_kind(section_kind)
         trimmed_start, trimmed_end = _trim_span(text, start, end)
         if trimmed_start >= trimmed_end:
             return []
-        if not _sentence_spans_in_range(text, start, end):
+        sentence_spans = _sentence_spans_in_range(text, start, end)
+        if not sentence_spans:
             return []
         expected_hash = raw.get("text_hash")
         if expected_hash is not None and (
@@ -231,7 +259,7 @@ def _valid_jats_blocks(
             or expected_hash != text_sha256(text[start:end])
         ):
             return []
-        blocks.append(raw)
+        blocks.append({**raw, "_sentence_spans": sentence_spans})
         previous_end = end
     return blocks
 
@@ -344,6 +372,7 @@ def segment_document(
     locators. Invalid or absent metadata safely falls back to one unknown
     section, rather than inventing section headings from prose.
     """
+    validate_clean_text(text, "text")
     paragraph_specs = _valid_jats_blocks(text, source_metadata)
     is_jats = bool(paragraph_specs)
     if not paragraph_specs:
@@ -411,9 +440,12 @@ def segment_document(
         for within_section_ordinal, spec in enumerate(specs):
             start = int(spec["start_offset"])
             end = int(spec["end_offset"])
+            sentence_spans = spec.get("_sentence_spans")
+            if sentence_spans is None:
+                sentence_spans = _sentence_spans_in_range(text, start, end)
             sentences: list[SegmentedSentence] = []
             for within_paragraph_ordinal, (sentence_start, sentence_end) in enumerate(
-                _sentence_spans_in_range(text, start, end)
+                sentence_spans
             ):
                 sentences.append(
                     SegmentedSentence(
@@ -421,7 +453,9 @@ def segment_document(
                         paragraph_ordinal=within_paragraph_ordinal,
                         start_offset=sentence_start,
                         end_offset=sentence_end,
-                        text_hash=text_sha256(text[sentence_start:sentence_end]),
+                        text_hash=hashlib.sha256(
+                            text[sentence_start:sentence_end].encode("utf-8")
+                        ).hexdigest(),
                     )
                 )
                 sentence_ordinal += 1
@@ -444,7 +478,9 @@ def segment_document(
         raw_title = first.get("section_title")
         title = str(raw_title).strip() if raw_title else (path[-1] if path else None)
         first_locator = first.get("locator")
-        resolved_kind = str(first.get("section_kind") or ("jats" if is_jats else "unknown"))
+        resolved_kind = _validate_section_kind(
+            str(first.get("section_kind") or ("jats" if is_jats else "unknown"))
+        )
         base_section_locator: dict[str, Any] = {
             "format": "jats" if is_jats else "plain",
             "first_block": dict(first_locator) if isinstance(first_locator, dict) else {},

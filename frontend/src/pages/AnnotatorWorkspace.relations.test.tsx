@@ -455,3 +455,46 @@ it("updates SVG arc label and color reactively after relabeling a relation", asy
   expect(updatedArc.querySelector("text")?.textContent).toBe("Treats");
   expect(updatedArc.querySelector("text")?.getAttribute("fill")).toBe("#b54d3c");
 });
+
+it("recomputes relation arcs and reattaches ResizeObserver when switching back to document pane on narrow viewports", () => {
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: query === "(max-width: 1120px)",
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: () => false,
+  }));
+  const observe = vi.fn();
+  const disconnect = vi.fn();
+  Object.defineProperty(globalThis, "ResizeObserver", {
+    configurable: true,
+    value: class {
+      observe = observe;
+      disconnect = disconnect;
+    },
+  });
+
+  window.history.replaceState(null, "", `${workspaceUrl(1, 12)}&pane=queue`);
+  const { container } = render(<Harness constrained />);
+
+  // Document pane is not mounted yet on narrow viewport.
+  expect(observe).not.toHaveBeenCalled();
+  expect(container.querySelectorAll(".aw-arc-hit")).toHaveLength(0);
+
+  // Switching to Document mounts readPaneRef -> must attach ResizeObserver and compute arcs.
+  fireEvent.click(screen.getByRole("tab", { name: "Document" }));
+  expect(observe).toHaveBeenCalledTimes(1);
+  expect(container.querySelectorAll(".aw-arc-hit")).toHaveLength(1);
+
+  // Switching away disconnects ResizeObserver; returning re-observes and keeps arcs rendered.
+  fireEvent.click(screen.getByRole("tab", { name: "Review" }));
+  expect(disconnect).toHaveBeenCalledTimes(1);
+  expect(container.querySelectorAll(".aw-arc-hit")).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("tab", { name: "Document" }));
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(container.querySelectorAll(".aw-arc-hit")).toHaveLength(1);
+});

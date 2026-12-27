@@ -11,6 +11,7 @@ from al_medlit.training.run_execution import reconcile_stale_training_runs
 
 logger = logging.getLogger(__name__)
 RECONCILIATION_INTERVAL_SECONDS = 60
+EAGER_STARTUP_DELAY_SECONDS = 60.0
 SHUTDOWN_GRACE_SECONDS = 5
 
 
@@ -28,7 +29,12 @@ def _run_eager_schedules(stop_requested: Event) -> None:
         for item in app.conf.beat_schedule.values()
         if item["task"] not in already_running
     }
-    due = {name: time.monotonic() + interval for name, interval in schedules.items()}
+    startup_delay = max(0.0, float(EAGER_STARTUP_DELAY_SECONDS))
+    started_at = time.monotonic()
+    due = {
+        name: started_at + min(interval, startup_delay)
+        for name, interval in schedules.items()
+    }
     while not stop_requested.wait(1):
         for name, interval in schedules.items():
             if stop_requested.is_set():

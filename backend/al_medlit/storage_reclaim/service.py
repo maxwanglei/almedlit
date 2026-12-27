@@ -273,6 +273,7 @@ def storage_key_is_referenced(
     storage_key: str,
     *,
     include_purged_blobs: bool = True,
+    lock_blobs: bool = True,
 ) -> bool:
     from al_medlit.lineage.models import LineageArtifact
     from al_medlit.model_artifacts.models import ArtifactBlob
@@ -288,7 +289,10 @@ def storage_key_is_referenced(
         return blobs.first() is not None
     from al_medlit.model_artifacts.service import _blob_has_live_package_reference
 
+    blob_query = blobs.order_by(ArtifactBlob.id).populate_existing()
+    if lock_blobs:
+        blob_query = blob_query.with_for_update()
     return any(
         blob.status != "purged" or _blob_has_live_package_reference(db, blob.id)
-        for blob in blobs.populate_existing().with_for_update()
+        for blob in blob_query
     )

@@ -14,6 +14,7 @@ export interface StructuredFieldSpec {
   enumValues: string[] | null;
   required: boolean;
   nullable: boolean;
+  hasExplicitType?: boolean;
 }
 
 export type ConceptMappingRelation =
@@ -151,6 +152,7 @@ export function extractStructuredFields(
       enumValues,
       required,
       nullable,
+      hasExplicitType: rawType !== undefined,
     };
   });
 }
@@ -182,54 +184,316 @@ function detectStructuredShapeMode(
   return "single_or_records";
 }
 
-function emptyStructuredRow(fields: StructuredFieldSpec[]): Record<string, unknown> {
-  const row: Record<string, unknown> = {};
-  for (const field of fields) {
-    row[field.name] = "";
-  }
-  return row;
+type StructuredContainerKind = "bare" | "records_wrapper" | "array";
+
+interface StructuredRowMeta {
+  rawRecord: Record<string, unknown>;
+  usesFieldsWrapper: boolean;
+  rawFieldsObject: Record<string, unknown> | null;
+  values: Record<string, unknown>;
 }
 
-function normalizeStructuredRows(
+interface StructuredDocument {
+  container: StructuredContainerKind;
+  wrapperExtras: Record<string, unknown>;
+  rows: StructuredRowMeta[];
+  explicitEmpty: boolean;
+}
+
+function emptyStructuredRowMeta(): StructuredRowMeta {
+  return {
+    rawRecord: {},
+    usesFieldsWrapper: false,
+    rawFieldsObject: null,
+    values: {},
+  };
+}
+
+function toStructuredRowMeta(
+  rec: Record<string, unknown>,
+  fields: StructuredFieldSpec[],
+  hasFieldsField: boolean,
+): StructuredRowMeta {
+  const usesFieldsWrapper = isPlainRecord(rec.fields) && !hasFieldsField;
+  const rawFieldsObject = usesFieldsWrapper
+    ? { ...(rec.fields as Record<string, unknown>) }
+    : null;
+  const source = usesFieldsWrapper ? (rec.fields as Record<string, unknown>) : rec;
+  const values: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(source, field.name)) {
+      values[field.name] = source[field.name];
+    }
+  }
+  return {
+    rawRecord: { ...rec },
+    usesFieldsWrapper,
+    rawFieldsObject,
+    values,
+  };
+}
+
+function defaultContainerForShape(
+  shapeMode: StructuredShapeMode,
+): StructuredContainerKind {
+  if (shapeMode === "array") return "array";
+  if (shapeMode === "records_wrapper") return "records_wrapper";
+  return "bare";
+}
+
+function parseStructuredDocument(
   rawValue: string,
   fields: StructuredFieldSpec[],
-): Record<string, unknown>[] {
+  shapeMode: StructuredShapeMode,
+  strict: boolean,
+): StructuredDocument {
+  const defaultContainer = defaultContainerForShape(shapeMode);
   if (!rawValue.trim()) {
-    return [emptyStructuredRow(fields)];
+    return {
+      container: defaultContainer,
+      wrapperExtras: {},
+      rows: [emptyStructuredRowMeta()],
+      explicitEmpty: false,
+    };
   }
+
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(rawValue);
-    let rawRecords: unknown[] = [];
-    if (Array.isArray(parsed)) {
-      rawRecords = parsed;
-    } else if (isPlainRecord(parsed)) {
-      if (Array.isArray(parsed.records) && !fields.some((f) => f.name === "records")) {
-        rawRecords = parsed.records;
-      } else {
-        rawRecords = [parsed];
+    parsed = JSON.parse(rawValue);
+  } catch {
+    if (strict) {
+      throw new Error("The annotation must be valid JSON for this task.");
+    }
+    return {
+      container: defaultContainer,
+      wrapperExtras: {},
+      rows: [emptyStructuredRowMeta()],
+      explicitEmpty: false,
+    };
+  }
+
+  const hasRecordsField = fields.some((f) => f.name === "records");
+  const hasFieldsField = fields.some((f) => f.name === "fields");
+
+  if (Array.isArray(parsed)) {
+    const container: StructuredContainerKind =
+      shapeMode === "records_wrapper" ? "records_wrapper" : "array";
+    if (parsed.length === 0) {
+      return {
+        container,
+        wrapperExtras: {},
+        rows: [],
+        explicitEmpty: true,
+      };
+    }
+    const rows = parsed
+      .filter(isPlainRecord)
+      .map((rec) => toStructuredRowMeta(rec, fields, hasFieldsField));
+    return {
+      container,
+      wrapperExtras: {},
+      rows: rows.length > 0 ? rows : [emptyStructuredRowMeta()],
+      explicitEmpty: false,
+    };
+  }
+
+  if (isPlainRecord(parsed)) {
+    if (Array.isArray(parsed.records) && !hasRecordsField) {
+      const wrapperExtras: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(parsed)) {
+        if (key !== "records") {
+          wrapperExtras[key] = val;
+        }
+      }
+      const container: StructuredContainerKind =
+        shapeMode === "array" ? "array" : "records_wrapper";
+      if (parsed.records.length === 0) {
+        return {
+          container,
+          wrapperExtras,
+          rows: [],
+          explicitEmpty: true,
+        };
+      }
+      const rows = parsed.records
+        .filter(isPlainRecord)
+        .map((rec) => toStructuredRowMeta(rec, fields, hasFieldsField));
+      return {
+        container,
+        wrapperExtras,
+        rows: rows.length > 0 ? rows : [emptyStructuredRowMeta()],
+        explicitEmpty: false,
+      };
+    }
+
+    return {
+      container: defaultContainer,
+      wrapperExtras: {},
+      rows: [toStructuredRowMeta(parsed, fields, hasFieldsField)],
+      explicitEmpty: false,
+    };
+  }
+
+  return {
+    container: defaultContainer,
+    wrapperExtras: {},
+    rows: [emptyStructuredRowMeta()],
+    explicitEmpty: false,
+  };
+}
+
+function rebuildStructuredRecord(
+  meta: StructuredRowMeta,
+  fields: StructuredFieldSpec[],
+  fieldValues: Record<string, unknown>,
+): Record<string, unknown> {
+  const knownFieldNames = new Set(fields.map((f) => f.name));
+  if (meta.usesFieldsWrapper) {
+    const nextInner: Record<string, unknown> = {};
+    if (meta.rawFieldsObject) {
+      for (const [key, val] of Object.entries(meta.rawFieldsObject)) {
+        if (!knownFieldNames.has(key)) {
+          nextInner[key] = val;
+        }
       }
     }
-    const rows = rawRecords
-      .filter(isPlainRecord)
-      .map((rec) => {
-        const source =
-          isPlainRecord(rec.fields) && !fields.some((f) => f.name === "fields")
-            ? rec.fields
-            : rec;
-        const next: Record<string, unknown> = {};
-        for (const field of fields) {
-          const val = source[field.name];
-          next[field.name] = val === undefined || val === null ? "" : String(val);
-        }
-        if (Array.isArray(rec.anchors)) {
-          next.anchors = rec.anchors;
-        }
-        return next;
-      });
-    return rows.length > 0 ? rows : [emptyStructuredRow(fields)];
-  } catch {
-    return [emptyStructuredRow(fields)];
+    for (const field of fields) {
+      if (Object.prototype.hasOwnProperty.call(fieldValues, field.name)) {
+        nextInner[field.name] = fieldValues[field.name];
+      }
+    }
+    return {
+      ...meta.rawRecord,
+      fields: nextInner,
+    };
   }
+
+  const nextRec: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(meta.rawRecord)) {
+    if (!knownFieldNames.has(key)) {
+      nextRec[key] = val;
+    }
+  }
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(fieldValues, field.name)) {
+      nextRec[field.name] = fieldValues[field.name];
+    }
+  }
+  return nextRec;
+}
+
+function serializeStructuredContainer(
+  doc: StructuredDocument,
+  shapeMode: StructuredShapeMode,
+  records: Record<string, unknown>[],
+): unknown {
+  if (shapeMode === "array") {
+    return records;
+  }
+  if (shapeMode === "records_wrapper") {
+    return { ...doc.wrapperExtras, records };
+  }
+  if (doc.container === "array") {
+    return records;
+  }
+  if (doc.container === "records_wrapper") {
+    return { ...doc.wrapperExtras, records };
+  }
+  if (records.length === 1) {
+    return records[0];
+  }
+  return { ...doc.wrapperExtras, records };
+}
+
+function parseStructuredFieldValue(
+  field: StructuredFieldSpec,
+  hasKey: boolean,
+  raw: unknown,
+  prefix: string,
+): { include: true; value: unknown } | { include: false } {
+  if (!hasKey || raw === undefined) {
+    if (field.required) {
+      if (field.nullable) {
+        return { include: true, value: null };
+      }
+      throw new Error(`${prefix}Enter a value for ${field.label}.`);
+    }
+    return { include: false };
+  }
+
+  if (raw === null) {
+    if (field.nullable) {
+      return { include: true, value: null };
+    }
+    throw new Error(`${prefix}Enter a value for ${field.label}.`);
+  }
+
+  if (field.enumValues && field.enumValues.length > 0) {
+    if (typeof raw !== "string") {
+      throw new Error(`${prefix}Select a valid value for ${field.label}.`);
+    }
+    if (!field.enumValues.includes(raw)) {
+      if (raw === "" && field.required && !field.nullable) {
+        throw new Error(`${prefix}Enter a value for ${field.label}.`);
+      }
+      throw new Error(`${prefix}Select a valid value for ${field.label}.`);
+    }
+    return { include: true, value: raw };
+  }
+
+  if (field.type === "number" || field.type === "integer") {
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw)) {
+        throw new Error(`${prefix}Enter a valid number for ${field.label}.`);
+      }
+      if (field.type === "integer" && !Number.isInteger(raw)) {
+        throw new Error(`${prefix}Enter a whole number for ${field.label}.`);
+      }
+      return { include: true, value: raw };
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        if (field.required && !field.nullable) {
+          throw new Error(`${prefix}Enter a value for ${field.label}.`);
+        }
+        if (field.required && field.nullable) {
+          return { include: true, value: null };
+        }
+        throw new Error(`${prefix}Enter a valid number for ${field.label}.`);
+      }
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric)) {
+        throw new Error(`${prefix}Enter a valid number for ${field.label}.`);
+      }
+      if (field.type === "integer" && !Number.isInteger(numeric)) {
+        throw new Error(`${prefix}Enter a whole number for ${field.label}.`);
+      }
+      return { include: true, value: numeric };
+    }
+    throw new Error(`${prefix}Enter a valid number for ${field.label}.`);
+  }
+
+  if (field.type === "boolean") {
+    if (typeof raw === "boolean") {
+      return { include: true, value: raw };
+    }
+    if (raw === "true") {
+      return { include: true, value: true };
+    }
+    if (raw === "false") {
+      return { include: true, value: false };
+    }
+    throw new Error(`${prefix}Select true or false for ${field.label}.`);
+  }
+
+  if (typeof raw === "string") {
+    return { include: true, value: raw };
+  }
+  if (!field.hasExplicitType) {
+    return { include: true, value: raw };
+  }
+  throw new Error(`${prefix}Enter a value for ${field.label}.`);
 }
 
 export function formatStructuredEditorValue(
@@ -260,79 +524,38 @@ export function parseStructuredRecordOutput(
   }
 
   const shapeMode = detectStructuredShapeMode(task.output_schema);
-  let rows: Record<string, unknown>[];
-  if (!editorText.trim()) {
-    rows = [emptyStructuredRow(fields)];
-  } else {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(editorText);
-    } catch {
-      throw new Error("The annotation must be valid JSON for this task.");
-    }
-    if (Array.isArray(parsed)) {
-      if (parsed.length === 0 && (shapeMode === "array" || shapeMode === "records_wrapper")) {
-        return shapeMode === "records_wrapper" ? { records: [] } : [];
-      }
-      rows = normalizeStructuredRows(editorText, fields);
-    } else if (
-      isPlainRecord(parsed) &&
-      Array.isArray(parsed.records) &&
-      parsed.records.length === 0 &&
-      (shapeMode === "array" || shapeMode === "records_wrapper")
-    ) {
-      return shapeMode === "records_wrapper" ? { records: [] } : [];
-    } else {
-      rows = normalizeStructuredRows(editorText, fields);
-    }
+  const doc = parseStructuredDocument(editorText, fields, shapeMode, true);
+
+  if (
+    doc.explicitEmpty &&
+    (shapeMode === "array" ||
+      shapeMode === "records_wrapper" ||
+      doc.container === "array" ||
+      doc.container === "records_wrapper")
+  ) {
+    return serializeStructuredContainer(doc, shapeMode, []);
   }
 
-  const builtRecords = rows.map((row, rowIndex) => {
-    const prefix = rows.length > 1 ? `Record ${rowIndex + 1}: ` : "";
-    const record: Record<string, unknown> = {};
+  const rowsToBuild = doc.rows.length > 0 ? doc.rows : [emptyStructuredRowMeta()];
+  const builtRecords = rowsToBuild.map((meta, rowIndex) => {
+    const prefix = rowsToBuild.length > 1 ? `Record ${rowIndex + 1}: ` : "";
+    const parsedFieldValues: Record<string, unknown> = {};
     for (const field of fields) {
-      const raw = row[field.name];
-      const str = raw === undefined || raw === null ? "" : String(raw).trim();
-      if (!str) {
-        if (field.required && !field.nullable) {
-          throw new Error(`${prefix}Enter a value for ${field.label}.`);
-        }
-        if (field.nullable) {
-          record[field.name] = null;
-        }
-        continue;
-      }
-      if (field.type === "number" || field.type === "integer") {
-        const numeric = Number(str);
-        if (!Number.isFinite(numeric)) {
-          throw new Error(`${prefix}Enter a valid number for ${field.label}.`);
-        }
-        if (field.type === "integer" && !Number.isInteger(numeric)) {
-          throw new Error(`${prefix}Enter a whole number for ${field.label}.`);
-        }
-        record[field.name] = numeric;
-      } else if (field.type === "boolean") {
-        record[field.name] = str === "true";
-      } else {
-        record[field.name] = str;
+      const hasKey = Object.prototype.hasOwnProperty.call(meta.values, field.name);
+      const result = parseStructuredFieldValue(
+        field,
+        hasKey,
+        meta.values[field.name],
+        prefix,
+      );
+      if (result.include) {
+        parsedFieldValues[field.name] = result.value;
       }
     }
-    if (Array.isArray(row.anchors)) {
-      record.anchors = row.anchors;
-    }
-    return record;
+    return rebuildStructuredRecord(meta, fields, parsedFieldValues);
   });
 
-  if (shapeMode === "array") {
-    return builtRecords;
-  }
-  if (shapeMode === "records_wrapper") {
-    return { records: builtRecords };
-  }
-  if (builtRecords.length === 1) {
-    return builtRecords[0];
-  }
-  return { records: builtRecords };
+  return serializeStructuredContainer(doc, shapeMode, builtRecords);
 }
 
 export function StructuredRecordEditor({
@@ -355,55 +578,80 @@ export function StructuredRecordEditor({
     shapeMode === "records_wrapper" ||
     task.output_schema.additionalProperties !== false;
 
-  const isExplicitEmptyList = (() => {
-    if (!value.trim()) return false;
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return (
-        (Array.isArray(parsed) && parsed.length === 0) ||
-        (isPlainRecord(parsed) &&
-          Array.isArray(parsed.records) &&
-          parsed.records.length === 0)
-      );
-    } catch {
-      return false;
-    }
-  })();
-
-  const rows = isExplicitEmptyList ? [] : normalizeStructuredRows(value, fields);
+  const doc = parseStructuredDocument(value, fields, shapeMode, false);
+  const rows = doc.explicitEmpty ? [] : doc.rows;
 
   const contextFields = fields.filter(
     (field) => field.role === "identifier" || field.role === "condition",
   );
   const valueFields = fields.filter((field) => field.role === "value");
 
-  function commitRows(nextRows: Record<string, unknown>[]): void {
-    if (shapeMode === "records_wrapper") {
-      onChange(JSON.stringify({ records: nextRows }));
-    } else if (shapeMode === "array" || nextRows.length !== 1) {
-      onChange(JSON.stringify(nextRows));
-    } else {
-      onChange(JSON.stringify(nextRows[0]));
-    }
+  function commitRows(nextRows: StructuredRowMeta[]): void {
+    const serializedRecords = nextRows.map((meta) =>
+      rebuildStructuredRecord(meta, fields, meta.values),
+    );
+    const payload = serializeStructuredContainer(doc, shapeMode, serializedRecords);
+    onChange(JSON.stringify(payload));
   }
 
-  function updateCell(rowIndex: number, fieldName: string, nextVal: string): void {
-    const nextRows = rows.map((row, idx) =>
-      idx === rowIndex ? { ...row, [fieldName]: nextVal } : row,
-    );
+  function updateCell(rowIndex: number, field: StructuredFieldSpec, nextVal: string): void {
+    const nextRows = rows.map((meta, idx) => {
+      if (idx !== rowIndex) return meta;
+      const nextValues = { ...meta.values };
+      const prevVal = meta.values[field.name];
+      if (field.type === "boolean") {
+        if (nextVal === "true") {
+          nextValues[field.name] = true;
+        } else if (nextVal === "false") {
+          nextValues[field.name] = false;
+        } else if (field.nullable && prevVal === null) {
+          nextValues[field.name] = null;
+        } else {
+          delete nextValues[field.name];
+        }
+      } else if (field.enumValues && field.enumValues.length > 0) {
+        if (nextVal !== "") {
+          nextValues[field.name] = nextVal;
+        } else if (field.nullable && prevVal === null) {
+          nextValues[field.name] = null;
+        } else {
+          delete nextValues[field.name];
+        }
+      } else if (field.type === "number" || field.type === "integer") {
+        if (nextVal === "") {
+          if (field.nullable && prevVal === null) {
+            nextValues[field.name] = null;
+          } else {
+            delete nextValues[field.name];
+          }
+        } else {
+          nextValues[field.name] = nextVal;
+        }
+      } else if (nextVal === "") {
+        if (field.nullable && prevVal === null) {
+          nextValues[field.name] = null;
+        } else {
+          delete nextValues[field.name];
+        }
+      } else {
+        nextValues[field.name] = nextVal;
+      }
+      return {
+        ...meta,
+        values: nextValues,
+      };
+    });
     commitRows(nextRows);
   }
 
   function renderFieldControl(
     field: StructuredFieldSpec,
-    row: Record<string, unknown>,
+    rowMeta: StructuredRowMeta,
     rowIndex: number,
     isFirstInput: boolean,
   ): React.ReactElement {
-    const cellVal =
-      row[field.name] === undefined || row[field.name] === null
-        ? ""
-        : String(row[field.name]);
+    const rawVal = rowMeta.values[field.name];
+    const cellVal = rawVal === undefined || rawVal === null ? "" : String(rawVal);
     const inputId = isFirstInput
       ? "round-annotation-input"
       : `structured-field-${rowIndex}-${field.name}`;
@@ -423,7 +671,7 @@ export function StructuredRecordEditor({
             aria-label={ariaLabel}
             disabled={disabled}
             value={cellVal}
-            onChange={(event) => updateCell(rowIndex, field.name, event.target.value)}
+            onChange={(event) => updateCell(rowIndex, field, event.target.value)}
           >
             <option value="">Select {field.label.toLowerCase()}</option>
             {field.enumValues.map((opt) => (
@@ -448,7 +696,7 @@ export function StructuredRecordEditor({
             aria-label={ariaLabel}
             disabled={disabled}
             value={cellVal}
-            onChange={(event) => updateCell(rowIndex, field.name, event.target.value)}
+            onChange={(event) => updateCell(rowIndex, field, event.target.value)}
           >
             <option value="">Select</option>
             <option value="true">True</option>
@@ -471,7 +719,7 @@ export function StructuredRecordEditor({
           step={field.type === "integer" ? "1" : field.type === "number" ? "any" : undefined}
           disabled={disabled}
           value={cellVal}
-          onChange={(event) => updateCell(rowIndex, field.name, event.target.value)}
+          onChange={(event) => updateCell(rowIndex, field, event.target.value)}
         />
       </label>
     );
@@ -549,7 +797,7 @@ export function StructuredRecordEditor({
           type="button"
           className="platform-text-action"
           disabled={disabled}
-          onClick={() => commitRows([...rows, emptyStructuredRow(fields)])}
+          onClick={() => commitRows([...rows, emptyStructuredRowMeta()])}
         >
           <Plus size={15} aria-hidden="true" />
           Add record
@@ -565,10 +813,19 @@ export function StructuredRecordEditor({
   );
 }
 
+const CONCEPT_INTERNAL_KEYS = new Set([
+  "concept_ids",
+  "mapping_relation",
+  "_selected_ids",
+  "_custom_text",
+]);
+
 interface ConceptLinkingDraftState {
   selectedIds: string[];
   customText: string;
   mappingRelation: ConceptMappingRelation;
+  extras: Record<string, unknown>;
+  originalConceptIds: string[] | null;
 }
 
 const VALID_MAPPING_RELATIONS: readonly ConceptMappingRelation[] = [
@@ -615,19 +872,42 @@ export function extractCandidateConcepts(
   return options;
 }
 
+function extractConceptExtras(parsed: Record<string, unknown>): Record<string, unknown> {
+  const extras: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(parsed)) {
+    if (!CONCEPT_INTERNAL_KEYS.has(key)) {
+      extras[key] = val;
+    }
+  }
+  return extras;
+}
+
 function parseConceptLinkingDraft(
   value: string,
   candidates: ConceptCandidateOption[],
 ): ConceptLinkingDraftState {
   const candidateIdSet = new Set(candidates.map((item) => item.concept_id));
   if (!value.trim()) {
-    return { selectedIds: [], customText: "", mappingRelation: "exact" };
+    return {
+      selectedIds: [],
+      customText: "",
+      mappingRelation: "exact",
+      extras: {},
+      originalConceptIds: null,
+    };
   }
   try {
     const parsed: unknown = JSON.parse(value);
     if (!isPlainRecord(parsed)) {
-      return { selectedIds: [], customText: "", mappingRelation: "exact" };
+      return {
+        selectedIds: [],
+        customText: "",
+        mappingRelation: "exact",
+        extras: {},
+        originalConceptIds: null,
+      };
     }
+    const extras = extractConceptExtras(parsed);
     const rawRelation = parsed.mapping_relation;
     const mappingRelation: ConceptMappingRelation =
       typeof rawRelation === "string" &&
@@ -642,6 +922,8 @@ function parseConceptLinkingDraft(
         ),
         customText: parsed._custom_text,
         mappingRelation,
+        extras,
+        originalConceptIds: null,
       };
     }
 
@@ -657,22 +939,44 @@ function parseConceptLinkingDraft(
       selectedIds,
       customText: customIds.join(", "),
       mappingRelation,
+      extras,
+      originalConceptIds: conceptIds,
     };
   } catch {
-    return { selectedIds: [], customText: "", mappingRelation: "exact" };
+    return {
+      selectedIds: [],
+      customText: "",
+      mappingRelation: "exact",
+      extras: {},
+      originalConceptIds: null,
+    };
   }
 }
 
 function serializeConceptLinkingDraft(draft: ConceptLinkingDraftState): string {
+  if (draft.mappingRelation === "unmapped_new_concept") {
+    return JSON.stringify({
+      ...draft.extras,
+      concept_ids: [],
+      mapping_relation: "unmapped_new_concept",
+      _selected_ids: [],
+      _custom_text: "",
+    });
+  }
+  if (draft.originalConceptIds !== null) {
+    return JSON.stringify({
+      ...draft.extras,
+      concept_ids: draft.originalConceptIds,
+      mapping_relation: draft.mappingRelation,
+    });
+  }
   const customIds = draft.customText
     .split(",")
     .map((id) => id.trim())
     .filter(Boolean);
-  const conceptIds =
-    draft.mappingRelation === "unmapped_new_concept"
-      ? []
-      : [...new Set([...draft.selectedIds, ...customIds])];
+  const conceptIds = [...new Set([...draft.selectedIds, ...customIds])];
   return JSON.stringify({
+    ...draft.extras,
     concept_ids: conceptIds,
     mapping_relation: draft.mappingRelation,
     _selected_ids: draft.selectedIds,
@@ -683,19 +987,30 @@ function serializeConceptLinkingDraft(draft: ConceptLinkingDraftState): string {
 export function parseConceptLinkingOutput(
   value: string,
   candidates: ConceptCandidateOption[],
-): { concept_ids: string[]; mapping_relation: ConceptMappingRelation } {
+): Record<string, unknown> & {
+  concept_ids: string[];
+  mapping_relation: ConceptMappingRelation;
+} {
   const draft = parseConceptLinkingDraft(value, candidates);
   if (draft.mappingRelation === "unmapped_new_concept") {
     return {
+      ...draft.extras,
       concept_ids: [],
       mapping_relation: "unmapped_new_concept",
     };
   }
-  const customIds = draft.customText
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean);
-  const merged = [...new Set([...draft.selectedIds, ...customIds])];
+  const merged =
+    draft.originalConceptIds !== null
+      ? draft.originalConceptIds
+      : [
+          ...new Set([
+            ...draft.selectedIds,
+            ...draft.customText
+              .split(",")
+              .map((id) => id.trim())
+              .filter(Boolean),
+          ]),
+        ];
   if (
     ["exact", "broader", "narrower"].includes(draft.mappingRelation) &&
     merged.length === 0
@@ -703,6 +1018,7 @@ export function parseConceptLinkingOutput(
     throw new Error("Select at least one candidate concept or enter a custom concept ID.");
   }
   return {
+    ...draft.extras,
     concept_ids: merged,
     mapping_relation: draft.mappingRelation,
   };
@@ -726,13 +1042,16 @@ export function ConceptLinkingEditor({
   const isUnmapped = draft.mappingRelation === "unmapped_new_concept";
 
   function updateDraft(patch: Partial<ConceptLinkingDraftState>): void {
+    const editedIds = "selectedIds" in patch || "customText" in patch;
     const next: ConceptLinkingDraftState = {
       ...draft,
       ...patch,
+      originalConceptIds: editedIds ? null : draft.originalConceptIds,
     };
     if (next.mappingRelation === "unmapped_new_concept") {
       next.selectedIds = [];
       next.customText = "";
+      next.originalConceptIds = null;
     }
     onChange(serializeConceptLinkingDraft(next));
   }

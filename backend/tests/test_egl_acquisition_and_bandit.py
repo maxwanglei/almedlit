@@ -1124,8 +1124,6 @@ def test_contextual_bandit_linucb_and_thompson_sampling_cold_and_warm_start(clie
     assert d_b1.status_code == 201
     dec_ids.append(d_b1.json()["id"])
 
-    # The server no longer accepts `opportunistic` on items the protocol drew (they are
-    # always protocol_sampled), so no opportunistic decision can reach this history.
     sub = client.post(
         "/api/rounds/submissions",
         json={
@@ -1137,6 +1135,87 @@ def test_contextual_bandit_linucb_and_thompson_sampling_cold_and_warm_start(clie
     assert sub.status_code == 201, sub.text
     client.post(
         f"/api/rounds/{r1['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "closed"},
+    )
+
+    # hist_sig_b_2: opportunistic critical error (MUST be excluded from bandit ridge update!).
+    # Protocol-sampled items cannot be relabelled opportunistic, so review hist_sig_b_2 in a
+    # manual selection set with no selection probability.
+    r2_sel_run = client.post(
+        "/api/selection-runs",
+        json={
+            "project_id": pid,
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "feedback_set_version_id": fb_set["id"],
+            "split_map_id": split_map["id"],
+            "operating_mode": "rapid_exploration",
+            "strategy": "all",
+            "eligibility_filter": {"include_stable_keys": ["hist_sig_b_2"]},
+            "seed": 6,
+        },
+    ).json()
+    r2_sel_set = client.post(
+        "/api/selection-runs/sets",
+        json={
+            "project_id": pid,
+            "selection_run_id": r2_sel_run["id"],
+            "items": [{"dataset_item_id": items["hist_sig_b_2"]["id"], "rank": 1}],
+        },
+    )
+    assert r2_sel_set.status_code == 201, r2_sel_set.text
+    r2 = client.post(
+        "/api/rounds",
+        json={
+            "project_id": pid,
+            "name": "Bandit Opportunistic Round",
+            "dataset_version_id": dv["id"],
+            "task_version_id": tv["id"],
+            "selection_set_version_id": r2_sel_set.json()["id"],
+            "feedback_set_version_id": fb_set["id"],
+            "assistance_policy": "immediate_suggestions",
+            "open_to_all_annotators": True,
+        },
+    )
+    assert r2.status_code == 201, r2.text
+    r2 = r2.json()
+    client.post(
+        f"/api/rounds/{r2['id']}/transition",
+        params={"project_id": pid},
+        json={"status": "open"},
+    )
+    r2_items = {
+        ri["dataset_item_id"]: ri
+        for ri in client.get(
+            f"/api/rounds/{r2['id']}/items",
+            params={"project_id": pid},
+        ).json()
+    }
+    d_b2 = client.post(
+        "/api/rounds/decisions",
+        json={
+            "project_id": pid,
+            "round_item_id": r2_items[items["hist_sig_b_2"]["id"]]["id"],
+            "output": "yes",
+            "decision_kind": "correction",
+            "review_origin": "opportunistic",
+            "active_review_seconds": 15.0,
+            "error_tags": {"error_type": "label_confusion", "severity": "critical"},
+        },
+    )
+    assert d_b2.status_code == 201, d_b2.text
+    sub2 = client.post(
+        "/api/rounds/submissions",
+        json={
+            "project_id": pid,
+            "annotation_round_id": r2["id"],
+            "decision_ids": [d_b2.json()["id"]],
+        },
+    )
+    assert sub2.status_code == 201, sub2.text
+    client.post(
+        f"/api/rounds/{r2['id']}/transition",
         params={"project_id": pid},
         json={"status": "closed"},
     )

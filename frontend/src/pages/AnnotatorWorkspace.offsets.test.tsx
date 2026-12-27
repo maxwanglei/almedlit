@@ -64,6 +64,20 @@ const sentenceTask: AnnotationWorkbenchTask = {
   },
 };
 
+const passageTask: AnnotationWorkbenchTask = {
+  ...entityTask,
+  id: 3,
+  annotation_type: "passage_label",
+  display_name: "Passage labels",
+  labels: [{ name: "Outcome", color: "#2b6cb0", description: null }],
+  annotation_type_spec: {
+    ...entityTask.annotation_type_spec,
+    name: "passage_label",
+    requires_span: true,
+    selection_mode: "character_span",
+  },
+};
+
 function annotation(overrides: Partial<Annotation> = {}): Annotation {
   return {
     id: 1,
@@ -492,4 +506,145 @@ it.each([{ ctrlKey: true }, { metaKey: true }])("preserves the browser copy shor
   selectText(body, "disease");
   fireEvent.keyDown(window, { key: "c", ...modifier });
   expect(mocks.createAnnotation).not.toHaveBeenCalled();
+});
+
+function selectAcrossSentences(
+  startBody: HTMLElement,
+  startTarget: string,
+  endBody: HTMLElement,
+  endTarget: string,
+): void {
+  const findText = (root: HTMLElement, target: string): { node: Node; offset: number } => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node && !node.textContent?.includes(target)) node = walker.nextNode();
+    if (!node) throw new Error(`Unable to find ${target} in ${root.textContent}`);
+    return { node, offset: node.textContent!.indexOf(target) };
+  };
+  const startMatch = findText(startBody, startTarget);
+  const endMatch = findText(endBody, endTarget);
+  const range = document.createRange();
+  range.setStart(startMatch.node, startMatch.offset);
+  range.setEnd(endMatch.node, endMatch.offset + endTarget.length);
+  Object.defineProperty(range, "getBoundingClientRect", {
+    value: () => ({ left: 10, top: 10, width: 120, height: 40 }),
+  });
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+}
+
+describe("AnnotatorWorkspace multi-sentence passage labels and outside mouseup", () => {
+  it("allows multi-sentence selections for passage_label and highlights every covered sentence", async () => {
+    const s0 = "First patient improved.";
+    const s1 = "Second dose tolerated.";
+    const s2 = "Third visit completed.";
+    const text = `${s0} ${s1} ${s2}`;
+    const sentences = [
+      [0, s0.length],
+      [s0.length + 1, s0.length + 1 + s1.length],
+      [s0.length + 1 + s1.length + 1, text.length],
+    ];
+    const { container } = render(<Harness text={text} sentences={sentences} task={passageTask} />);
+    const bodies = sentenceBodies(container);
+
+    selectAcrossSentences(bodies[0], "atient", bodies[2], "vis");
+    fireEvent.mouseUp(bodies[2]);
+
+    const picker = screen.getByRole("group", { name: "Choose a span label" });
+    fireEvent.click(within(picker).getByRole("button", { name: /^Outcome\s*O$/ }));
+
+    await waitFor(() =>
+      expect(mocks.createAnnotation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          annotation_type: "passage_label",
+          label: "Outcome",
+          start_offset: 6,
+          end_offset: 58,
+          text_span: "patient improved. Second dose tolerated. Third visit",
+        }),
+      ),
+    );
+
+    expect(within(bodies[0]).getByRole("button", { name: "Outcome: patient improved." })).toBeTruthy();
+    expect(within(bodies[1]).getByRole("button", { name: "Outcome: Second dose tolerated." })).toBeTruthy();
+    expect(within(bodies[2]).getByRole("button", { name: "Outcome: Third visit" })).toBeTruthy();
+  });
+
+  it("still rejects multi-sentence selections for entity tasks", () => {
+    const s0 = "First patient improved.";
+    const s1 = "Second dose tolerated.";
+    const text = `${s0} ${s1}`;
+    const sentences = [
+      [0, s0.length],
+      [s0.length + 1, text.length],
+    ];
+    const { container } = render(<Harness text={text} sentences={sentences} task={entityTask} />);
+    const bodies = sentenceBodies(container);
+
+    selectAcrossSentences(bodies[0], "patient", bodies[1], "dose");
+    fireEvent.mouseUp(bodies[1]);
+
+    expect(screen.queryByRole("group", { name: "Choose a span label" })).toBeNull();
+    expect(mocks.createAnnotation).not.toHaveBeenCalled();
+  });
+
+  it("completes text selection when drag starts inside the reading pane and mouseup happens outside it", async () => {
+    const text = "Clinical disease responded.";
+    const { container } = render(<Harness text={text} sentences={[[0, text.length]]} />);
+    const body = sentenceBodies(container)[0];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const node = walker.nextNode()!;
+    const range = document.createRange();
+    range.setStart(node, 9);
+    range.setEnd(node, 16);
+    Object.defineProperty(range, "getBoundingClientRect", {
+      value: () => ({ left: 10, top: 10, width: 80, height: 20 }),
+    });
+
+    // Drag starts outside reading pane and releases outside: must not open label picker.
+    fireEvent.mouseDown(document.body, { button: 0 });
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(window);
+    expect(screen.queryByRole("group", { name: "Choose a span label" })).toBeNull();
+
+    // Drag starts inside reading pane and releases outside on window: must open label picker.
+    fireEvent.mouseDown(body, { button: 0 });
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(window);
+
+    const picker = screen.getByRole("group", { name: "Choose a span label" });
+    expect(picker.textContent).toContain('"disease"');
+    fireEvent.click(within(picker).getByRole("button", { name: /^Disease\s*D$/ }));
+    await waitFor(() =>
+      expect(mocks.createAnnotation).toHaveBeenCalledWith(
+        expect.objectContaining({ start_offset: 9, end_offset: 16, text_span: "disease" }),
+      ),
+    );
+  });
+
+  it("does not invoke selection handling twice when drag starts and releases inside the reading pane", () => {
+    const text = "Clinical disease responded.";
+    const { container } = render(<Harness text={text} sentences={[[0, text.length]]} />);
+    const body = sentenceBodies(container)[0];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const node = walker.nextNode()!;
+    const range = document.createRange();
+    range.setStart(node, 9);
+    range.setEnd(node, 16);
+    Object.defineProperty(range, "getBoundingClientRect", {
+      value: () => ({ left: 10, top: 10, width: 80, height: 20 }),
+    });
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+
+    const getSelectionSpy = vi.spyOn(window, "getSelection");
+    fireEvent.mouseDown(body, { button: 0 });
+    fireEvent.mouseUp(body);
+
+    expect(screen.getByRole("group", { name: "Choose a span label" })).toBeTruthy();
+    expect(getSelectionSpy).toHaveBeenCalledTimes(1);
+    getSelectionSpy.mockRestore();
+  });
 });

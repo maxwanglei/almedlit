@@ -446,10 +446,14 @@ class DiversityUtilityPlugin:
             greedy_limit = int(
                 context.parameters.get("_diversity_greedy_limit", len(embeddings))
             )
+            include_remaining = bool(
+                context.parameters.get("_diversity_include_remaining", False)
+            )
             greedy_ranked = selection_service._rank_embedding_diversity(
                 embeddings,
                 item_by_id,
                 greedy_limit,
+                include_remaining=include_remaining,
             )
             return [(item, score, reason) for item, score, _prob, reason in greedy_ranked]
 

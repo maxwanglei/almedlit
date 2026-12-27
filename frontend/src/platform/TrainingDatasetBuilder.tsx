@@ -80,6 +80,7 @@ export default function TrainingDatasetBuilder({ projectId, data, initialDataset
   const [saved, setSaved] = useState<TrainingDatasetVersion | null>(restored?.saved ?? null);
   const attempt = useRef<{ signature: string; key: string } | null>(restored?.attempt ?? null);
   const requestId = useRef(0);
+  const cancelledRef = useRef(false);
   const sessionGeneration = useRef(getSessionGeneration()).current;
   const task = data.taskVersions.find((item) => item.id === taskId);
   const taskFields = Object.keys((task?.input_schema.properties as Record<string, unknown> | undefined) ?? { text: {} });
@@ -97,9 +98,20 @@ export default function TrainingDatasetBuilder({ projectId, data, initialDataset
   }, [signature]);
   useEffect(() => () => { requestId.current += 1; }, []);
   useEffect(() => {
-    if (saved || sessionGeneration !== getSessionGeneration()) return;
+    if (cancelledRef.current || saved || sessionGeneration !== getSessionGeneration()) return;
     try { sessionStorage.setItem(storageKey, JSON.stringify({ ...(activeUserId !== null ? { userId: activeUserId } : {}), draft, preview, attempt: attempt.current, startChoice })); } catch { /* Backend versions remain available if session storage is unavailable. */ }
   }, [storageKey, activeUserId, draft, preview, saved, startChoice, sessionGeneration]);
+
+  function handleCancel(): void {
+    cancelledRef.current = true;
+    requestId.current += 1;
+    try {
+      sessionStorage.removeItem(storageKey);
+    } catch {
+      /* Closing the builder does not require browser storage. */
+    }
+    onCancel();
+  }
 
   function updateSource(index: number, change: Partial<TrainingSource>): void {
     setSources((current) => current.map((source, row) => row === index ? { ...source, ...change } : source));
@@ -134,34 +146,34 @@ export default function TrainingDatasetBuilder({ projectId, data, initialDataset
     finally { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setBusy(false); }
   }
   async function continueSaved(version: TrainingDatasetVersion): Promise<void> {
-    if (sessionGeneration !== getSessionGeneration()) return;
+    if (cancelledRef.current || sessionGeneration !== getSessionGeneration()) return;
     const id = ++requestId.current;
     let savedDraft: string | null = null;
     try { savedDraft = sessionStorage.getItem(storageKey); } catch { /* Opening a saved dataset does not require browser storage. */ }
     setBusy(true); setError(null);
     try {
       await onCreated(version);
-      if (sessionGeneration !== getSessionGeneration()) return;
+      if (cancelledRef.current || sessionGeneration !== getSessionGeneration()) return;
       try { if (savedDraft !== null && sessionStorage.getItem(storageKey) === savedDraft) sessionStorage.removeItem(storageKey); } catch { /* Browser storage can be blocked after the dataset is saved. */ }
-    } catch (caught) { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setError(caught instanceof Error ? caught.message : "The dataset was saved, but could not be opened. Retry opening the saved dataset."); }
-    finally { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setBusy(false); }
+    } catch (caught) { if (!cancelledRef.current && id === requestId.current && sessionGeneration === getSessionGeneration()) setError(caught instanceof Error ? caught.message : "The dataset was saved, but could not be opened. Retry opening the saved dataset."); }
+    finally { if (!cancelledRef.current && id === requestId.current && sessionGeneration === getSessionGeneration()) setBusy(false); }
   }
   async function prepare(): Promise<void> {
-    if (!preview?.ready || sessionGeneration !== getSessionGeneration()) return;
+    if (!preview?.ready || cancelledRef.current || sessionGeneration !== getSessionGeneration()) return;
     const id = ++requestId.current; setBusy(true); setError(null);
     if (attempt.current?.signature !== signature) attempt.current = { signature, key: crypto.randomUUID() };
     const userPayload = activeUserId !== null ? { userId: activeUserId } : {};
     try { sessionStorage.setItem(storageKey, JSON.stringify({ ...userPayload, draft, preview, attempt: attempt.current, startChoice })); } catch { /* Keep the current attempt in memory. */ }
     try {
       const result = await prepareTrainingDataset(projectId, draft, preview, attempt.current.key);
-      if (id !== requestId.current || sessionGeneration !== getSessionGeneration()) return;
+      if (cancelledRef.current || id !== requestId.current || sessionGeneration !== getSessionGeneration()) return;
       setSaved(result.training_dataset_version);
       try { sessionStorage.setItem(storageKey, JSON.stringify({ ...userPayload, draft, preview, attempt: attempt.current, startChoice, saved: result.training_dataset_version })); } catch { /* Browser storage can be blocked after the dataset is saved. */ }
       await continueSaved(result.training_dataset_version);
-    } catch (caught) { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setError(caught instanceof Error ? caught.message : "Could not save training dataset. Retry with the same reviewed selection."); }
-    finally { if (id === requestId.current && sessionGeneration === getSessionGeneration()) setBusy(false); }
+    } catch (caught) { if (!cancelledRef.current && id === requestId.current && sessionGeneration === getSessionGeneration()) setError(caught instanceof Error ? caught.message : "Could not save training dataset. Retry with the same reviewed selection."); }
+    finally { if (!cancelledRef.current && id === requestId.current && sessionGeneration === getSessionGeneration()) setBusy(false); }
   }
-  if (saved) return <PlatformSection title="Training dataset saved">{error ? <p role="alert">{error}</p> : null}<p role="status">{saved.name} · v{saved.version_number ?? 1} is ready. Its source records and labels remain unchanged.</p><Button label={error ? "Retry opening saved dataset" : "Open saved dataset"} isDisabled={busy} onClick={() => void continueSaved(saved)} /><Button label="Back to training datasets" onClick={onCancel} /></PlatformSection>;
+  if (saved) return <PlatformSection title="Training dataset saved">{error ? <p role="alert">{error}</p> : null}<p role="status">{saved.name} · v{saved.version_number ?? 1} is ready. Its source records and labels remain unchanged.</p><Button label={error ? "Retry opening saved dataset" : "Open saved dataset"} isDisabled={busy} onClick={() => void continueSaved(saved)} /><Button label="Back to training datasets" onClick={handleCancel} /></PlatformSection>;
   return <PlatformSection title={parent ? `Create a new version of ${parent.name}` : "Create training dataset"} description="Use submitted annotations, external labeled data, or combine several sources. Preview the records and splits before saving.">
     {error ? <p role="alert" className="platform-form-warning">{error}</p> : null}
     {sources.length > 30 || duplicateSources ? <p role="alert">Choose up to 30 distinct source dataset versions.</p> : null}
@@ -196,7 +208,7 @@ export default function TrainingDatasetBuilder({ projectId, data, initialDataset
       <div className="platform-form-grid"><label><span>Train percent for new groups</span><NativeInput type="number" min={1} max={98} required aria-invalid={showValidation && (trainPercent < 1 || trainPercent > 98 || trainPercent + validationPercent >= 100) ? true : undefined} aria-describedby={showValidation && (trainPercent < 1 || trainPercent > 98 || trainPercent + validationPercent >= 100) ? "training-data-split-error" : undefined} value={trainPercent} disabled={busy} onChange={(event) => setTrainPercent(Number(event.target.value))} /></label><label><span>Validation percent for new groups</span><NativeInput type="number" min={1} max={98} required aria-invalid={showValidation && (validationPercent < 1 || validationPercent > 98 || trainPercent + validationPercent >= 100) ? true : undefined} aria-describedby={showValidation && (validationPercent < 1 || validationPercent > 98 || trainPercent + validationPercent >= 100) ? "training-data-split-error" : undefined} value={validationPercent} disabled={busy} onChange={(event) => setValidationPercent(Number(event.target.value))} /></label></div>
       {showValidation && (trainPercent < 1 || validationPercent < 1 || trainPercent > 98 || validationPercent > 98 || trainPercent + validationPercent >= 100) ? <small id="training-data-split-error" aria-hidden="true">Use train and validation percentages from 1 to 98, with a total below 100 to retain a test split.</small> : null}
       <p>Test: {100 - trainPercent - validationPercent}%. Existing protected evaluation groups stay protected. Unsubmitted or unlabeled records are excluded.</p>
-      <div className="platform-row-actions"><Button label="Cancel" isDisabled={busy} onClick={onCancel} /><Button label={busy ? "Checking…" : "Preview training dataset"} type="submit" variant={preview ? "secondary" : "primary"} isDisabled={busy || sources.length > 30 || duplicateSources || !taskId || !sources.length || sources.some((source) => !source.dataset_version_id) || trainPercent + validationPercent >= 100} /></div>
+      <div className="platform-row-actions"><Button label="Cancel" isDisabled={busy} onClick={handleCancel} /><Button label={busy ? "Checking…" : "Preview training dataset"} type="submit" variant={preview ? "secondary" : "primary"} isDisabled={busy || sources.length > 30 || duplicateSources || !taskId || !sources.length || sources.some((source) => !source.dataset_version_id) || trainPercent + validationPercent >= 100} /></div>
     </ValidatedForm>
     {preview ? <section aria-label="Training dataset preview"><h3>Review included data</h3>
       <p role="status">{formatCount(preview.item_count, "record")} · {formatCount(preview.group_count, "group")} · {formatCount(preview.excluded_unlabeled_count, "unlabeled record")} excluded · {formatCount(preview.duplicate_count, "duplicate")} removed</p>

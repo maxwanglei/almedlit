@@ -1406,6 +1406,17 @@
           "title": "Guideline Revision Id",
           "type": "integer"
         },
+        "markdown": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Markdown"
+        },
         "name": {
           "title": "Name",
           "type": "string"
@@ -1700,6 +1711,8 @@
         },
         "seed": {
           "default": 42,
+          "maximum": 2147483647.0,
+          "minimum": -2147483648.0,
           "title": "Seed",
           "type": "integer"
         },
@@ -2135,6 +2148,8 @@
         },
         "seed": {
           "default": 42,
+          "maximum": 2147483647.0,
+          "minimum": -2147483648.0,
           "title": "Seed",
           "type": "integer"
         },
@@ -2876,6 +2891,8 @@
         },
         "seed": {
           "default": 42,
+          "maximum": 2147483647.0,
+          "minimum": -2147483648.0,
           "title": "Seed",
           "type": "integer"
         },

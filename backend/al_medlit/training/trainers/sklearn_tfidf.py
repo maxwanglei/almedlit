@@ -208,6 +208,11 @@ class SklearnTfidfTrainer:
             raise ValidationError(
                 "Multilabel classification requires at least one training label"
             )
+        if len(vocabulary) < 2:
+            raise ValidationError(
+                "Multilabel classification requires at least two labels; "
+                "use single-label classification for a single binary label"
+            )
         known = set(vocabulary)
         unknown_training = sorted(
             {label for labels in train_rows for label in labels} - known

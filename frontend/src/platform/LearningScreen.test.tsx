@@ -24,6 +24,7 @@ const apiMocks = vi.hoisted(() => ({
   createSelectionRun: vi.fn(),
   materializeSelectionRun: vi.fn(),
   createRoundFromSelectionSet: vi.fn(),
+  transitionRound: vi.fn(),
   evaluateProjectCertificates: vi.fn(),
 }));
 
@@ -1295,5 +1296,1118 @@ describe("certificate round picker", () => {
         expect.objectContaining({ round_ids: [72] }),
       ),
     );
+  });
+});
+
+describe("LearningScreen materialized selection persistence", () => {
+  it("keeps materializedResult on screen across same-project onRefresh and clears it on context change", async () => {
+    apiMocks.createSelectionRun.mockResolvedValue({
+      id: 99,
+      project_id: 7,
+      dataset_version_id: 22,
+      task_version_id: 31,
+      cycle_id: 61,
+      split_map_id: 41,
+      feedback_set_version_id: 52,
+      operating_mode: "rapid_exploration",
+      strategy: "uncertainty",
+      parameters: { limit: 25 },
+      eligibility_filter: {},
+      seed: 42,
+      status: "planned",
+    });
+    apiMocks.materializeSelectionRun.mockResolvedValue({
+      id: 109,
+      project_id: 7,
+      selection_run_id: 99,
+      version_number: 3,
+      items: [{ dataset_item_id: 1001, rank: 1, score: 0.9, probability: 1 }],
+      item_count: 16,
+      content_hash: "sel-109",
+    });
+
+    const refreshRef = { current: () => undefined as void };
+    const onRefresh = vi.fn(async () => {
+      refreshRef.current();
+    });
+
+    const { rerender } = render(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    refreshRef.current = () => {
+      // Simulate same-project data reload where effective modules/canManageRounds momentarily changes then settles
+      rerender(
+        <LearningScreen
+          projectId={7}
+          data={buildProjectData()}
+          currentUserId={9}
+          canManageRounds={false}
+          onOpenRound={vi.fn()}
+          onRefresh={onRefresh}
+        />,
+      );
+      rerender(
+        <LearningScreen
+          projectId={7}
+          data={buildProjectData()}
+          currentUserId={9}
+          canManageRounds
+          onOpenRound={vi.fn()}
+          onRefresh={onRefresh}
+        />,
+      );
+    };
+
+    await screen.findByRole("button", { name: "Materialize selection" });
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Selection set v3 materialized/i)).toBeTruthy();
+    expect(screen.getByText(/16 items/i)).toBeTruthy();
+
+    // Switching user clears materializedResult
+    rerender(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={10}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/Selection set v3 materialized/i)).toBeNull(),
+    );
+  });
+});
+
+describe("LearningScreen Phase 4 correctness regressions", () => {
+  function buildPhase4Data(): PlatformProjectData {
+    const base = buildProjectData();
+    return {
+      ...base,
+      datasetVersions: [
+        ...base.datasetVersions,
+        {
+          ...base.datasetVersions[0],
+          id: 23,
+          version_number: 2,
+          source_revision: "rev-2",
+          content_hash: "ds-hash-2",
+        },
+        {
+          ...base.datasetVersions[0],
+          id: 24,
+          version_number: 3,
+          source_revision: "rev-3",
+          content_hash: "ds-hash-3",
+        },
+      ],
+      splitMaps: [
+        base.splitMaps[0], // id: 41, dataset_version_id: 22
+        {
+          ...base.splitMaps[0],
+          id: 42,
+          dataset_version_id: 23,
+          name: "Dataset v2 governed split",
+          content_hash: "split-hash-2",
+        },
+      ],
+      cycles: [
+        base.cycles[0], // id: 61, status: "active", operating_mode: "certified_audit", ds: 22, task: 31
+        {
+          ...base.cycles[0],
+          id: 62,
+          name: "Cancelled cycle",
+          sequence: 2,
+          status: "cancelled",
+          operating_mode: "certified_audit",
+        },
+        {
+          ...base.cycles[0],
+          id: 63,
+          name: "Mismatched dataset cycle",
+          sequence: 3,
+          status: "active",
+          source_dataset_version_id: 23,
+          operating_mode: "certified_audit",
+        },
+      ],
+      feedbackRuns: [
+        {
+          id: 50,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: null,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "completed",
+          output_feedback_set_version_id: 51,
+          failure_code: null,
+          failure_reason: null,
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: "2026-12-01T10:00:00Z",
+        },
+        {
+          id: 53,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: 61,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "completed",
+          output_feedback_set_version_id: 52,
+          failure_code: null,
+          failure_reason: null,
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: "2026-12-01T11:00:00Z",
+        },
+        {
+          id: 540,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: null,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "completed",
+          output_feedback_set_version_id: 53,
+          failure_code: null,
+          failure_reason: null,
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: "2026-12-01T12:00:00Z",
+        },
+        {
+          id: 541,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: null,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "failed",
+          output_feedback_set_version_id: 54,
+          failure_code: "boom",
+          failure_reason: "failed",
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: null,
+        },
+        {
+          id: 542,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: null,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "completed",
+          output_feedback_set_version_id: 999,
+          failure_code: null,
+          failure_reason: null,
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: "2026-12-01T12:05:00Z",
+        },
+        {
+          id: 543,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: 62,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "completed",
+          output_feedback_set_version_id: 56,
+          failure_code: null,
+          failure_reason: null,
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: "2026-12-01T12:10:00Z",
+        },
+        {
+          id: 544,
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          producer_type: "registered_model",
+          cycle_id: 63,
+          model_version_id: null,
+          provider: null,
+          external_model_id: null,
+          exact_revision: null,
+          prompt_template_hash: null,
+          configuration: {},
+          data_egress_policy: {},
+          status: "completed",
+          output_feedback_set_version_id: 57,
+          failure_code: null,
+          failure_reason: null,
+          started_at: null,
+          heartbeat_at: null,
+          completed_at: "2026-12-01T12:15:00Z",
+        },
+      ],
+      feedbackSets: [
+        ...base.feedbackSets, // 51 (standalone), 52 (active certified_audit cycle 61)
+        {
+          ...base.feedbackSets[0],
+          id: 53,
+          feedback_run_id: 540,
+          version_number: 3,
+          candidate_count: 0,
+          content_hash: "fb-3",
+        },
+        {
+          ...base.feedbackSets[0],
+          id: 54,
+          feedback_run_id: 541,
+          version_number: 4,
+          candidate_count: 50,
+          content_hash: "fb-4",
+        },
+        {
+          ...base.feedbackSets[0],
+          id: 55,
+          feedback_run_id: 542,
+          version_number: 5,
+          candidate_count: 50,
+          content_hash: "fb-5",
+        },
+        {
+          ...base.feedbackSets[0],
+          id: 56,
+          feedback_run_id: 543,
+          version_number: 6,
+          candidate_count: 50,
+          content_hash: "fb-6",
+        },
+        {
+          ...base.feedbackSets[0],
+          id: 57,
+          feedback_run_id: 544,
+          version_number: 7,
+          candidate_count: 50,
+          content_hash: "fb-7",
+        },
+      ],
+      rounds: [
+        {
+          ...base.rounds[0],
+          id: 71,
+          sequence: 1,
+          name: "Dataset v1 Audit",
+          dataset_version_id: 22,
+          status: "closed",
+        },
+        {
+          ...base.rounds[0],
+          id: 73,
+          sequence: 2,
+          name: "Dataset v3 Audit",
+          dataset_version_id: 24,
+          status: "closed",
+        },
+        {
+          ...base.rounds[0],
+          id: 72,
+          sequence: 3,
+          name: "Dataset v2 Audit",
+          dataset_version_id: 23,
+          status: "closed",
+        },
+      ],
+    };
+  }
+
+  it("opens a round with the materialized run's operating_mode and captured assistancePolicy even after switching UI modes", async () => {
+    const onOpenRound = vi.fn();
+    apiMocks.createSelectionRun
+      .mockResolvedValueOnce({
+        id: 201,
+        project_id: 7,
+        dataset_version_id: 22,
+        task_version_id: 31,
+        cycle_id: null,
+        split_map_id: 41,
+        feedback_set_version_id: 51,
+        operating_mode: "blind_gold_sampling",
+        strategy: "uncertainty",
+        parameters: { limit: 25 },
+        eligibility_filter: {},
+        seed: 1,
+        status: "planned",
+      })
+      .mockResolvedValueOnce({
+        id: 202,
+        project_id: 7,
+        dataset_version_id: 22,
+        task_version_id: 31,
+        cycle_id: null,
+        split_map_id: 41,
+        feedback_set_version_id: 51,
+        operating_mode: "guided_co_learning",
+        strategy: "uncertainty",
+        parameters: { limit: 25 },
+        eligibility_filter: {},
+        seed: 2,
+        status: "planned",
+      });
+    apiMocks.materializeSelectionRun
+      .mockResolvedValueOnce({
+        id: 301,
+        project_id: 7,
+        selection_run_id: 201,
+        version_number: 1,
+        items: [{ dataset_item_id: 1001, rank: 1 }],
+        item_count: 5,
+        content_hash: "sel-301",
+      })
+      .mockResolvedValueOnce({
+        id: 302,
+        project_id: 7,
+        selection_run_id: 202,
+        version_number: 2,
+        items: [{ dataset_item_id: 1002, rank: 1 }],
+        item_count: 6,
+        content_hash: "sel-302",
+      });
+    apiMocks.createRoundFromSelectionSet
+      .mockResolvedValueOnce({ id: 401, project_id: 7, name: "Gold round", sequence: 1, status: "open" })
+      .mockResolvedValueOnce({ id: 402, project_id: 7, name: "Guided round", sequence: 2, status: "open" });
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={buildPhase4Data()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={onOpenRound}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByRole("button", { name: /Blind Gold Sampling/i });
+    fireEvent.change(screen.getByRole("combobox", { name: "Dataset version" }), {
+      target: { value: "22" },
+    });
+
+    // Case A: materialize under locked blind_gold_sampling, then switch UI to rapid_exploration
+    fireEvent.click(screen.getByRole("button", { name: /Blind Gold Sampling/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+    await screen.findByText(/Selection set v1 materialized/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /Rapid Exploration/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Open annotation round from selection/i }),
+    );
+
+    await waitFor(() =>
+      expect(apiMocks.createRoundFromSelectionSet).toHaveBeenNthCalledWith(
+        1,
+        7,
+        expect.objectContaining({
+          selectionSetVersionId: 301,
+          assistancePolicy: "blind",
+        }),
+      ),
+    );
+
+    // Case B: materialize under unlocked guided_co_learning (reveal_after_first_pass), then switch UI to rapid_exploration
+    fireEvent.click(screen.getByRole("button", { name: /Guided Co-Learning/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+    await screen.findByText(/Selection set v2 materialized/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /Rapid Exploration/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Open annotation round from selection/i }),
+    );
+
+    await waitFor(() =>
+      expect(apiMocks.createRoundFromSelectionSet).toHaveBeenNthCalledWith(
+        2,
+        7,
+        expect.objectContaining({
+          selectionSetVersionId: 302,
+          assistancePolicy: "reveal_after_first_pass",
+        }),
+      ),
+    );
+  });
+
+  it("filters unusable feedback sets and passes selected feedbackRun.cycle_id to createSelectionRun", async () => {
+    apiMocks.createSelectionRun.mockResolvedValue({
+      id: 210,
+      project_id: 7,
+      dataset_version_id: 22,
+      task_version_id: 31,
+      cycle_id: 61,
+      split_map_id: 41,
+      feedback_set_version_id: 52,
+      operating_mode: "certified_audit",
+      strategy: "uncertainty",
+      parameters: { limit: 25 },
+      eligibility_filter: {},
+      seed: 1,
+      status: "planned",
+    });
+    apiMocks.materializeSelectionRun.mockResolvedValue({
+      id: 310,
+      project_id: 7,
+      selection_run_id: 210,
+      version_number: 1,
+      items: [{ dataset_item_id: 1001, rank: 1 }],
+      item_count: 5,
+      content_hash: "sel-310",
+    });
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={buildPhase4Data()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByRole("button", { name: /Certified Audit/i });
+    fireEvent.change(screen.getByRole("combobox", { name: "Dataset version" }), {
+      target: { value: "22" },
+    });
+
+    const feedbackSelect = screen.getByRole<HTMLSelectElement>("combobox", {
+      name: "Feedback set",
+    });
+    // Under rapid_exploration, only standalone valid feedback set 51 is offered (not certified_audit cycle 52, nor zero-candidate/failed/mismatched/cancelled 53-57)
+    expect(
+      within(feedbackSelect)
+        .getAllByRole("option")
+        .map((opt) => (opt as HTMLOptionElement).value),
+    ).toEqual(["", "51"]);
+
+    // Under certified_audit, cycle-61 feedback set 52 is also offered; invalid 53-57 remain excluded
+    fireEvent.click(screen.getByRole("button", { name: /Certified Audit/i }));
+    expect(
+      within(feedbackSelect)
+        .getAllByRole("option")
+        .map((opt) => (opt as HTMLOptionElement).value),
+    ).toEqual(["", "51", "52"]);
+
+    fireEvent.change(feedbackSelect, { target: { value: "52" } });
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+
+    await waitFor(() =>
+      expect(apiMocks.createSelectionRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_id: 7,
+          dataset_version_id: 22,
+          task_version_id: 31,
+          feedback_set_version_id: 52,
+          cycle_id: 61,
+          operating_mode: "certified_audit",
+        }),
+      ),
+    );
+  });
+
+  it("filters certificate split maps to the selected closed round's dataset and resets across rounds", async () => {
+    apiMocks.evaluateProjectCertificates.mockResolvedValue({
+      project_id: 7,
+      ipw_error_certificate: {
+        certificate_kind: "ipw_error_certificate",
+        unit_mode: "item",
+        estimator: "hajek",
+        point_estimate: 0.02,
+        hajek_estimate: 0.02,
+        horvitz_thompson_estimate: 0.02,
+        upper_bound: 0.04,
+        lower_bound: 0.01,
+        confidence_level: 0.95,
+        target_ceiling: null,
+        certified: null,
+        total_eligible_units: 100,
+        reviewed_unit_count: 20,
+        effective_sample_size: 20,
+        opportunistic_excluded_count: 0,
+        raw_error_count: 0,
+        repeat_error_count: 0,
+        repeat_error_rate: 0,
+        errors_per_100_reviews: 0,
+        total_expert_hours: 0.5,
+        errors_per_expert_hour: 0,
+      },
+      blast_radius_certificate: null,
+      stopping_criteria: {
+        certificate_kind: "stopping_criteria",
+        should_stop: false,
+        quality_certified: false,
+        stop_reason: null,
+        criteria: {},
+        badges: [],
+      },
+    });
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={buildPhase4Data()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "Evaluate certificates" });
+    const certSplitSelect = screen.getByRole<HTMLSelectElement>("combobox", {
+      name: "Certificate split map",
+    });
+
+    // Latest closed round is Round 72 (dataset 23), so default split map must be 42 (not 41 from dataset 22)
+    await waitFor(() => expect(certSplitSelect.value).toBe("42"));
+    expect(
+      within(certSplitSelect)
+        .getAllByRole("option")
+        .map((opt) => (opt as HTMLOptionElement).value),
+    ).toEqual(["", "42"]);
+
+    // Switching to Round 71 (dataset 22) switches options and selection to 41
+    const picker = screen.getByRole("radiogroup", { name: "Evaluated annotation round" });
+    fireEvent.click(within(picker).getByRole("radio", { name: /Dataset v1 Audit/i }));
+    await waitFor(() => expect(certSplitSelect.value).toBe("41"));
+    expect(
+      within(certSplitSelect)
+        .getAllByRole("option")
+        .map((opt) => (opt as HTMLOptionElement).value),
+    ).toEqual(["", "41"]);
+
+    // Switching to Round 73 (dataset 24, no split maps) resets to "" and evaluates with split_map_id: null
+    fireEvent.click(within(picker).getByRole("radio", { name: /Dataset v3 Audit/i }));
+    await waitFor(() => expect(certSplitSelect.value).toBe(""));
+    expect(
+      within(certSplitSelect)
+        .getAllByRole("option")
+        .map((opt) => (opt as HTMLOptionElement).value),
+    ).toEqual([""]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Evaluate certificates" }));
+    await waitFor(() =>
+      expect(apiMocks.evaluateProjectCertificates).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({
+          round_ids: [73],
+          split_map_id: null,
+        }),
+      ),
+    );
+  });
+});
+
+describe("LearningScreen Phase 7B low fixes", () => {
+  function sampleCertResponse(pointEstimate = 0.032) {
+    return {
+      project_id: 7,
+      ipw_error_certificate: {
+        certificate_kind: "ipw_error_certificate",
+        unit_mode: "item",
+        estimator: "hajek",
+        point_estimate: pointEstimate,
+        hajek_estimate: pointEstimate,
+        horvitz_thompson_estimate: pointEstimate,
+        upper_bound: pointEstimate + 0.016,
+        lower_bound: Math.max(0, pointEstimate - 0.01),
+        confidence_level: 0.95,
+        target_ceiling: null,
+        certified: null,
+        total_eligible_units: 200,
+        reviewed_unit_count: 40,
+        effective_sample_size: 36.4,
+        opportunistic_excluded_count: 0,
+        raw_error_count: 1,
+        repeat_error_count: 0,
+        repeat_error_rate: 0.01,
+        errors_per_100_reviews: 2.5,
+        total_expert_hours: 1.75,
+        errors_per_expert_hour: 0.57,
+      },
+      blast_radius_certificate: null,
+      stopping_criteria: {
+        certificate_kind: "stopping_criteria",
+        should_stop: false,
+        quality_certified: false,
+        stop_reason: null,
+        criteria: {},
+        badges: [],
+      },
+    };
+  }
+
+  it("reuses the created round on retry after onRefresh fails instead of creating a second round", async () => {
+    const onOpenRound = vi.fn();
+    const onRefresh = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined) // after materializeSelectionRun
+      .mockRejectedValueOnce(new Error("Refresh timed out")) // first open-round attempt
+      .mockResolvedValueOnce(undefined); // retry attempt
+
+    apiMocks.createSelectionRun.mockResolvedValue({
+      id: 401,
+      project_id: 7,
+      dataset_version_id: 22,
+      task_version_id: 31,
+      cycle_id: null,
+      split_map_id: 41,
+      feedback_set_version_id: null,
+      operating_mode: "rapid_exploration",
+      strategy: "uncertainty",
+      parameters: { limit: 25 },
+      eligibility_filter: {},
+      seed: 1,
+      status: "planned",
+    });
+    apiMocks.materializeSelectionRun.mockResolvedValue({
+      id: 501,
+      project_id: 7,
+      selection_run_id: 401,
+      version_number: 1,
+      items: [{ dataset_item_id: 1001, rank: 1 }],
+      item_count: 5,
+      content_hash: "sel-501",
+    });
+    apiMocks.createRoundFromSelectionSet.mockResolvedValue({
+      id: 601,
+      project_id: 7,
+      name: "Round 601",
+      sequence: 2,
+      status: "open",
+    });
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={onOpenRound}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "Materialize selection" });
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+    const openBtn = await screen.findByRole("button", {
+      name: /Open annotation round from selection/i,
+    });
+
+    // First click creates round 601, then onRefresh fails
+    fireEvent.click(openBtn);
+    expect(await screen.findByText("Refresh timed out")).toBeTruthy();
+    expect(apiMocks.createRoundFromSelectionSet).toHaveBeenCalledTimes(1);
+    const firstKey = apiMocks.createRoundFromSelectionSet.mock.calls[0][1]?.requestKey;
+    expect(typeof firstKey).toBe("string");
+    expect(firstKey.length).toBeGreaterThan(0);
+    expect(onOpenRound).not.toHaveBeenCalled();
+
+    // Retry reuses round 601 without calling createRoundFromSelectionSet or transitionRound again
+    fireEvent.click(openBtn);
+    await waitFor(() => expect(onOpenRound).toHaveBeenCalledWith(601));
+    expect(apiMocks.createRoundFromSelectionSet).toHaveBeenCalledTimes(1);
+    expect(apiMocks.transitionRound).not.toHaveBeenCalled();
+  });
+
+  it("transitions a draft round created before failure and reuses stable requestKey on lost POST /rounds", async () => {
+    const onOpenRound = vi.fn();
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    apiMocks.createSelectionRun.mockResolvedValue({
+      id: 402,
+      project_id: 7,
+      dataset_version_id: 22,
+      task_version_id: 31,
+      cycle_id: null,
+      split_map_id: 41,
+      feedback_set_version_id: null,
+      operating_mode: "rapid_exploration",
+      strategy: "uncertainty",
+      parameters: { limit: 25 },
+      eligibility_filter: {},
+      seed: 2,
+      status: "planned",
+    });
+    apiMocks.materializeSelectionRun.mockResolvedValue({
+      id: 502,
+      project_id: 7,
+      selection_run_id: 402,
+      version_number: 2,
+      items: [{ dataset_item_id: 1002, rank: 1 }],
+      item_count: 6,
+      content_hash: "sel-502",
+    });
+    // Attempt 1: POST /rounds lost before response
+    // Attempt 2: POST /rounds creates draft round 602 via onCreated, then transition fails
+    apiMocks.createRoundFromSelectionSet
+      .mockRejectedValueOnce(new Error("Network lost"))
+      .mockImplementationOnce(async (_pid, payload) => {
+        payload.onCreated?.({
+          id: 602,
+          project_id: 7,
+          name: "Draft 602",
+          sequence: 3,
+          status: "draft",
+        });
+        throw new Error("Transition failed");
+      });
+    apiMocks.transitionRound.mockResolvedValueOnce({
+      id: 602,
+      project_id: 7,
+      name: "Draft 602",
+      sequence: 3,
+      status: "open",
+    });
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={onOpenRound}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "Materialize selection" });
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+    const openBtn = await screen.findByRole("button", {
+      name: /Open annotation round from selection/i,
+    });
+
+    // Attempt 1 fails before creation response
+    fireEvent.click(openBtn);
+    expect(await screen.findByText("Network lost")).toBeTruthy();
+
+    // Attempt 2 sends the exact same requestKey, captures draft 602 via onCreated, fails on transition
+    fireEvent.click(openBtn);
+    expect(await screen.findByText("Transition failed")).toBeTruthy();
+    expect(apiMocks.createRoundFromSelectionSet).toHaveBeenCalledTimes(2);
+    expect(apiMocks.createRoundFromSelectionSet.mock.calls[0][1].requestKey).toBe(
+      apiMocks.createRoundFromSelectionSet.mock.calls[1][1].requestKey,
+    );
+
+    // Attempt 3 transitions remembered draft round 602 directly without a 3rd POST /rounds
+    fireEvent.click(openBtn);
+    await waitFor(() => expect(onOpenRound).toHaveBeenCalledWith(602));
+    expect(apiMocks.createRoundFromSelectionSet).toHaveBeenCalledTimes(2);
+    expect(apiMocks.transitionRound).toHaveBeenCalledTimes(1);
+    expect(apiMocks.transitionRound).toHaveBeenCalledWith(7, 602, "open");
+  });
+
+  it("reuses an existing non-cancelled project round with matching selection_set_version_id", async () => {
+    const onOpenRound = vi.fn();
+    const data = buildProjectData();
+    data.rounds.push({
+      ...data.rounds[0],
+      id: 603,
+      name: "Existing round for sel 503",
+      sequence: 4,
+      selection_set_version_id: 503,
+      status: "open",
+      closed_at: null,
+    });
+
+    apiMocks.createSelectionRun.mockResolvedValue({
+      id: 403,
+      project_id: 7,
+      dataset_version_id: 22,
+      task_version_id: 31,
+      cycle_id: null,
+      split_map_id: 41,
+      feedback_set_version_id: null,
+      operating_mode: "rapid_exploration",
+      strategy: "uncertainty",
+      parameters: { limit: 25 },
+      eligibility_filter: {},
+      seed: 3,
+      status: "planned",
+    });
+    apiMocks.materializeSelectionRun.mockResolvedValue({
+      id: 503,
+      project_id: 7,
+      selection_run_id: 403,
+      version_number: 1,
+      items: [{ dataset_item_id: 1003, rank: 1 }],
+      item_count: 4,
+      content_hash: "sel-503",
+    });
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={data}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={onOpenRound}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "Materialize selection" });
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Open annotation round from selection/i,
+      }),
+    );
+
+    await waitFor(() => expect(onOpenRound).toHaveBeenCalledWith(603));
+    expect(apiMocks.createRoundFromSelectionSet).not.toHaveBeenCalled();
+    expect(apiMocks.transitionRound).not.toHaveBeenCalled();
+  });
+
+  it("hides fabricated 0 selection run count for trainers, filters by project_id, merges locally materialized runs, and shows em-dash on failure", async () => {
+    const projectRuns = [
+      {
+        id: 901,
+        project_id: 7,
+        dataset_version_id: 22,
+        task_version_id: 31,
+        cycle_id: null,
+        feedback_set_version_id: null,
+        split_map_id: 41,
+        operating_mode: "rapid_exploration",
+        strategy: "uncertainty",
+        parameters: {},
+        eligibility_filter: {},
+        seed: 1,
+        status: "completed",
+      },
+      {
+        id: 902,
+        project_id: 7,
+        dataset_version_id: 22,
+        task_version_id: 31,
+        cycle_id: null,
+        feedback_set_version_id: null,
+        split_map_id: 41,
+        operating_mode: "rapid_exploration",
+        strategy: "random",
+        parameters: {},
+        eligibility_filter: {},
+        seed: 2,
+        status: "completed",
+      },
+      {
+        id: 903,
+        project_id: 99,
+        dataset_version_id: 22,
+        task_version_id: 31,
+        cycle_id: null,
+        feedback_set_version_id: null,
+        split_map_id: 41,
+        operating_mode: "rapid_exploration",
+        strategy: "random",
+        parameters: {},
+        eligibility_filter: {},
+        seed: 3,
+        status: "completed",
+      },
+    ];
+
+    const { rerender } = render(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds={false}
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: /3-pool governance/i });
+    expect(apiMocks.listSelectionRuns).not.toHaveBeenCalled();
+    const runsLabel = screen.getByText("Selection runs");
+    const runsCard = runsLabel.closest("article, div, li") as HTMLElement;
+    expect(within(runsCard).getByText("—")).toBeTruthy();
+    expect(within(runsCard).queryByText("0")).toBeNull();
+
+    // Flipping canManageRounds false -> true fetches listSelectionRuns and filters to project 7
+    apiMocks.listSelectionRuns.mockResolvedValueOnce(projectRuns);
+    rerender(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await waitFor(() => expect(within(runsCard).getByText("2")).toBeTruthy());
+
+    // Materializing a new run merges locally materialized run even if refresh returns stale list
+    apiMocks.createSelectionRun.mockResolvedValueOnce({
+      id: 904,
+      project_id: 7,
+      dataset_version_id: 22,
+      task_version_id: 31,
+      cycle_id: null,
+      feedback_set_version_id: null,
+      split_map_id: 41,
+      operating_mode: "rapid_exploration",
+      strategy: "uncertainty",
+      parameters: {},
+      eligibility_filter: {},
+      seed: 4,
+      status: "planned",
+    });
+    apiMocks.materializeSelectionRun.mockResolvedValueOnce({
+      id: 954,
+      project_id: 7,
+      selection_run_id: 904,
+      version_number: 1,
+      items: [{ dataset_item_id: 1001, rank: 1 }],
+      item_count: 1,
+      content_hash: "sel-954",
+    });
+    apiMocks.listSelectionRuns.mockResolvedValueOnce(projectRuns);
+    fireEvent.click(screen.getByRole("button", { name: "Materialize selection" }));
+    await waitFor(() => expect(within(runsCard).getByText("3")).toBeTruthy());
+
+    // Flipping canManageRounds true -> false resets back to "—"
+    rerender(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds={false}
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await waitFor(() => expect(within(runsCard).getByText("—")).toBeTruthy());
+
+    // When canManageRounds flips back true and listSelectionRuns rejects, show "—" (not 0)
+    apiMocks.listSelectionRuns.mockRejectedValueOnce(new Error("Selection runs offline"));
+    rerender(
+      <LearningScreen
+        projectId={7}
+        data={buildProjectData()}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await waitFor(() => expect(within(runsCard).getByText("—")).toBeTruthy());
+    expect(within(runsCard).queryByText("0")).toBeNull();
+  });
+
+  it("clears old certificate results when any certificate input changes or evaluation fails", async () => {
+    const data = buildProjectData();
+    data.rounds = [
+      { ...data.rounds[0], id: 71, sequence: 1, name: "Closed Audit A", status: "closed" },
+      { ...data.rounds[0], id: 72, sequence: 2, name: "Closed Audit B", status: "closed" },
+    ];
+    apiMocks.evaluateProjectCertificates
+      .mockResolvedValueOnce(sampleCertResponse(0.032))
+      .mockResolvedValueOnce(sampleCertResponse(0.041))
+      .mockResolvedValueOnce(sampleCertResponse(0.055))
+      .mockRejectedValueOnce(new Error("Insufficient propensities"));
+
+    render(
+      <LearningScreen
+        projectId={7}
+        data={data}
+        currentUserId={9}
+        canManageRounds
+        onOpenRound={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const evaluateBtn = await screen.findByRole("button", { name: "Evaluate certificates" });
+
+    // 1) Evaluate -> result renders; changing IPW estimator clears stale result
+    fireEvent.click(evaluateBtn);
+    expect(await screen.findByText("3.2%")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Certificate evaluation results" })).toBeTruthy();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "IPW estimator" }), {
+      target: { value: "horvitz_thompson" },
+    });
+    expect(
+      screen.queryByRole("region", { name: "Certificate evaluation results" }),
+    ).toBeNull();
+
+    // 2) Evaluate -> changing round clears stale result
+    fireEvent.click(evaluateBtn);
+    expect(await screen.findByText("4.1%")).toBeTruthy();
+    const picker = screen.getByRole("radiogroup", { name: "Evaluated annotation round" });
+    fireEvent.click(within(picker).getByRole("radio", { name: /Closed Audit A/i }));
+    expect(
+      screen.queryByRole("region", { name: "Certificate evaluation results" }),
+    ).toBeNull();
+
+    // 3) Evaluate -> subsequent failure clears stale result alongside error banner
+    fireEvent.click(evaluateBtn);
+    expect(await screen.findByText("5.5%")).toBeTruthy();
+    fireEvent.click(evaluateBtn);
+    expect(await screen.findByText("Insufficient propensities")).toBeTruthy();
+    expect(
+      screen.queryByRole("region", { name: "Certificate evaluation results" }),
+    ).toBeNull();
   });
 });

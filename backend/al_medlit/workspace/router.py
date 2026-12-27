@@ -344,7 +344,15 @@ def accept_invite(
             )
             service.create_personal_workspace(db, user)
         else:
-            user = auth_service.authenticate_login(db, payload.username, payload.password)
+            inviter_user_id = invite.created_by
+            user = auth_service.authenticate_login(
+                db,
+                payload.username,
+                payload.password,
+                extra_lock_user_ids=(
+                    (inviter_user_id,) if inviter_user_id is not None else ()
+                ),
+            )
     else:
         user = get_current_user(request=request, authorization=None, db=db)
 

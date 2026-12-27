@@ -244,6 +244,14 @@ def create_team_workspace(db: Session, user: User, name: str) -> Workspace:
             f"You already have a team workspace named {workspace_name!r}"
         ) from exc
     add_member(db, ws.id, actor.id, role="admin")
+    _record_admin_event(
+        db,
+        event_type="workspace.team_created",
+        actor_user_id=actor.id,
+        workspace_id=ws.id,
+        details={"name": ws.name},
+    )
+    db.flush()
     return ws
 
 
@@ -605,6 +613,7 @@ def remove_member(
             "cancelled_training_run_count": cancelled.training_run_count,
             "cancelled_training_experiment_count": cancelled.training_experiment_count,
             "cancelled_inference_run_count": cancelled.inference_run_count,
+            "cancelled_feedback_run_count": cancelled.feedback_run_count,
         },
     )
     db.flush()

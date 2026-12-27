@@ -193,19 +193,24 @@ def _load_pattern_memories(
     project_id: int,
     task_version_id: int,
     candidate_by_item_id: Mapping[int, models.FeedbackCandidate],
+    task_kind: str | None = None,
 ) -> list[_PreparedPatternMemory]:
     from al_medlit.workflow.services.common import _chunked
     from al_medlit.workflow.services.holdouts import protected_dataset_item_ids
 
-    active_patterns = (
-        db.query(ErrorPattern)
-        .filter(
-            ErrorPattern.project_id == project_id,
-            ErrorPattern.status == "active",
-        )
-        .order_by(ErrorPattern.id)
-        .all()
+    effective_task_kind = task_kind
+    if effective_task_kind is None:
+        task_row = db.get(models.TaskVersion, task_version_id)
+        if task_row is not None:
+            effective_task_kind = task_row.task_kind
+
+    pattern_query = db.query(ErrorPattern).filter(
+        ErrorPattern.project_id == project_id,
+        ErrorPattern.status == "active",
     )
+    if effective_task_kind:
+        pattern_query = pattern_query.filter(ErrorPattern.task_type == effective_task_kind)
+    active_patterns = pattern_query.order_by(ErrorPattern.id).all()
     if not active_patterns:
         return []
 
@@ -382,6 +387,9 @@ def _load_candidates_map_for_set(
     return by_item
 
 
+MAX_EGL_SIMILARITY_CALCULATIONS = 20_000_000
+
+
 def _compute_egl_signals_for_items(
     db: Session,
     *,
@@ -465,6 +473,7 @@ def _compute_egl_signals_for_items(
         project_id=project_id,
         task_version_id=task.id,
         candidate_by_item_id=cand_by_item,
+        task_kind=getattr(task, "task_kind", None),
     )
 
     def role_weight_for(pat: ErrorPattern) -> float:
@@ -480,9 +489,45 @@ def _compute_egl_signals_for_items(
         else set(cluster_eligible_item_ids)
     )
 
+    # Enforce the similarity calculation cap before doing text profiling or cosine work.
+    text_only_profiles = sum(
+        len(mem.text_profiles) for mem in memories if not mem.embeddings
+    )
+    planned_similarity_calculations = len(items) * text_only_profiles
+    if planned_similarity_calculations > MAX_EGL_SIMILARITY_CALCULATIONS:
+        raise ValidationError(
+            "EGL similarity calculation budget exceeded "
+            f"({planned_similarity_calculations:,} > {MAX_EGL_SIMILARITY_CALCULATIONS:,}); "
+            "reduce the eligible pool or active error pattern examples"
+        )
+    embedding_memories = [mem for mem in memories if mem.embeddings]
+    if embedding_memories:
+        for item in items:
+            cand = cand_by_item.get(item.id)
+            item_emb = _extract_embedding(cand)
+            item_emb_dim = len(item_emb) if item_emb is not None else None
+            for mem in embedding_memories:
+                if item_emb_dim is not None:
+                    matching_count = sum(
+                        1 for e in mem.embeddings if len(e) == item_emb_dim
+                    )
+                    planned_similarity_calculations += (
+                        matching_count if matching_count else len(mem.text_profiles)
+                    )
+                else:
+                    planned_similarity_calculations += len(mem.text_profiles)
+                if planned_similarity_calculations > MAX_EGL_SIMILARITY_CALCULATIONS:
+                    raise ValidationError(
+                        "EGL similarity calculation budget exceeded "
+                        f"({planned_similarity_calculations:,} > "
+                        f"{MAX_EGL_SIMILARITY_CALCULATIONS:,}); "
+                        "reduce the eligible pool or active error pattern examples"
+                    )
+
     # First pass: compute per-item similarities and dominant (error_type, causal_stage) cluster
     per_item_matches: dict[int, dict[str, Any]] = {}
     cluster_counts: Counter[tuple[str, str | None]] = Counter()
+    similarity_calculations = 0
 
     for item in items:
         cand = cand_by_item.get(item.id)
@@ -503,14 +548,32 @@ def _compute_egl_signals_for_items(
             if item_emb is not None and mem.embeddings:
                 matching_embs = [e for e in mem.embeddings if len(e) == len(item_emb)]
                 if matching_embs:
+                    similarity_calculations += len(matching_embs)
+                    if similarity_calculations > MAX_EGL_SIMILARITY_CALCULATIONS:
+                        raise ValidationError(
+                            "EGL similarity calculation budget exceeded "
+                            f"({MAX_EGL_SIMILARITY_CALCULATIONS:,} max calculations)"
+                        )
                     raw_sim = max(_vector_cosine(item_emb, e) for e in matching_embs)
                 else:
+                    similarity_calculations += len(mem.text_profiles)
+                    if similarity_calculations > MAX_EGL_SIMILARITY_CALCULATIONS:
+                        raise ValidationError(
+                            "EGL similarity calculation budget exceeded "
+                            f"({MAX_EGL_SIMILARITY_CALCULATIONS:,} max calculations)"
+                        )
                     raw_sim = (
                         max(_counter_cosine(item_profile, prof) for prof in mem.text_profiles)
                         if mem.text_profiles
                         else 0.0
                     )
             else:
+                similarity_calculations += len(mem.text_profiles)
+                if similarity_calculations > MAX_EGL_SIMILARITY_CALCULATIONS:
+                    raise ValidationError(
+                        "EGL similarity calculation budget exceeded "
+                        f"({MAX_EGL_SIMILARITY_CALCULATIONS:,} max calculations)"
+                    )
                 raw_sim = (
                     max(_counter_cosine(item_profile, prof) for prof in mem.text_profiles)
                     if mem.text_profiles
@@ -1472,6 +1535,51 @@ class ContextualBanditUtilityPlugin:
         egl_by_item = (
             ErrorMemoryAndDeltaProducer().produce(context) if should_produce_egl else {}
         )
+
+        if raw_features is not None:
+            def _item_has_signal(item: models.DatasetItem, sig_name: str) -> bool:
+                cand = cand_by_item.get(item.id)
+                if _cand_has_signal(cand, sig_name):
+                    return True
+                if (
+                    sig_name == "uncertainty"
+                    and cand is not None
+                    and cand.score is not None
+                    and not isinstance(cand.score, bool)
+                    and isinstance(cand.score, int | float)
+                    and math.isfinite(float(cand.score))
+                    and 0.0 <= float(cand.score) <= 1.0
+                ):
+                    return True
+                extra_item = egl_by_item.get(item.id)
+                if isinstance(extra_item, Mapping) and sig_name in extra_item:
+                    val = extra_item[sig_name]
+                    if (
+                        not isinstance(val, bool)
+                        and isinstance(val, int | float)
+                        and math.isfinite(float(val))
+                    ):
+                        return True
+                if isinstance(item.payload, Mapping) and sig_name in item.payload:
+                    val = item.payload[sig_name]
+                    if (
+                        not isinstance(val, bool)
+                        and isinstance(val, int | float)
+                        and math.isfinite(float(val))
+                    ):
+                        return True
+                return False
+
+            missing_signals = [
+                sig_name
+                for sig_name in feature_signals
+                if not any(_item_has_signal(item, sig_name) for item in context.eligible_items)
+            ]
+            if missing_signals:
+                raise ValidationError(
+                    "contextual_bandit feature_signals not found in eligible feedback "
+                    "candidates or item signals: " + ", ".join(missing_signals)
+                )
 
         design_a, reward_b, obs_count = _build_bandit_posterior(
             context.db,

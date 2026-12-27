@@ -11,6 +11,8 @@ from al_medlit.iaa.schemas import EvidencePairIaa, IaaReport
 from al_medlit.project.models import ProjectTask, TaskAssignment
 from al_medlit.submission.models import AnnotationSubmission
 
+_OPEN_ASSIGNMENT_STATUSES = ("assigned", "in_progress", "blocked")
+
 
 def _compute_evidence_iaa(
     db: Session,
@@ -278,14 +280,6 @@ def compute_iaa(
         )
     annotations = query.all()
 
-    selected_scopes = {
-        (
-            annotation.document_id,
-            annotation.structure_version_id,
-            annotation.guideline_version_id,
-        )
-        for annotation in annotations
-    }
     submissions = db.query(AnnotationSubmission).options(
         joinedload(AnnotationSubmission.assignment).joinedload(TaskAssignment.task)
     ).filter(
@@ -300,7 +294,10 @@ def compute_iaa(
         if annotation.annotator_id
     }
     doc_assignment_types_cache: dict[tuple[int, int | None], set[str]] = {}
-    submitted_annotators = set()
+    submitted_docs: dict[str, set[int]] = {}
+    submission_scopes_by_pair: dict[
+        tuple[str, int], set[tuple[int, int | None, int | None]]
+    ] = {}
     for submission in submissions:
         assignment = submission.assignment
         if assignment is not None:
@@ -310,11 +307,6 @@ def compute_iaa(
                 continue
             if filter_guideline and assignment.guideline_version_id != guideline_version_id:
                 continue
-            selected_scopes.add((
-                submission.document_id,
-                assignment.structure_version_id,
-                assignment.guideline_version_id,
-            ))
         elif filter_structure or filter_guideline:
             continue
         else:
@@ -350,8 +342,73 @@ def compute_iaa(
                 doc_types = doc_assignment_types_cache[cache_key]
                 if doc_types and annotation_type not in doc_types:
                     continue
-        if submission.annotator_id:
-            submitted_annotators.add(submission.annotator_id)
+        if not submission.annotator_id:
+            continue
+        submitted_docs.setdefault(submission.annotator_id, set()).add(submission.document_id)
+        if assignment is not None:
+            submission_scopes_by_pair.setdefault(
+                (submission.annotator_id, submission.document_id), set()
+            ).add(
+                (
+                    submission.document_id,
+                    assignment.structure_version_id,
+                    assignment.guideline_version_id,
+                )
+            )
+
+    open_assignments_query = (
+        db.query(TaskAssignment.annotator_id, TaskAssignment.document_id)
+        .join(ProjectTask, ProjectTask.id == TaskAssignment.task_id)
+        .filter(
+            TaskAssignment.project_id == project_id,
+            ProjectTask.annotation_type == annotation_type,
+            TaskAssignment.status.in_(_OPEN_ASSIGNMENT_STATUSES),
+        )
+    )
+    if document_id is not None:
+        open_assignments_query = open_assignments_query.filter(
+            TaskAssignment.document_id == document_id
+        )
+    if filter_structure:
+        open_assignments_query = open_assignments_query.filter(
+            TaskAssignment.structure_version_id == structure_version_id
+        )
+    if filter_guideline:
+        open_assignments_query = open_assignments_query.filter(
+            TaskAssignment.guideline_version_id == guideline_version_id
+        )
+    open_assignment_pairs = {
+        (annotator_id, assigned_doc_id)
+        for annotator_id, assigned_doc_id in open_assignments_query.all()
+        if annotator_id
+    }
+
+    if submitted_docs:
+        rated_documents = submitted_docs
+    else:
+        rated_documents: dict[str, set[int]] = {}
+        for annotation in annotations:
+            annotator = annotation.annotator_id
+            if not annotator:
+                continue
+            if (annotator, annotation.document_id) in open_assignment_pairs:
+                continue
+            rated_documents.setdefault(annotator, set()).add(annotation.document_id)
+
+    selected_scopes: set[tuple[int, int | None, int | None]] = set()
+    for annotation in annotations:
+        annotator = annotation.annotator_id
+        if annotator and annotation.document_id in rated_documents.get(annotator, ()):
+            selected_scopes.add(
+                (
+                    annotation.document_id,
+                    annotation.structure_version_id,
+                    annotation.guideline_version_id,
+                )
+            )
+    for (annotator, submitted_doc_id), scopes in submission_scopes_by_pair.items():
+        if submitted_doc_id in rated_documents.get(annotator, ()):
+            selected_scopes.update(scopes)
 
     # Never collapse multiple annotation rounds into one agreement score. A
     # structure id is document-specific, so project-wide IAA may legitimately
@@ -376,10 +433,17 @@ def compute_iaa(
 
     try:
         annotators, items, spans_by_annotator = alignment.build_rating_matrix(
-            annotations, submitted_annotators=submitted_annotators,
+            annotations,
+            rated_documents=rated_documents,
         )
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
+
+    doc_rater_counts: dict[int, int] = {}
+    for annotator in annotators:
+        for rated_doc_id in rated_documents[annotator]:
+            doc_rater_counts[rated_doc_id] = doc_rater_counts.get(rated_doc_id, 0) + 1
+    has_shared_document = any(count >= 2 for count in doc_rater_counts.values())
 
     report = IaaReport(
         project_id=project_id,
@@ -394,8 +458,9 @@ def compute_iaa(
         span_detection_f1=None,
     )
 
-    if len(annotators) < 2:
+    if len(annotators) < 2 or not has_shared_document:
         report.status = "insufficient_annotators"
+        report.item_count = 0
         return report
     if not items:
         report.status = "no_items"
@@ -408,6 +473,10 @@ def compute_iaa(
 
     spec = REGISTRY.get(annotation_type)
     if spec is not None and spec.requires_span:
-        report.span_detection_f1 = metrics.pairwise_span_f1(spans_by_annotator, annotators)
+        report.span_detection_f1 = metrics.pairwise_span_f1(
+            spans_by_annotator,
+            annotators,
+            rated_documents=rated_documents,
+        )
 
     return report

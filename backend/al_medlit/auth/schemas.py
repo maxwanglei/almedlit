@@ -8,21 +8,33 @@ PUBLIC_PASSWORD_MIN_BYTES = 12
 PUBLIC_PASSWORD_MAX_BYTES = 72
 
 
-def validate_public_password(password: str) -> str:
-    byte_length = len(password.encode("utf-8"))
-    if byte_length < PUBLIC_PASSWORD_MIN_BYTES:
-        raise ValueError(f"Password must be at least {PUBLIC_PASSWORD_MIN_BYTES} UTF-8 bytes")
+def validate_password_encoding(password: str) -> str:
+    if "\x00" in password:
+        raise ValueError("Password must not contain NUL bytes")
+    try:
+        byte_length = len(password.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError("Password must be valid UTF-8") from exc
     if byte_length > PUBLIC_PASSWORD_MAX_BYTES:
         raise ValueError(f"Password must be at most {PUBLIC_PASSWORD_MAX_BYTES} UTF-8 bytes")
     return password
 
 
+def validate_public_password(password: str) -> str:
+    validate_password_encoding(password)
+    byte_length = len(password.encode("utf-8"))
+    if byte_length < PUBLIC_PASSWORD_MIN_BYTES:
+        raise ValueError(f"Password must be at least {PUBLIC_PASSWORD_MIN_BYTES} UTF-8 bytes")
+    return password
+
+
 PublicPassword = Annotated[str, AfterValidator(validate_public_password)]
+EncodedPassword = Annotated[str, Field(min_length=1), AfterValidator(validate_password_encoding)]
 
 
 class UserCreate(BaseModel):
     username: str = Field(min_length=1, max_length=120)
-    password: str = Field(min_length=1)
+    password: EncodedPassword
     display_name: str = Field(default="", max_length=120)
     email: str | None = Field(default=None, max_length=255)
 

@@ -249,3 +249,46 @@ it("shows a global preview issue without a source-one prefix", async () => {
   await user.click(screen.getByRole("button", { name: "Preview training dataset" }));
   expect((await screen.findByText("Global failure")).textContent).toBe("Global failure");
 });
+
+it("clears saved session state and cancels in-flight continuation when closing via Back to training datasets", async () => {
+  const user = userEvent.setup();
+  const key = "al-medlit:training-preparation:7:new:all";
+  sessionStorage.setItem(key, JSON.stringify({ saved: { id: 33, name: "Prepared", version_number: 1 } }));
+  let rejectOpen!: (reason: Error) => void;
+  const pendingOpen = new Promise<void>((_resolve, reject) => { rejectOpen = reject; });
+  const onCreated = vi.fn(() => pendingOpen);
+  const onCancel = vi.fn();
+  const props = { projectId: 7, data, onImport: vi.fn(), onCreated, onCancel };
+  const mounted = render(<TrainingDatasetBuilder {...props} />);
+  await user.click(screen.getByRole("button", { name: "Open saved dataset" }));
+  await user.click(screen.getByRole("button", { name: "Back to training datasets" }));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.getItem(key)).toBeNull();
+  await act(async () => {
+    rejectOpen(new Error("Late open failure"));
+    await pendingOpen.catch(() => undefined);
+  });
+  expect(sessionStorage.getItem(key)).toBeNull();
+  mounted.unmount();
+
+  render(<TrainingDatasetBuilder {...props} />);
+  expect(screen.queryByRole("heading", { name: "Training dataset saved" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Create training dataset" })).toBeTruthy();
+});
+
+it("clears draft session state when closing via Cancel so reopening starts fresh", async () => {
+  const user = userEvent.setup();
+  const key = "al-medlit:training-preparation:7:new:all";
+  const onCancel = vi.fn();
+  const props = { projectId: 7, data, onImport: vi.fn(), onCreated: async () => undefined, onCancel };
+  const mounted = render(<TrainingDatasetBuilder {...props} />);
+  await user.type(screen.getByLabelText("Training dataset name"), "Abandoned draft");
+  expect(sessionStorage.getItem(key)).toContain("Abandoned draft");
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.getItem(key)).toBeNull();
+  mounted.unmount();
+
+  render(<TrainingDatasetBuilder {...props} />);
+  expect(screen.getByLabelText("Training dataset name")).toHaveProperty("value", "");
+});

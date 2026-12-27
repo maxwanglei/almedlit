@@ -64,8 +64,11 @@ def validate_cookie_csrf(request: Request) -> None:
         return
     cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
     header_token = request.headers.get(CSRF_HEADER_NAME, "")
-    if not cookie_token or not header_token or not secrets.compare_digest(
-        cookie_token,
-        header_token,
-    ):
+    if not cookie_token or not header_token:
+        raise ForbiddenError("CSRF validation failed")
+    try:
+        matches = secrets.compare_digest(cookie_token, header_token)
+    except (TypeError, ValueError):
+        matches = False
+    if not matches:
         raise ForbiddenError("CSRF validation failed")

@@ -669,6 +669,37 @@ def _diff_concept_linking(predicted_output: Any, corrected_output: Any) -> list[
     ]
 
 
+MAX_LABEL_TYPE_LENGTH = 120
+
+
+def _span_tuple(item: Mapping[str, Any]) -> tuple[int, int, str] | None:
+    start: Any = None
+    for key in ("start", "start_char", "start_offset"):
+        if key in item and item[key] is not None:
+            start = item[key]
+            break
+    end: Any = None
+    for key in ("end", "end_char", "end_offset"):
+        if key in item and item[key] is not None:
+            end = item[key]
+            break
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+    ):
+        return None
+    label = str(
+        item.get("label")
+        or item.get("tag")
+        or item.get("type")
+        or item.get("target_version_id")
+        or "span"
+    )
+    return (start, end, label)
+
+
 def _extract_spans(output: Any) -> list[tuple[int, int, str]]:
     raw_list: Sequence[Any] = ()
     if isinstance(output, Mapping):
@@ -676,6 +707,10 @@ def _extract_spans(output: Any) -> list[tuple[int, int, str]]:
             raw_list = output["entities"]
         elif isinstance(output.get("spans"), list):
             raw_list = output["spans"]
+        elif isinstance(output.get("span"), Mapping):
+            raw_list = [output["span"]]
+        elif _span_tuple(output) is not None:
+            raw_list = [output]
     elif isinstance(output, list):
         raw_list = output
 
@@ -683,17 +718,16 @@ def _extract_spans(output: Any) -> list[tuple[int, int, str]]:
     for item in raw_list:
         if not isinstance(item, Mapping):
             continue
-        start = item.get("start", item.get("start_char", item.get("start_offset")))
-        end = item.get("end", item.get("end_char", item.get("end_offset")))
-        label = str(item.get("label") or item.get("target_version_id") or "span")
-        if isinstance(start, int) and isinstance(end, int):
-            spans.append((start, end, label))
+        parsed = _span_tuple(item)
+        if parsed is not None:
+            spans.append(parsed)
     return spans
 
 
-def _diff_spans(predicted_output: Any, corrected_output: Any) -> list[dict[str, Any]]:
-    p_spans = _extract_spans(predicted_output)
-    c_spans = _extract_spans(corrected_output)
+def _diff_span_tuples(
+    p_spans: Sequence[tuple[int, int, str]],
+    c_spans: Sequence[tuple[int, int, str]],
+) -> list[dict[str, Any]]:
     if sorted(p_spans) == sorted(c_spans):
         return []
 
@@ -757,6 +791,151 @@ def _diff_spans(predicted_output: Any, corrected_output: Any) -> list[dict[str, 
     return diffs
 
 
+def _diff_spans(predicted_output: Any, corrected_output: Any) -> list[dict[str, Any]]:
+    return _diff_span_tuples(
+        _extract_spans(predicted_output),
+        _extract_spans(corrected_output),
+    )
+
+
+def _extract_token_tags(output: Any) -> list[str] | None:
+    if isinstance(output, Mapping):
+        for key in ("labels", "tags"):
+            raw = output.get(key)
+            if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+                return list(raw)
+        raw_tokens = output.get("tokens")
+        if (
+            isinstance(raw_tokens, list)
+            and raw_tokens
+            and all(
+                isinstance(item, Mapping)
+                and _span_tuple(item) is None
+                and (item.get("label") is not None or item.get("tag") is not None)
+                for item in raw_tokens
+            )
+        ):
+            return [
+                str(item["label"] if item.get("label") is not None else item["tag"])
+                for item in raw_tokens
+            ]
+        return None
+    if isinstance(output, list) and output:
+        if all(isinstance(item, str) for item in output):
+            return list(output)
+        if all(
+            isinstance(item, Mapping)
+            and _span_tuple(item) is None
+            and (item.get("label") is not None or item.get("tag") is not None)
+            for item in output
+        ):
+            return [
+                str(item["label"] if item.get("label") is not None else item["tag"])
+                for item in output
+            ]
+    return None
+
+
+def _parse_bio_tag(tag: str) -> tuple[str | None, str]:
+    clean = tag.strip()
+    if not clean or clean == "O":
+        return "O", ""
+    if len(clean) >= 3 and clean[1] == "-" and clean[0] in {"B", "I", "E", "S", "L", "U"}:
+        return clean[0], clean[2:]
+    return None, clean
+
+
+def _token_tags_to_spans(tags: Sequence[str]) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    active_start: int | None = None
+    active_label: str | None = None
+
+    def flush(end_idx: int) -> None:
+        nonlocal active_start, active_label
+        if active_start is not None and active_label is not None:
+            spans.append((active_start, end_idx, active_label))
+        active_start = None
+        active_label = None
+
+    for idx, raw_tag in enumerate(tags):
+        prefix, label = _parse_bio_tag(raw_tag)
+        if prefix == "O":
+            flush(idx)
+        elif prefix == "B":
+            flush(idx)
+            active_start = idx
+            active_label = label
+        elif prefix in {"S", "U"}:
+            flush(idx)
+            spans.append((idx, idx + 1, label))
+        elif prefix == "I":
+            if active_label != label:
+                flush(idx)
+                active_start = idx
+                active_label = label
+        elif prefix in {"E", "L"}:
+            if active_label != label:
+                flush(idx)
+                active_start = idx
+                active_label = label
+            flush(idx + 1)
+        else:
+            flush(idx)
+            spans.append((idx, idx + 1, label))
+
+    flush(len(tags))
+    return spans
+
+
+def _diff_token_labeling(predicted_output: Any, corrected_output: Any) -> list[dict[str, Any]]:
+    p_tags = _extract_token_tags(predicted_output)
+    c_tags = _extract_token_tags(corrected_output)
+    if (
+        (p_tags is not None or c_tags is not None)
+        and (p_tags is not None or predicted_output in (None, [], {}))
+        and (c_tags is not None or corrected_output in (None, [], {}))
+    ):
+        pred_seq = p_tags or []
+        corr_seq = c_tags or []
+        if pred_seq == corr_seq:
+            return []
+        diffs = _diff_span_tuples(
+            _token_tags_to_spans(pred_seq),
+            _token_tags_to_spans(corr_seq),
+        )
+        if diffs:
+            return diffs
+        for idx in range(max(len(pred_seq), len(corr_seq))):
+            p_tag = pred_seq[idx] if idx < len(pred_seq) else "O"
+            c_tag = corr_seq[idx] if idx < len(corr_seq) else "O"
+            if p_tag == c_tag:
+                continue
+            _, p_label = _parse_bio_tag(p_tag)
+            _, c_label = _parse_bio_tag(c_tag)
+            err_type = "boundary_error" if p_label == c_label else "label_confusion"
+            return [
+                {
+                    "error_type": err_type,
+                    "field_role": None,
+                    "label_type": c_label or p_label or None,
+                    "causal_stage": None,
+                    "attribution_method": "rule_diff",
+                    "is_omission": False,
+                    "details": {},
+                }
+            ]
+        return []
+    return _diff_spans(predicted_output, corrected_output)
+
+
+def _cap_diff_label_types(diffs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for entry in diffs:
+        label_type = entry.get("label_type")
+        if isinstance(label_type, str) and len(label_type) > MAX_LABEL_TYPE_LENGTH:
+            entry["label_type"] = label_type[:MAX_LABEL_TYPE_LENGTH]
+    return diffs
+
+
 def diff_prediction_and_decision(
     task_kind: str,
     predicted_output: Any,
@@ -765,17 +944,20 @@ def diff_prediction_and_decision(
     output_schema: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Automatically diff predicted vs corrected task outputs into typed error records."""
+    diffs: list[dict[str, Any]]
     if task_kind == "structured_record":
-        return _diff_structured_records(
+        diffs = _diff_structured_records(
             predicted_output,
             corrected_output,
             output_schema=output_schema,
         )
-    if task_kind == "concept_linking":
-        return _diff_concept_linking(predicted_output, corrected_output)
-    if task_kind in {"span_extraction", "token_labeling"}:
-        return _diff_spans(predicted_output, corrected_output)
-    if (
+    elif task_kind == "concept_linking":
+        diffs = _diff_concept_linking(predicted_output, corrected_output)
+    elif task_kind in {"span_extraction", "span_labeling"}:
+        diffs = _diff_spans(predicted_output, corrected_output)
+    elif task_kind in {"token_labeling", "token_classification"}:
+        diffs = _diff_token_labeling(predicted_output, corrected_output)
+    elif (
         task_kind == "multilabel_classification"
         and isinstance(predicted_output, list)
         and isinstance(corrected_output, list)
@@ -783,60 +965,65 @@ def diff_prediction_and_decision(
         p_set = {str(x) for x in predicted_output}
         c_set = {str(x) for x in corrected_output}
         if p_set == c_set:
-            return []
-        missed = sorted(c_set - p_set)
-        extra = sorted(p_set - c_set)
-        if missed and extra:
-            return [
-                {
-                    "error_type": "label_confusion",
-                    "field_role": None,
-                    "label_type": missed[0],
-                    "causal_stage": None,
-                    "attribution_method": "rule_diff",
-                    "is_omission": False,
-                    "details": {},
-                }
-            ]
-        if missed:
-            return [
-                {
-                    "error_type": "missing_entity",
-                    "field_role": None,
-                    "label_type": missed[0],
-                    "causal_stage": None,
-                    "attribution_method": "rule_diff",
-                    "is_omission": True,
-                    "details": {},
-                }
-            ]
-        return [
+            diffs = []
+        else:
+            missed = sorted(c_set - p_set)
+            extra = sorted(p_set - c_set)
+            if missed and extra:
+                diffs = [
+                    {
+                        "error_type": "label_confusion",
+                        "field_role": None,
+                        "label_type": missed[0],
+                        "causal_stage": None,
+                        "attribution_method": "rule_diff",
+                        "is_omission": False,
+                        "details": {},
+                    }
+                ]
+            elif missed:
+                diffs = [
+                    {
+                        "error_type": "missing_entity",
+                        "field_role": None,
+                        "label_type": missed[0],
+                        "causal_stage": None,
+                        "attribution_method": "rule_diff",
+                        "is_omission": True,
+                        "details": {},
+                    }
+                ]
+            else:
+                diffs = [
+                    {
+                        "error_type": "false_positive",
+                        "field_role": None,
+                        "label_type": extra[0],
+                        "causal_stage": None,
+                        "attribution_method": "rule_diff",
+                        "is_omission": False,
+                        "details": {},
+                    }
+                ]
+    elif predicted_output == corrected_output:
+        diffs = []
+    else:
+        label_val: str | None = None
+        if isinstance(corrected_output, str):
+            label_val = corrected_output
+        elif isinstance(corrected_output, Mapping) and isinstance(
+            corrected_output.get("label"), str
+        ):
+            label_val = corrected_output["label"]
+        diffs = [
             {
-                "error_type": "false_positive",
+                "error_type": "label_confusion",
                 "field_role": None,
-                "label_type": extra[0],
+                "label_type": label_val,
                 "causal_stage": None,
                 "attribution_method": "rule_diff",
                 "is_omission": False,
                 "details": {},
             }
         ]
-
-    if predicted_output == corrected_output:
-        return []
-    label_val: str | None = None
-    if isinstance(corrected_output, str):
-        label_val = corrected_output
-    elif isinstance(corrected_output, Mapping) and isinstance(corrected_output.get("label"), str):
-        label_val = corrected_output["label"]
-    return [
-        {
-            "error_type": "label_confusion",
-            "field_role": None,
-            "label_type": label_val,
-            "causal_stage": None,
-            "attribution_method": "rule_diff",
-            "is_omission": False,
-            "details": {},
-        }
-    ]
+    return _cap_diff_label_types(diffs)

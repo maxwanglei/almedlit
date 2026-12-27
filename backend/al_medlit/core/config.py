@@ -8,6 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine.url import URL, make_url
 
 DEFAULT_JWT_SECRET = "change-me-in-production-change-me"
+PUBLISHED_DEV_JWT_SECRET = "local-dev-jwt-secret-not-for-production-0123456789"
+_WEAK_JWT_SECRET_MARKERS = ("not-for-production", "change-me", "changeme")
 DEFAULT_BOOTSTRAP_ADMIN_PASSWORD = "change-me-now"
 FORBIDDEN_BOOTSTRAP_ADMIN_PASSWORDS = frozenset(
     {
@@ -140,7 +142,7 @@ class Settings(BaseSettings):
             ).render_as_string(hide_password=False)
         return self
 
-    def validate_runtime_secrets(self) -> None:
+    def validate_jwt_secret(self) -> None:
         if not self.jwt_secret.strip() or self.jwt_secret == DEFAULT_JWT_SECRET:
             raise RuntimeError(
                 "AL_MEDLIT_JWT_SECRET must be set to a non-default value before "
@@ -148,6 +150,27 @@ class Settings(BaseSettings):
             )
         if len(self.jwt_secret.encode("utf-8")) < 32:
             raise RuntimeError("AL_MEDLIT_JWT_SECRET must be at least 32 UTF-8 bytes")
+        if self.deployment_profile.strip().lower() != "laptop":
+            normalized = self.jwt_secret.strip().lower()
+            if (
+                self.jwt_secret.strip() == PUBLISHED_DEV_JWT_SECRET
+                or normalized in FORBIDDEN_DEPLOYMENT_SECRETS
+                or any(marker in normalized for marker in _WEAK_JWT_SECRET_MARKERS)
+            ):
+                raise RuntimeError(
+                    "AL_MEDLIT_JWT_SECRET must not use a published development or "
+                    "placeholder value outside the laptop deployment profile; "
+                    "generate one with: openssl rand -hex 32"
+                )
+            if len(set(self.jwt_secret)) < 8:
+                raise RuntimeError(
+                    "AL_MEDLIT_JWT_SECRET must contain at least 8 distinct characters "
+                    "outside the laptop deployment profile; generate one with: "
+                    "openssl rand -hex 32"
+                )
+
+    def validate_runtime_secrets(self) -> None:
+        self.validate_jwt_secret()
         self.validate_bootstrap_admin_password()
         self.validate_auth_cookie()
         self.validate_storage_transport()
@@ -198,6 +221,8 @@ class Settings(BaseSettings):
         """
 
         self.validate_storage_transport()
+        if self.deployment_profile.strip().lower() != "laptop":
+            self.validate_jwt_secret()
 
         if self.storage_backend == "minio":
             root_password = os.environ.get("MINIO_ROOT_PASSWORD")

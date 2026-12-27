@@ -201,4 +201,38 @@ describe("AcceptInvitePage", () => {
 
     expect(onAccepted).not.toHaveBeenCalled();
   });
+
+  it("provides a skip link that moves focus to #main-content across loading, error, and ready states", async () => {
+    let rejectPreview!: (error: Error) => void;
+    mocks.getInvitePreview.mockImplementationOnce(
+      () => new Promise((_, reject) => {
+        rejectPreview = reject;
+      }),
+    );
+
+    const { rerender } = render(
+      <AcceptInvitePage token="tok-loading" signedIn={false} onAccepted={vi.fn()} />,
+    );
+
+    // Loading state
+    const loadingSkip = screen.getByRole("link", { name: "Skip to main content" });
+    expect(loadingSkip.getAttribute("href")).toBe("#main-content");
+    fireEvent.click(loadingSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+
+    // Error state
+    rejectPreview(new Error("Invite expired"));
+    await screen.findByText(/Invite expired/);
+    loadingSkip.focus();
+    fireEvent.click(loadingSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+
+    // Ready state
+    rerender(<AcceptInvitePage token="tok-ready" signedIn={false} onAccepted={vi.fn()} />);
+    await screen.findByText(/Lab Team/);
+    const readySkip = screen.getByRole("link", { name: "Skip to main content" });
+    readySkip.focus();
+    fireEvent.click(readySkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+  });
 });

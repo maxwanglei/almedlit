@@ -333,10 +333,13 @@ def test_reference_concept_linker_materializes_selection_run_end_to_end(client, 
         acquisition_utilities.unregister("reference_concept_margin")
 
 
-def test_acquisition_package_autoloads_external_plugins_on_import(monkeypatch):
+def test_acquisition_package_loads_external_plugins_in_app_lifespan_not_on_import(monkeypatch):
     import importlib
 
+    from fastapi.testclient import TestClient
+
     import al_medlit.workflow.acquisition as acquisition_pkg
+    from al_medlit.main import create_app
 
     module = _load_reference_plugin_module()
 
@@ -355,9 +358,12 @@ def test_acquisition_package_autoloads_external_plugins_on_import(monkeypatch):
     )
     try:
         importlib.reload(acquisition_pkg)
-        assert "reference_concept_margin" in acquisition_utilities
-        plugin = acquisition_utilities.get("reference_concept_margin")
-        assert isinstance(plugin, AcquisitionUtilityPlugin)
+        assert "reference_concept_margin" not in acquisition_utilities
+
+        with TestClient(create_app(), base_url="https://testserver"):
+            assert "reference_concept_margin" in acquisition_utilities
+            plugin = acquisition_utilities.get("reference_concept_margin")
+            assert isinstance(plugin, AcquisitionUtilityPlugin)
     finally:
         acquisition_utilities.unregister("reference_concept_margin")
 

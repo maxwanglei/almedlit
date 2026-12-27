@@ -487,7 +487,10 @@ function Application(): React.ReactElement {
   const focusedRouteRef = useRef<string | null>(null);
   const [roundRetryAttempt, setRoundRetryAttempt] = useState(0);
   const [roundNotFound, setRoundNotFound] = useState(false);
-  const [platformDialog, setPlatformDialog] = useState<PlatformDialogKind>(null);
+  const [platformDialog, setPlatformDialog] = useState<{
+    kind: Exclude<PlatformDialogKind, null>;
+    feedbackSetId?: number | null;
+  } | null>(null);
   const {
     projects,
     documents,
@@ -711,12 +714,11 @@ function Application(): React.ReactElement {
     if (
       !nextMembership ||
       currentUserId === null ||
-      nextMembership.workspace_id === activeWorkspaceId
+      (!sessionLoadError && nextMembership.workspace_id === activeWorkspaceId)
     ) {
       return;
     }
 
-    storePreferredWorkspaceId(currentUserId, nextMembership.workspace_id);
     requestedWorkspaceRef.current = { userId: currentUserId, workspaceId: nextMembership.workspace_id };
     acceptedInviteWorkspaceRef.current = null;
     resetWorkspaceState();
@@ -816,6 +818,13 @@ function Application(): React.ReactElement {
             ? requestedWorkspaceRef.current.workspaceId : readPreferredWorkspaceId(me.user.id)),
         );
         const workspaceId = selectedMembership?.workspace_id ?? null;
+        setSessionUserId(me.user.id);
+        setMemberships(me.memberships);
+        setCurrentUserId(me.user.id);
+        setCurrentUsername(me.user.username);
+        setIsSuperuser(me.user.is_superuser);
+        setActiveMembership(selectedMembership);
+        setActiveWorkspaceId(workspaceId);
         let effectiveCapabilities: string[] = [];
         let blockedCapabilities: Record<string, string> = {};
         if (workspaceId !== null) {
@@ -829,13 +838,6 @@ function Application(): React.ReactElement {
         if (selectedMembership !== null) {
           storePreferredWorkspaceId(me.user.id, selectedMembership.workspace_id);
         }
-        setSessionUserId(me.user.id);
-        setMemberships(me.memberships);
-        setCurrentUserId(me.user.id);
-        setCurrentUsername(me.user.username);
-        setIsSuperuser(me.user.is_superuser);
-        setActiveMembership(selectedMembership);
-        setActiveWorkspaceId(workspaceId);
         setCaps(effectiveCapabilities);
         setBlockedCaps(blockedCapabilities);
         requestedWorkspaceRef.current = null;
@@ -1463,24 +1465,50 @@ function Application(): React.ReactElement {
     };
   }, [authed, selectedDocumentId, sessionReady, setBusy, setError, workspaceRoute]);
 
+  const skipLink = (
+    <a
+      className="skip-link"
+      href="#main-content"
+      onClick={(event) => {
+        const target = document.getElementById("main-content");
+        if (target instanceof HTMLElement) {
+          event.preventDefault();
+          target.focus();
+        }
+      }}
+    >
+      Skip to main content
+    </a>
+  );
+
   const sessionConnectionFailure = (
-    <main id="main-content" className="route-error" tabIndex={-1}>
-      <section role="alert" aria-labelledby="session-connection-error-title">
-        <h1 id="session-connection-error-title">Cannot reach server</h1>
-        <p>We could not load your session or workspace. You have not been signed out. Try again when the server is available.</p>
-        <div className="recovery-actions">
-          <button
-            type="button"
-            onClick={() => {
-              setSessionLoadError(false);
-              setSessionRetryAttempt((attempt) => attempt + 1);
-            }}
-          >
-            Retry
-          </button>
-        </div>
-      </section>
-    </main>
+    <>
+      {skipLink}
+      <main id="main-content" className="route-error" tabIndex={-1}>
+        <section role="alert" aria-labelledby="session-connection-error-title">
+          <h1 id="session-connection-error-title">Cannot reach server</h1>
+          <p>We could not load your session or workspace. You have not been signed out. Try again when the server is available.</p>
+          <div className="recovery-actions">
+            <button
+              type="button"
+              onClick={() => {
+                setSessionLoadError(false);
+                setSessionRetryAttempt((attempt) => attempt + 1);
+              }}
+            >
+              Retry
+            </button>
+            {memberships.length > 0 ? (
+              <WorkspaceSwitcher
+                memberships={memberships}
+                activeWorkspaceId={activeWorkspaceId}
+                onWorkspaceChange={handleWorkspaceChange}
+              />
+            ) : null}
+          </div>
+        </section>
+      </main>
+    </>
   );
 
   // Password activation/reset is public because the user may not have a usable
@@ -1490,17 +1518,23 @@ function Application(): React.ReactElement {
     if (authed && !sessionReady) {
       if (sessionLoadError) return sessionConnectionFailure;
       return (
-        <main id="main-content" tabIndex={-1}>
-          <LoadingState label="Checking your session…" />
-        </main>
+        <>
+          {skipLink}
+          <main id="main-content" tabIndex={-1}>
+            <LoadingState label="Checking your session…" />
+          </main>
+        </>
       );
     }
     return (
       <Suspense
         fallback={(
-          <main id="main-content" tabIndex={-1}>
-            <LoadingState label="Loading secure link…" />
-          </main>
+          <>
+            {skipLink}
+            <main id="main-content" tabIndex={-1}>
+              <LoadingState label="Loading secure link…" />
+            </main>
+          </>
         )}
       >
         <AccountActionPage
@@ -1517,9 +1551,12 @@ function Application(): React.ReactElement {
     if (authed && !sessionReady) {
       if (sessionLoadError) return sessionConnectionFailure;
       return (
-        <main id="main-content" tabIndex={-1}>
-          <LoadingState label="Checking your session…" />
-        </main>
+        <>
+          {skipLink}
+          <main id="main-content" tabIndex={-1}>
+            <LoadingState label="Checking your session…" />
+          </main>
+        </>
       );
     }
     return (
@@ -1572,9 +1609,12 @@ function Application(): React.ReactElement {
     return (
       <div className="app-shell">
         {sessionLoadError ? sessionConnectionFailure : (
-          <main id="main-content" tabIndex={-1}>
-            <LoadingState label="Loading workspace…" />
-          </main>
+          <>
+            {skipLink}
+            <main id="main-content" tabIndex={-1}>
+              <LoadingState label="Loading workspace…" />
+            </main>
+          </>
         )}
       </div>
     );
@@ -1584,6 +1624,7 @@ function Application(): React.ReactElement {
     if (activeWorkspaceId === null) {
       return (
         <div className="app-shell">
+          {skipLink}
           <main id="main-content" tabIndex={-1}>
             <LoadingState label="Loading workspace…" />
           </main>
@@ -1797,9 +1838,11 @@ function Application(): React.ReactElement {
         assignments={assignments}
         progress={projectProgress}
         data={platform.data}
-        loading={loading || platform.loading}
+        loading={platform.loading || (!platformProjectReady && loading)}
+        refreshing={platform.refreshing || (platformProjectReady && loading)}
         busy={busy || platform.busy}
         error={error ?? platform.error}
+        mutationError={platform.mutationError}
         access={access}
         currentUserId={currentUserId}
         onUpdateModules={async (selected) => {
@@ -1821,8 +1864,12 @@ function Application(): React.ReactElement {
           await loadProjectData(routedProject.id, true, "all");
           if (activeWorkspaceId !== null) await loadProjects(routedProject.id, true, activeWorkspaceId);
         }}
-        dialog={platformDialog}
-        onDialogChange={setPlatformDialog}
+        dialog={platformDialog?.kind ?? null}
+        onDialogChange={(kind, options) =>
+          setPlatformDialog(
+            kind ? { kind, feedbackSetId: options?.feedbackSetId } : null,
+          )
+        }
         onProjectSelect={(projectId, nextTab) => {
           navigatePath(projectPlatformPath(projectId, nextTab));
         }}
@@ -1836,12 +1883,16 @@ function Application(): React.ReactElement {
           platformDialog ? (
             <Suspense fallback={null}>
               <PlatformDialog
-                kind={platformDialog}
+                kind={platformDialog.kind}
                 data={platform.data}
                 busy={platform.busy}
                 currentUserId={currentUserId}
                 isPersonalWorkspace={activeWorkspaceIsIndividual}
-                initialFeedbackSetVersionId={positiveInteger(routeSearch.get("feedbackSetId") ?? undefined)}
+                initialFeedbackSetVersionId={
+                  platformDialog.feedbackSetId !== undefined
+                    ? platformDialog.feedbackSetId
+                    : positiveInteger(routeSearch.get("feedbackSetId") ?? undefined)
+                }
                 onClose={() => setPlatformDialog(null)}
                 onCreateDataset={platform.addDataset}
                 onCreateRound={platform.addRound}

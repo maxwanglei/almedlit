@@ -1091,10 +1091,12 @@ class SklearnProbaScorerPlugin:
             stage_artifact_package,
         )
         from al_medlit.workflow.services.feedback_scoring import (
+            _attempt_token_for_run,
             _record_runtime_versions,
             _score_to_spool,
         )
 
+        claimed_attempt_token = _attempt_token_for_run(run)
         context = self.validate_feedback_run(db, run)
         effective_storage = get_object_storage() if storage is None else storage
         model_root = stage_artifact_package(
@@ -1107,7 +1109,11 @@ class SklearnProbaScorerPlugin:
             model_root / "model.skops",
             model_loader=model_loader,
         )
-        _record_runtime_versions(db, run.id)
+        _record_runtime_versions(
+            db,
+            run.id,
+            attempt_token=claimed_attempt_token,
+        )
         spool_path = root / "candidates.jsonl"
         candidate_count = _score_to_spool(db, context, model, spool_path)
         return context.task, spool_path, candidate_count

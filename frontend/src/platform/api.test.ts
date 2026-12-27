@@ -10,6 +10,7 @@ import {
   createDatasetWithVersion,
   createExecutionEnvironment,
   createRound,
+  createRoundFromSelectionSet,
   createStoragePolicy,
   createTaskWithVersion,
   createTrainingOnlyProject,
@@ -1279,6 +1280,49 @@ describe("platform API orchestration", () => {
       assistancePolicy: "blind", reannotationMode: "full_dataset", selectionStrategy: "all",
       selectionLimit: 25, annotatorUserIds: [7], openToAllAnnotators: false, reason: "",
     })).rejects.toThrow("Open a new round form");
+    expect(mocks.request).toHaveBeenCalledOnce();
+  });
+
+  it("createRoundFromSelectionSet sends request_key, notifies onCreated before transition, and refuses terminal replays", async () => {
+    const onCreated = vi.fn();
+    mocks.request.mockImplementation(async (path: string) => {
+      if (path === "/rounds") return { id: 81, status: "draft" };
+      if (path === "/rounds/81/transition?project_id=7") {
+        throw new Error("Transition failed");
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    await expect(
+      createRoundFromSelectionSet(7, {
+        name: "Selection round",
+        datasetVersionId: 22,
+        taskVersionId: 31,
+        selectionSetVersionId: 501,
+        assistancePolicy: "blind",
+        requestKey: "selection-set-7-501",
+        onCreated,
+      }),
+    ).rejects.toThrow("Transition failed");
+
+    expect(bodyOf(mocks.request.mock.calls[0])).toMatchObject({
+      request_key: "selection-set-7-501",
+      selection_set_version_id: 501,
+    });
+    expect(onCreated).toHaveBeenCalledWith({ id: 81, status: "draft" });
+
+    mocks.request.mockReset();
+    mocks.request.mockResolvedValueOnce({ id: 81, status: "cancelled" });
+    await expect(
+      createRoundFromSelectionSet(7, {
+        name: "Selection round",
+        datasetVersionId: 22,
+        taskVersionId: 31,
+        selectionSetVersionId: 501,
+        assistancePolicy: "blind",
+        requestKey: "selection-set-7-501",
+      }),
+    ).rejects.toThrow(/closed or cancelled/i);
     expect(mocks.request).toHaveBeenCalledOnce();
   });
 

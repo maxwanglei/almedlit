@@ -45,8 +45,25 @@ const mocks = vi.hoisted(() => {
     getState: vi.fn(() => evidenceState),
   });
   const platformState: {
-    current: { enabled: boolean; projectId: number; loading: boolean; error: string | null };
-  } = { current: { enabled: false, projectId: 0, loading: false, error: null } };
+    current: {
+      enabled: boolean;
+      projectId: number;
+      loading: boolean;
+      refreshing: boolean;
+      error: string | null;
+      mutationError: string | null;
+      dataOverrides?: Record<string, unknown>;
+    };
+  } = {
+    current: {
+      enabled: false,
+      projectId: 0,
+      loading: false,
+      refreshing: false,
+      error: null,
+      mutationError: null,
+    },
+  };
   const platformListeners = new Set<() => void>();
   return {
     evidenceState,
@@ -194,6 +211,9 @@ vi.mock("@/platform/ProjectPlatform", () => ({
   default: ({
     project,
     moduleSwitcher,
+    loading,
+    refreshing,
+    mutationError,
     onUpdateProject,
     onDialogChange,
     dialogContent,
@@ -201,18 +221,30 @@ vi.mock("@/platform/ProjectPlatform", () => ({
   }: {
     project: { id: number; name: string };
     moduleSwitcher?: ReactNode;
+    loading: boolean;
+    refreshing?: boolean;
+    mutationError?: string | null;
     onUpdateProject: (payload: { name: string }) => Promise<void>;
-    onDialogChange: (kind: "task") => void;
+    onDialogChange: (
+      kind: "task" | "round" | null,
+      options?: { feedbackSetId?: number | null },
+    ) => void;
     dialogContent?: ReactNode;
     onEvidenceChanged: () => Promise<void>;
   }) => (
     <section
       aria-label="Mock project platform"
       data-project-id={project.id}
+      data-loading={String(loading)}
+      data-refreshing={String(Boolean(refreshing))}
+      data-mutation-error={mutationError ?? ""}
     >
       {project.name}
       {moduleSwitcher}
       <button type="button" onClick={() => onDialogChange("task")}>Define mock task</button>
+      <button type="button" onClick={() => onDialogChange("round", { feedbackSetId: 73 })}>Create round A</button>
+      <button type="button" onClick={() => onDialogChange("round", { feedbackSetId: 74 })}>Create round B</button>
+      <button type="button" onClick={() => onDialogChange("round", { feedbackSetId: null })}>Create default round</button>
       {dialogContent}
       <button type="button" onClick={() => void onEvidenceChanged()}>Refresh mock evidence</button>
       <button
@@ -351,10 +383,16 @@ vi.mock("@/platform/usePlatformProject", () => ({
       recipeVersions: [],
       environments: [],
       storagePolicies: [],
+      workspaceMembers: [],
+      feedbackRuns: [],
+      feedbackSets: [],
+      ...(snapshot.enabled ? snapshot.dataOverrides : undefined),
     },
     loading: snapshot.enabled && snapshot.loading,
+    refreshing: snapshot.enabled && snapshot.refreshing,
     busy: false,
     error: snapshot.enabled ? snapshot.error : null,
+    mutationError: snapshot.enabled ? snapshot.mutationError : null,
     reload: snapshot.enabled ? mocks.platformReload : vi.fn(),
     addDataset: vi.fn(),
     addCycle: vi.fn(),
@@ -422,7 +460,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.platformReload.mockReset().mockResolvedValue(undefined);
   mocks.platformAddTask.mockReset().mockResolvedValue(undefined);
-  setPlatformState({ enabled: false, projectId: 0, loading: false, error: null });
+  setPlatformState({
+    enabled: false,
+    projectId: 0,
+    loading: false,
+    refreshing: false,
+    error: null,
+    mutationError: null,
+    dataOverrides: undefined,
+  });
   mocks.renderFailures.projects = false;
   mocks.renderFailures.annotator = false;
   mocks.renderFailures.accountAction = false;
@@ -887,6 +933,202 @@ describe("App project platform load recovery", () => {
     await waitFor(() => expect(mocks.platformAddTask).toHaveBeenCalledOnce());
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Define NLP task" })).toBeNull());
     expect(mocks.projectState.loadProjects).toHaveBeenLastCalledWith(81, true, 10);
+  });
+
+  it("routes store loading to refreshing and forwards mutationError once platform data is ready", async () => {
+    mocks.projectState.loading = true;
+    try {
+      setPlatformState({
+        projectId: 81,
+        loading: false,
+        refreshing: false,
+        error: null,
+        mutationError: "Save rejected",
+      });
+      render(<App />);
+      const platformEl = await screen.findByLabelText("Mock project platform");
+      await waitForPlatformRequest();
+
+      expect(platformEl.getAttribute("data-loading")).toBe("false");
+      expect(platformEl.getAttribute("data-refreshing")).toBe("true");
+      expect(platformEl.getAttribute("data-mutation-error")).toBe("Save rejected");
+    } finally {
+      mocks.projectState.loading = false;
+    }
+  });
+
+  it("initializes RoundForm with explicit feedbackSetId B (and null) instead of stale URL feedbackSetId A", async () => {
+    window.history.replaceState(null, "", "/projects/81/rounds?feedbackSetId=73");
+    Object.assign(mocks.projectState, {
+      projects: [{
+        id: 81,
+        name: "Collection study",
+        description: null,
+        annotation_schema: [],
+        annotation_validation_mode: "relaxed",
+        tasks: [],
+        settings: { modules: ["data", "annotate", "learning", "models", "activity"] },
+        workspace_id: 10,
+      }],
+    });
+    setPlatformState({
+      projectId: 81,
+      loading: false,
+      refreshing: false,
+      error: null,
+      mutationError: null,
+      dataOverrides: {
+        projectModules: {
+          project_id: 81,
+          selected: ["data", "annotate", "learning", "models"],
+          effective: ["data", "annotate", "learning", "models"],
+          workspace_capabilities: ["annotation", "active_learning"],
+        },
+        datasets: [{ id: 21, project_id: 81, name: "Pool", description: null, source_type: "upload" }],
+        datasetVersions: [
+          {
+            id: 22,
+            project_id: 81,
+            dataset_id: 21,
+            version_number: 1,
+            source_uri: null,
+            source_revision: "rev-1",
+            source_format: "jsonl",
+            data_schema: {},
+            provenance: {},
+            license_info: {},
+            content_hash: "ds-1",
+            item_count: 50,
+            artifact_package_id: null,
+          },
+        ],
+        taskVersions: [
+          {
+            id: 12,
+            project_id: 81,
+            task_definition_id: 11,
+            version_number: 1,
+            task_kind: "classification",
+            input_schema: {},
+            output_schema: {},
+            label_rules: {},
+            annotation_ui: {},
+            metrics: ["f1"],
+            trainer_compatibility: [],
+            content_hash: "task-1",
+          },
+        ],
+        splitMaps: [
+          {
+            id: 41,
+            project_id: 81,
+            dataset_version_id: 22,
+            name: "Split",
+            strategy: "group_stratified",
+            seed: 42,
+            group_key_field: null,
+            assignments: {},
+            protected_splits: ["test"],
+            content_hash: "split-1",
+          },
+        ],
+        feedbackRuns: [
+          {
+            id: 70,
+            project_id: 81,
+            dataset_version_id: 22,
+            task_version_id: 12,
+            producer_type: "registered_model",
+            cycle_id: null,
+            model_version_id: 81,
+            provider: null,
+            external_model_id: null,
+            exact_revision: null,
+            prompt_template_hash: null,
+            configuration: {},
+            data_egress_policy: {},
+            status: "completed",
+            output_feedback_set_version_id: 73,
+            failure_code: null,
+            failure_reason: null,
+            started_at: null,
+            heartbeat_at: null,
+            completed_at: "2026-08-18T12:00:00Z",
+          },
+          {
+            id: 71,
+            project_id: 81,
+            dataset_version_id: 22,
+            task_version_id: 12,
+            producer_type: "registered_model",
+            cycle_id: null,
+            model_version_id: 81,
+            provider: null,
+            external_model_id: null,
+            exact_revision: null,
+            prompt_template_hash: null,
+            configuration: {},
+            data_egress_policy: {},
+            status: "completed",
+            output_feedback_set_version_id: 74,
+            failure_code: null,
+            failure_reason: null,
+            started_at: null,
+            heartbeat_at: null,
+            completed_at: "2026-08-19T12:00:00Z",
+          },
+        ],
+        feedbackSets: [
+          {
+            id: 73,
+            project_id: 81,
+            feedback_run_id: 70,
+            dataset_version_id: 22,
+            task_version_id: 12,
+            version_number: 1,
+            output_schema: { type: "string" },
+            candidate_count: 50,
+            content_hash: "fb-1",
+            artifact_package_id: null,
+          },
+          {
+            id: 74,
+            project_id: 81,
+            feedback_run_id: 71,
+            dataset_version_id: 22,
+            task_version_id: 12,
+            version_number: 2,
+            output_schema: { type: "string" },
+            candidate_count: 50,
+            content_hash: "fb-2",
+            artifact_package_id: null,
+          },
+        ],
+      },
+    });
+    render(<App />);
+    await screen.findByLabelText("Mock project platform");
+    await waitForPlatformRequest();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create round A" }));
+    await screen.findByRole("dialog", { name: "Create annotation round" });
+    expect(
+      screen.getByRole<HTMLSelectElement>("combobox", { name: /Model feedback set/ }).value,
+    ).toBe("73");
+
+    fireEvent.click(screen.getByRole("button", { name: "Create round B" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole<HTMLSelectElement>("combobox", { name: /Model feedback set/ }).value,
+      ).toBe("74"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Create default round" }));
+    await waitFor(() =>
+      expect(screen.getByRole<HTMLInputElement>("radio", { name: /Full dataset/ }).checked).toBe(
+        true,
+      ),
+    );
   });
 
   it("refreshes assignments and task configuration after evidence setup changes", async () => {
@@ -2053,5 +2295,83 @@ describe("App workspace selection", () => {
     expect(window.location.pathname).toBe("/my-work");
     expect(window.location.search).toBe("");
     expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+  });
+
+  it("renders a working skip link on invite and account-action session-check and error screens", async () => {
+    // 1. Invite route while session check is pending, then fails with 503
+    let rejectInviteMe!: (error: Error) => void;
+    mocks.getMe.mockImplementationOnce(
+      () => new Promise((_, reject) => {
+        rejectInviteMe = reject;
+      }),
+    );
+    window.history.replaceState(null, "", "/invites/skip-link-token");
+    const first = render(<App />);
+
+    const pendingInviteSkip = screen.getByRole("link", { name: "Skip to main content" });
+    expect(pendingInviteSkip.getAttribute("href")).toBe("#main-content");
+    fireEvent.click(pendingInviteSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+
+    rejectInviteMe(new ApiError(503, "Service unavailable"));
+    await screen.findByRole("heading", { name: "Cannot reach server" });
+    const errorInviteSkip = screen.getByRole("link", { name: "Skip to main content" });
+    errorInviteSkip.focus();
+    fireEvent.click(errorInviteSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+    first.unmount();
+
+    // 2. Account-action route while session check is pending, then fails with 503
+    let rejectAccountMe!: (error: Error) => void;
+    mocks.getMe.mockImplementationOnce(
+      () => new Promise((_, reject) => {
+        rejectAccountMe = reject;
+      }),
+    );
+    window.history.replaceState(null, "", "/account-actions/skip-link-token");
+    render(<App />);
+
+    const pendingAccountSkip = screen.getByRole("link", { name: "Skip to main content" });
+    expect(pendingAccountSkip.getAttribute("href")).toBe("#main-content");
+    fireEvent.click(pendingAccountSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+
+    rejectAccountMe(new ApiError(503, "Service unavailable"));
+    await screen.findByRole("heading", { name: "Cannot reach server" });
+    const errorAccountSkip = screen.getByRole("link", { name: "Skip to main content" });
+    errorAccountSkip.focus();
+    fireEvent.click(errorAccountSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+  });
+
+  it("does not overwrite stored workspace preference on failed switch and offers WorkspaceSwitcher recovery", async () => {
+    render(<App />);
+
+    const selector = await screen.findByLabelText("Workspace");
+    expect((selector as HTMLSelectElement).value).toBe("10");
+    expect(window.localStorage.getItem("al_medlit_active_workspace:7")).toBe("10");
+
+    // Switching to workspace 20 fails during capability load.
+    mocks.getWorkspaceCapabilities.mockImplementationOnce(async () => {
+      throw new ApiError(503, "Workspace capabilities unavailable");
+    });
+
+    fireEvent.change(selector, { target: { value: "20" } });
+    fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+
+    await screen.findByRole("heading", { name: "Cannot reach server" });
+
+    // Stored preference must remain the last working workspace (10), not 20.
+    expect(window.localStorage.getItem("al_medlit_active_workspace:7")).toBe("10");
+
+    // Recovery screen exposes WorkspaceSwitcher so the user can switch back to workspace 10.
+    const recoverySelector = screen.getByLabelText("Workspace") as HTMLSelectElement;
+    expect(recoverySelector.disabled).toBe(false);
+    fireEvent.change(recoverySelector, { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+
+    await screen.findByLabelText("Mock annotator workspace");
+    expect((screen.getByLabelText("Workspace") as HTMLSelectElement).value).toBe("10");
+    expect(window.localStorage.getItem("al_medlit_active_workspace:7")).toBe("10");
   });
 });

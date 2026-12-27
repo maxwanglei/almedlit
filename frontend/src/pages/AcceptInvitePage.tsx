@@ -332,7 +332,17 @@ export default function AcceptInvitePage({
 
   return (
     <>
-      <a className="skip-link" href="#main-content">
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(event) => {
+          const target = document.getElementById("main-content");
+          if (target instanceof HTMLElement) {
+            event.preventDefault();
+            target.focus();
+          }
+        }}
+      >
         Skip to main content
       </a>
       <main id="main-content" className="app-shell auth-shell" tabIndex={-1}>

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import random
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -13,6 +15,47 @@ from .contracts import ScoredUnit, UnitMode
 
 GroupReducer = Literal["max", "mean", "top_k_mean", "sum_with_group_bonus"]
 _SUPPORTED_GROUP_REDUCERS = {"max", "mean", "top_k_mean", "sum_with_group_bonus"}
+_GROUP_SHARED_REASON_KEYS = (
+    "strategy",
+    "selection_basis",
+    "probability_basis",
+    "signal",
+    "algorithm",
+    "distance_metric",
+    "hash_algorithm",
+    "hash_input_fields",
+    "eligible_count",
+    "selection_limit",
+    "seed",
+    "review_origin",
+    "sampling_law",
+)
+
+
+def _seeded_unit_order_key(seed: int, unit_key: str) -> tuple[float, str]:
+    digest = hashlib.sha256(f"{seed}\x00unit_order\x00{unit_key}".encode()).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    return (rng.random(), unit_key)
+
+
+def _resolve_random_unit_seed(
+    units: Sequence[ScoredUnit],
+    *,
+    seed: int | None,
+) -> int | None:
+    if not units or not all(unit.reason.get("strategy") == "random" for unit in units):
+        return None
+    if seed is not None:
+        return seed
+    reason_seeds = {
+        unit.reason.get("seed")
+        for unit in units
+        if not isinstance(unit.reason.get("seed"), bool)
+        and isinstance(unit.reason.get("seed"), int)
+    }
+    if len(reason_seeds) == 1:
+        return next(iter(reason_seeds))
+    return None
 
 
 def _positive_finite_minutes(value: Any, *, label: str) -> float:
@@ -90,6 +133,7 @@ def aggregate_scored_units(
     unit_mode: UnitMode = "item",
     stratum_field: str | None = None,
     parameters: Mapping[str, Any] | None = None,
+    seed: int | None = None,
 ) -> list[ScoredUnit]:
     params = parameters or {}
     if unit_mode not in {"item", "group"}:
@@ -161,13 +205,21 @@ def aggregate_scored_units(
                 if candidate_stratum is not None:
                     representative_stratum = candidate_stratum
                     break
-        group_reason = {
-            **dict(best_member[2]),
-            "unit_mode": "group",
-            "unit_key": group_key,
-            "group_reducer": reducer,
-            "group_size": len(ordered_members),
+        group_reason: dict[str, Any] = {
+            key: best_member[2][key]
+            for key in _GROUP_SHARED_REASON_KEYS
+            if key in best_member[2]
         }
+        group_reason.update(
+            {
+                "unit_mode": "group",
+                "unit_key": group_key,
+                "group_reducer": reducer,
+                "group_size": len(ordered_members),
+                "representative_item_id": best_member[0].id,
+                "group_utility": group_utility,
+            }
+        )
         group_units.append(
             ScoredUnit(
                 unit_key=group_key,
@@ -178,5 +230,11 @@ def aggregate_scored_units(
                 reason=group_reason,
             )
         )
-    group_units.sort(key=lambda u: (-u.utility, u.unit_key))
+    random_seed = _resolve_random_unit_seed(group_units, seed=seed)
+    if random_seed is not None:
+        group_units.sort(
+            key=lambda u: (-u.utility, *_seeded_unit_order_key(random_seed, u.unit_key))
+        )
+    else:
+        group_units.sort(key=lambda u: (-u.utility, u.unit_key))
     return group_units

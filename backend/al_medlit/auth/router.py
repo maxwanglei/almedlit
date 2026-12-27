@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from al_medlit.administration.events import record_admin_event
 from al_medlit.administration.policy import get_effective_policy
 from al_medlit.auth import service
 from al_medlit.auth.cookies import (
@@ -45,13 +46,24 @@ def register(
     try:
         user = service.register_user(db, payload)
         if payload.workspace_kind == "team":
-            workspace_service.create_team_workspace(
+            workspace = workspace_service.create_team_workspace(
                 db,
                 user,
                 payload.workspace_name or "",
             )
         else:
-            workspace_service.create_personal_workspace(db, user)
+            workspace = workspace_service.create_personal_workspace(db, user)
+        record_admin_event(
+            db,
+            event_type="account.self_registered",
+            actor_user_id=user.id,
+            target_user_id=user.id,
+            workspace_id=workspace.id,
+            details={
+                "username": user.username[:120],
+                "workspace_kind": payload.workspace_kind,
+            },
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()

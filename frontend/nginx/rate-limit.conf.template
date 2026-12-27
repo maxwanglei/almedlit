@@ -1,6 +1,8 @@
 # This file is rendered into conf.d, which nginx includes from its `http` block.
 # Override AL_MEDLIT_AUTH_RATE for a trusted local/lab network when necessary.
 limit_req_zone $binary_remote_addr zone=al_medlit_auth:10m rate=${AL_MEDLIT_AUTH_RATE};
+limit_req_zone $binary_remote_addr zone=al_medlit_upload_req:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=al_medlit_upload_conn:10m;
 
 # Capture the raw pre-decoded request path before nginx normalizes URIs or
 # matches server locations.

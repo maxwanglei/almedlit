@@ -135,4 +135,38 @@ describe("AccountActionPage", () => {
     await waitFor(() => expect(mocks.completeAccountAction).toHaveBeenCalledWith("switch-token", "replacement-password"));
     expect(onCompleted).toHaveBeenCalledTimes(1);
   });
+
+  it("provides a skip link that moves focus to #main-content across loading, error, and ready states", async () => {
+    let rejectPreview!: (error: Error) => void;
+    mocks.getAccountActionPreview.mockImplementationOnce(
+      () => new Promise((_, reject) => {
+        rejectPreview = reject;
+      }),
+    );
+
+    const { rerender } = render(
+      <AccountActionPage token="loading-token" onCompleted={vi.fn()} />,
+    );
+
+    // Loading state
+    const loadingSkip = screen.getByRole("link", { name: "Skip to main content" });
+    expect(loadingSkip.getAttribute("href")).toBe("#main-content");
+    fireEvent.click(loadingSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+
+    // Error state
+    rejectPreview(new Error("Link expired"));
+    await screen.findByText("Link expired");
+    loadingSkip.focus();
+    fireEvent.click(loadingSkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+
+    // Ready state
+    rerender(<AccountActionPage token="ready-token" onCompleted={vi.fn()} />);
+    await screen.findByRole("heading", { name: "Activate your account" });
+    const readySkip = screen.getByRole("link", { name: "Skip to main content" });
+    readySkip.focus();
+    fireEvent.click(readySkip);
+    expect(document.activeElement).toBe(document.getElementById("main-content"));
+  });
 });

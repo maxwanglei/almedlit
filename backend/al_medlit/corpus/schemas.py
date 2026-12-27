@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -7,6 +8,31 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MAX_DOCUMENT_TITLE_LENGTH = 2_000
 MAX_DOCUMENT_TEXT_LENGTH = 2_000_000
 MAX_DOCUMENT_METADATA_BYTES = 1_048_576
+
+
+def _validate_clean_string(value: str, field_name: str) -> str:
+    if "\x00" in value:
+        raise ValueError(f"{field_name} must not contain NUL bytes")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{field_name} must not contain lone UTF-16 surrogates"
+        ) from exc
+    return value
+
+
+def _validate_clean_json(value: Any, field_name: str) -> None:
+    if isinstance(value, str):
+        _validate_clean_string(value, field_name)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                _validate_clean_string(key, f"{field_name} key")
+            _validate_clean_json(item, field_name)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_clean_json(item, field_name)
 
 
 class DocumentBase(BaseModel):
@@ -25,10 +51,18 @@ class DocumentCreate(DocumentBase):
     text: str = Field(max_length=MAX_DOCUMENT_TEXT_LENGTH)
     source: str | None = Field(default=None, max_length=100)
 
+    @field_validator("external_id", "title", "text", "source")
+    @classmethod
+    def validate_text_fields(cls, value: str | None, info) -> str | None:
+        if value is not None:
+            _validate_clean_string(value, info.field_name)
+        return value
+
     @field_validator("metadata_")
     @classmethod
     def validate_metadata_size(cls, value: dict) -> dict:
-        """Reject non-finite JSON values and oversized metadata payloads."""
+        """Reject NUL/surrogates, non-finite JSON values, and oversized metadata."""
+        _validate_clean_json(value, "metadata_")
         try:
             encoded = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError) as exc:
@@ -58,6 +92,13 @@ class DocumentSummaryRead(BaseModel):
     active_structure_version_id: int | None
 
     model_config = {"from_attributes": True}
+
+    @field_validator("metadata_", mode="before")
+    @classmethod
+    def strip_structure_source(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {k: v for k, v in value.items() if k != "structure_source"}
+        return value
 
 
 class StructureVersionRead(BaseModel):

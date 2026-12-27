@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 
-from sqlalchemy import func
+from sqlalchemy import func, insert
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session, defer, selectinload
 
@@ -47,6 +47,10 @@ def create_document(
     commit: bool = True,
 ) -> Document:
     payload = data.model_dump()
+    if structure_source_metadata is not None:
+        metadata = dict(payload.get("metadata_") or {})
+        metadata["structure_source"] = dict(structure_source_metadata)
+        payload["metadata_"] = metadata
     project = db.get(Project, payload["project_id"])
     if project is None:
         raise ValidationError(f"Project {payload['project_id']} not found")
@@ -72,9 +76,9 @@ def create_document(
     doc.active_structure_version = structure_version
     if commit:
         db.commit()
+        db.refresh(doc)
     else:
         db.flush()
-    db.refresh(doc)
     return doc
 
 
@@ -152,7 +156,7 @@ def _build_structure_version(
         .scalar()
     )
     version_number = int(latest_version or 0) + 1
-    source_metadata = deepcopy(source_metadata) if source_metadata else {}
+    source_metadata = dict(source_metadata) if source_metadata else {}
     segmented = segment_document(document.text or "", source_metadata=source_metadata)
 
     structure_version = DocumentStructureVersion(
@@ -168,47 +172,76 @@ def _build_structure_version(
     db.add(structure_version)
     db.flush()
 
-    for section_plan in segmented.sections:
-        section = DocumentSection(
-            structure_version_id=structure_version.id,
-            ordinal=section_plan.ordinal,
-            title=section_plan.title,
-            path=list(section_plan.path),
-            kind=section_plan.kind,
-            start_offset=section_plan.start_offset,
-            end_offset=section_plan.end_offset,
-            locator=deepcopy(section_plan.locator),
+    if segmented.sections:
+        section_rows = [
+            {
+                "structure_version_id": structure_version.id,
+                "ordinal": section_plan.ordinal,
+                "title": section_plan.title,
+                "path": list(section_plan.path),
+                "kind": section_plan.kind,
+                "start_offset": section_plan.start_offset,
+                "end_offset": section_plan.end_offset,
+                "locator": section_plan.locator,
+            }
+            for section_plan in segmented.sections
+        ]
+        section_id_by_ordinal: dict[int, int] = dict(
+            db.execute(
+                insert(DocumentSection).returning(
+                    DocumentSection.ordinal,
+                    DocumentSection.id,
+                ),
+                section_rows,
+            ).all()
         )
-        db.add(section)
-        db.flush()
-        for paragraph_plan in section_plan.paragraphs:
-            paragraph = DocumentParagraph(
-                structure_version_id=structure_version.id,
-                section_id=section.id,
-                ordinal=paragraph_plan.ordinal,
-                section_ordinal=paragraph_plan.section_ordinal,
-                start_offset=paragraph_plan.start_offset,
-                end_offset=paragraph_plan.end_offset,
-                locator=deepcopy(paragraph_plan.locator),
+
+        paragraph_rows: list[dict] = []
+        paragraph_plans_with_section: list[tuple[int, object]] = []
+        for section_plan in segmented.sections:
+            section_id = section_id_by_ordinal[section_plan.ordinal]
+            for paragraph_plan in section_plan.paragraphs:
+                paragraph_rows.append(
+                    {
+                        "structure_version_id": structure_version.id,
+                        "section_id": section_id,
+                        "ordinal": paragraph_plan.ordinal,
+                        "section_ordinal": paragraph_plan.section_ordinal,
+                        "start_offset": paragraph_plan.start_offset,
+                        "end_offset": paragraph_plan.end_offset,
+                        "locator": paragraph_plan.locator,
+                    }
+                )
+                paragraph_plans_with_section.append((section_id, paragraph_plan))
+
+        if paragraph_rows:
+            paragraph_id_by_ordinal: dict[int, int] = dict(
+                db.execute(
+                    insert(DocumentParagraph).returning(
+                        DocumentParagraph.ordinal,
+                        DocumentParagraph.id,
+                    ),
+                    paragraph_rows,
+                ).all()
             )
-            db.add(paragraph)
-            db.flush()
-            db.add_all(
-                [
-                    DocumentSentence(
-                        structure_version_id=structure_version.id,
-                        section_id=section.id,
-                        paragraph_id=paragraph.id,
-                        ordinal=sentence_plan.ordinal,
-                        paragraph_ordinal=sentence_plan.paragraph_ordinal,
-                        start_offset=sentence_plan.start_offset,
-                        end_offset=sentence_plan.end_offset,
-                        text_hash=sentence_plan.text_hash,
-                    )
-                    for sentence_plan in paragraph_plan.sentences
-                ]
-            )
-    db.flush()
+            sentence_rows = [
+                {
+                    "structure_version_id": structure_version.id,
+                    "section_id": section_id,
+                    "paragraph_id": paragraph_id_by_ordinal[paragraph_plan.ordinal],
+                    "ordinal": sentence_plan.ordinal,
+                    "paragraph_ordinal": sentence_plan.paragraph_ordinal,
+                    "start_offset": sentence_plan.start_offset,
+                    "end_offset": sentence_plan.end_offset,
+                    "text_hash": sentence_plan.text_hash,
+                }
+                for section_id, paragraph_plan in paragraph_plans_with_section
+                for sentence_plan in paragraph_plan.sentences
+            ]
+            if sentence_rows:
+                db.execute(insert(DocumentSentence), sentence_rows)
+
+    db.expire(structure_version, ["sections", "paragraphs", "sentences"])
     return structure_version
 
 

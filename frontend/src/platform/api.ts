@@ -1352,6 +1352,7 @@ export async function createRoundFromSelectionSet(
     openToAllAnnotators?: boolean;
     reason?: string | null;
     requestKey?: string;
+    onCreated?: (round: AnnotationRound) => void;
   },
 ): Promise<AnnotationRound> {
   const annotatorIds = payload.annotatorUserIds ?? [];
@@ -1372,7 +1373,13 @@ export async function createRoundFromSelectionSet(
     open_to_all_annotators: openToAll,
     reason: payload.reason?.trim() || null,
   });
+  payload.onCreated?.(round);
   if (round.status === "open") return round;
+  if (round.status === "closed" || round.status === "cancelled") {
+    throw new Error(
+      "This round creation attempt is already closed or cancelled. Materialize a new selection or retry with a fresh round.",
+    );
+  }
   return post<AnnotationRound>(
     `/rounds/${round.id}/transition?${projectQuery(projectId)}`,
     { status: "open" },

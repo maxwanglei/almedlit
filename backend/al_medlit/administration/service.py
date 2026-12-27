@@ -60,6 +60,7 @@ OPEN_TRAINING_EXPERIMENT_STATUSES = (
     "cancel_requested",
 )
 OPEN_INFERENCE_RUN_STATUSES = ("queued", "submitted", "running")
+OPEN_FEEDBACK_RUN_STATUSES = ("planned", "queued", "running")
 UNUSABLE_PASSWORD_PREFIX = "!"
 
 
@@ -83,6 +84,7 @@ class CancelledComputeWork:
     training_experiment_count: int
     inference_run_count: int
     remote_inference: list[PendingRemoteInferenceCancel]
+    feedback_run_count: int = 0
 
 
 def _aware(value: datetime) -> datetime:
@@ -514,7 +516,12 @@ def _withdraw_user_assignments(
 ) -> tuple[int, list[int]]:
     from al_medlit.inference.models import InferenceRun
     from al_medlit.training.models import TrainingExperiment, TrainingJob
-    from al_medlit.workflow.models import AnnotationRound, ReviewCase, TrainingRun
+    from al_medlit.workflow.models import (
+        AnnotationRound,
+        FeedbackRun,
+        ReviewCase,
+        TrainingRun,
+    )
 
     membership_workspace_ids = {
         workspace_id
@@ -585,6 +592,16 @@ def _withdraw_user_assignments(
         )
         .all()
     }
+    feedback_run_workspace_ids = {
+        workspace_id
+        for (workspace_id,) in db.query(Project.workspace_id)
+        .join(FeedbackRun, FeedbackRun.project_id == Project.id)
+        .filter(
+            FeedbackRun.created_by_user_id == user_id,
+            FeedbackRun.status.in_(OPEN_FEEDBACK_RUN_STATUSES),
+        )
+        .all()
+    }
     mutable_round_rows = (
         db.query(
             AnnotationRound.id,
@@ -613,6 +630,7 @@ def _withdraw_user_assignments(
         | training_run_workspace_ids
         | experiment_workspace_ids
         | inference_workspace_ids
+        | feedback_run_workspace_ids
         | annotation_round_workspace_ids
     )
     if workspace_ids:
@@ -757,7 +775,7 @@ def cancel_user_compute_work(
     from al_medlit.model_artifacts import quota as artifact_quota
     from al_medlit.model_artifacts.models import ArtifactStorageReservation
     from al_medlit.training.models import TrainingExperiment, TrainingJob
-    from al_medlit.workflow.models import TrainingRun
+    from al_medlit.workflow.models import FeedbackRun, TrainingRun
     from al_medlit.workflow.services.training_runs import lock_training_run_for_mutation
     from al_medlit.workflow.services.workspace_training import (
         _archive_abandoned_training_candidate,
@@ -912,11 +930,30 @@ def cancel_user_compute_work(
         inf_run.status = "cancelled"
         inf_run.completed_at = now
         inf_run.failure_reason = f"Inference {reason}"
+
+    open_feedback_runs = (
+        db.query(FeedbackRun)
+        .filter(
+            owned(FeedbackRun),
+            FeedbackRun.status.in_(OPEN_FEEDBACK_RUN_STATUSES),
+        )
+        .order_by(FeedbackRun.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    for feedback_run in open_feedback_runs:
+        feedback_run.status = "failed"
+        feedback_run.completed_at = now
+        feedback_run.failure_code = failure_code
+        feedback_run.failure_reason = f"Feedback scoring {reason}"
+
     return CancelledComputeWork(
         training_run_count=training_run_count,
         training_experiment_count=training_experiment_count,
         inference_run_count=len(open_inference_runs),
         remote_inference=remote_inference,
+        feedback_run_count=len(open_feedback_runs),
     )
 
 
@@ -1022,6 +1059,7 @@ def set_user_status(
                 "cancelled_training_run_count": cancelled.training_run_count,
                 "cancelled_training_experiment_count": cancelled.training_experiment_count,
                 "cancelled_inference_run_count": cancelled.inference_run_count,
+                "cancelled_feedback_run_count": cancelled.feedback_run_count,
                 "revoked_account_action_count": revoked_action_count,
             },
         )
@@ -1062,8 +1100,25 @@ def _valid_account_action(db: Session, token: str, *, for_update: bool) -> Accou
     return action
 
 
+def _require_account_action_creator_authority(
+    db: Session,
+    action: AccountActionToken,
+) -> None:
+    if action.created_by is None:
+        return
+    issuer = (
+        db.query(User)
+        .filter(User.id == action.created_by)
+        .populate_existing()
+        .first()
+    )
+    if issuer is None or not issuer.is_active or not issuer.is_superuser:
+        raise ForbiddenError("Account action link is no longer authorized by its creator")
+
+
 def preview_account_action(db: Session, token: str) -> AccountActionPreview:
     action = _valid_account_action(db, token, for_update=False)
+    _require_account_action_creator_authority(db, action)
     user = db.get(User, action.user_id)
     if user is None:
         raise NotFoundError("Account action link is invalid or expired")
@@ -1087,23 +1142,36 @@ def complete_account_action(
     token: str,
     password: str,
 ) -> AccountActionCompleteResponse:
-    # Every account lifecycle path locks User before AccountActionToken. The
-    # first lookup only discovers the subject; after acquiring the User lock we
-    # lock and fully revalidate the token so replacement, reset, and
-    # deactivation cannot deadlock or consume stale authority.
+    # Every account lifecycle path locks User rows in ascending User.id order
+    # before AccountActionToken. The first lookup only discovers the subject and
+    # issuer; after acquiring both User locks together we lock and fully
+    # revalidate the token and issuer authority so replacement, reset, and
+    # issuer deactivation cannot deadlock or consume stale authority.
     candidate = _valid_account_action(db, token, for_update=False)
-    user = (
-        db.query(User)
-        .filter(User.id == candidate.user_id)
-        .populate_existing()
-        .with_for_update()
-        .first()
+    lock_user_ids = sorted(
+        {
+            candidate.user_id,
+            *([candidate.created_by] if candidate.created_by is not None else []),
+        }
     )
+    locked_users = {
+        locked_user.id: locked_user
+        for locked_user in (
+            db.query(User)
+            .filter(User.id.in_(lock_user_ids))
+            .order_by(User.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+    }
+    user = locked_users.get(candidate.user_id)
     if user is None:
         raise NotFoundError("Account action link is invalid or expired")
     action = _valid_account_action(db, token, for_update=True)
-    if action.user_id != user.id:
+    if action.user_id != user.id or action.created_by != candidate.created_by:
         raise NotFoundError("Account action link is invalid or expired")
+    _require_account_action_creator_authority(db, action)
     if action.purpose == ACCOUNT_ACTION_ACTIVATION:
         if user.is_active or _has_usable_password(user):
             raise NotFoundError("Account action link is invalid or expired")

@@ -354,23 +354,25 @@ function createDeferred<T>() {
 
 function StatefulCanvas({
   initialAnnotations,
+  task = TASK,
   onRefresh,
   setBusy = vi.fn(),
   setError = vi.fn(),
   onSaveStatusChange,
 }: {
   initialAnnotations: Annotation[];
+  task?: ProjectTask;
   onRefresh?: () => Promise<Annotation[]>;
   setBusy?: (busy: boolean) => void;
   setError?: (message: string | null) => void;
-  onSaveStatusChange?: (status: "saving" | "saved" | "error") => void;
+  onSaveStatusChange?: (status: "idle" | "saving" | "saved" | "error") => void;
 }) {
   const [items, setItems] = useState<Annotation[]>(initialAnnotations);
   return (
     <EvidenceBlockCanvas
       projectId={1}
       document={DOCUMENT}
-      task={TASK}
+      task={task}
       assignments={[ASSIGNMENT]}
       annotations={items}
       annotatorId="alice"
@@ -1351,6 +1353,8 @@ describe("EvidenceBlockCanvas", () => {
 
     firstRender.unmount();
     expect(setBusy).toHaveBeenCalledWith(false);
+    expect(onSaveStatusChange).toHaveBeenCalledWith("idle");
+    onSaveStatusChange.mockClear();
 
     await act(async () => {
       firstCreate.resolve(annotation(901));
@@ -1408,6 +1412,8 @@ describe("EvidenceBlockCanvas", () => {
     );
     await waitFor(() => expect(setBusy).toHaveBeenLastCalledWith(false));
     await screen.findByRole("button", { name: /^Sentence 1,/i });
+    expect(onSaveStatusChange).toHaveBeenCalledWith("idle");
+    onSaveStatusChange.mockClear();
 
     await act(async () => {
       secondCreate.resolve(annotation(903));
@@ -1517,6 +1523,413 @@ describe("EvidenceBlockCanvas", () => {
     await user.click(screen.getByRole("button", { name: /Sentences 3–3/ }));
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Third");
+  });
+
+  it("omits labels and note when merging checked blocks with identical metadata", async () => {
+    const user = userEvent.setup();
+    const setError = vi.fn();
+    const multiLabelTask: ProjectTask = {
+      ...TASK,
+      labels: [
+        ...TASK.labels,
+        { name: "context", color: "#3b5998", description: "Context evidence" },
+      ],
+    };
+    const first: Annotation = {
+      ...annotation(901),
+      end_offset: 15,
+      text_span: "Alpha evidence.",
+      evidence_block: {
+        ...annotation(901).evidence_block!,
+        annotation_id: 901,
+        start_sentence_id: 701,
+        end_sentence_id: 701,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 0,
+        end_offset: 15,
+        labels: ["support", "context"],
+        note: "Shared note",
+      },
+    };
+    const second: Annotation = {
+      ...annotation(902),
+      start_offset: 17,
+      end_offset: 30,
+      text_span: "Beta context.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 702,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 1,
+        start_offset: 17,
+        end_offset: 30,
+        labels: ["context", "support"],
+        note: "  Shared note  ",
+      },
+    };
+    const merged: Annotation = {
+      ...annotation(903),
+      evidence_block: {
+        ...annotation(903).evidence_block!,
+        annotation_id: 903,
+        start_sentence_id: 701,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 1,
+        labels: ["support", "context"],
+        note: "Shared note",
+      },
+    };
+    api.mergeEvidenceBlocks.mockResolvedValueOnce(merged);
+
+    render(
+      <StatefulCanvas
+        initialAnnotations={[first, second]}
+        task={multiLabelTask}
+        setError={setError}
+      />,
+    );
+
+    const firstButton = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const secondButton = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(within(firstButton.closest("article")!).getByRole("checkbox"));
+    await user.click(within(secondButton.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    await waitFor(() => expect(api.mergeEvidenceBlocks).toHaveBeenCalledTimes(1));
+    const [payload] = api.mergeEvidenceBlocks.mock.calls[0];
+    expect(payload).toEqual({
+      annotation_ids: [901, 902],
+      expected_revisions: { 901: 1, 902: 1 },
+    });
+    expect("labels" in payload).toBe(false);
+    expect("note" in payload).toBe(false);
+  });
+
+  it("blocks merge with an error when checked blocks have differing labels or notes and the differing field is not edited", async () => {
+    const user = userEvent.setup();
+    const expectedError =
+      "These blocks have different labels or notes. Set the ones to keep, then merge again.";
+
+    const setErrorLabels = vi.fn();
+    const labelA: Annotation = {
+      ...annotation(901),
+      end_offset: 15,
+      text_span: "Alpha evidence.",
+      evidence_block: {
+        ...annotation(901).evidence_block!,
+        annotation_id: 901,
+        start_sentence_id: 701,
+        end_sentence_id: 701,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 0,
+        end_offset: 15,
+        labels: ["support"],
+        note: "Shared note",
+      },
+    };
+    const labelB: Annotation = {
+      ...annotation(902),
+      start_offset: 17,
+      end_offset: 30,
+      text_span: "Beta context.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 702,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 1,
+        start_offset: 17,
+        end_offset: 30,
+        labels: [],
+        note: "Shared note",
+      },
+    };
+
+    const firstRender = render(
+      <StatefulCanvas initialAnnotations={[labelA, labelB]} setError={setErrorLabels} />,
+    );
+
+    const firstButtonA = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const secondButtonA = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(within(firstButtonA.closest("article")!).getByRole("checkbox"));
+    await user.click(within(secondButtonA.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    expect(setErrorLabels).toHaveBeenCalledWith(expectedError);
+    expect(api.mergeEvidenceBlocks).not.toHaveBeenCalled();
+
+    // Editing only note still leaves differing labels unresolved.
+    setErrorLabels.mockClear();
+    const noteInputA = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.type(noteInputA, "Edited note only");
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    expect(setErrorLabels).toHaveBeenCalledWith(expectedError);
+    expect(api.mergeEvidenceBlocks).not.toHaveBeenCalled();
+    firstRender.unmount();
+
+    const setErrorNotes = vi.fn();
+    const noteA: Annotation = {
+      ...labelA,
+      evidence_block: {
+        ...labelA.evidence_block!,
+        labels: ["support"],
+        note: "First note",
+      },
+    };
+    const noteB: Annotation = {
+      ...labelB,
+      evidence_block: {
+        ...labelB.evidence_block!,
+        labels: ["support"],
+        note: "Second note",
+      },
+    };
+
+    render(<StatefulCanvas initialAnnotations={[noteA, noteB]} setError={setErrorNotes} />);
+
+    const firstButtonB = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const secondButtonB = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(within(firstButtonB.closest("article")!).getByRole("checkbox"));
+    await user.click(within(secondButtonB.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    expect(setErrorNotes).toHaveBeenCalledWith(expectedError);
+    expect(api.mergeEvidenceBlocks).not.toHaveBeenCalled();
+
+    // Editing only labels still leaves differing notes unresolved.
+    setErrorNotes.mockClear();
+    await user.click(screen.getByRole("button", { name: "support" }));
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    expect(setErrorNotes).toHaveBeenCalledWith(expectedError);
+    expect(api.mergeEvidenceBlocks).not.toHaveBeenCalled();
+  });
+
+  it("sends only the edited field(s) in mergeEvidenceBlocks and resets edit tracking when checked blocks change", async () => {
+    const user = userEvent.setup();
+
+    // 1. Edit only labels after checking blocks with differing labels and same note -> sends labels only.
+    const diffLabelFirst: Annotation = {
+      ...annotation(901),
+      end_offset: 15,
+      text_span: "Alpha evidence.",
+      evidence_block: {
+        ...annotation(901).evidence_block!,
+        annotation_id: 901,
+        start_sentence_id: 701,
+        end_sentence_id: 701,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 0,
+        end_offset: 15,
+        labels: ["support"],
+        note: "Keep this note",
+      },
+    };
+    const diffLabelSecond: Annotation = {
+      ...annotation(902),
+      start_offset: 17,
+      end_offset: 30,
+      text_span: "Beta context.",
+      evidence_block: {
+        ...annotation(902).evidence_block!,
+        annotation_id: 902,
+        start_sentence_id: 702,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 1,
+        end_sentence_ordinal: 1,
+        start_offset: 17,
+        end_offset: 30,
+        labels: [],
+        note: "Keep this note",
+      },
+    };
+    const mergedLabelsOnly: Annotation = {
+      ...annotation(903),
+      evidence_block: {
+        ...annotation(903).evidence_block!,
+        annotation_id: 903,
+        start_sentence_id: 701,
+        end_sentence_id: 702,
+        start_sentence_ordinal: 0,
+        end_sentence_ordinal: 1,
+        labels: ["support"],
+        note: "Keep this note",
+      },
+    };
+    api.mergeEvidenceBlocks.mockResolvedValueOnce(mergedLabelsOnly);
+
+    const render1 = render(
+      <StatefulCanvas initialAnnotations={[diffLabelFirst, diffLabelSecond]} />,
+    );
+    const r1First = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const r1Second = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(within(r1First.closest("article")!).getByRole("checkbox"));
+    await user.click(within(r1Second.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "support" }));
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    await waitFor(() => expect(api.mergeEvidenceBlocks).toHaveBeenCalledTimes(1));
+    const [labelsOnlyPayload] = api.mergeEvidenceBlocks.mock.calls[0];
+    expect(labelsOnlyPayload).toEqual({
+      annotation_ids: [901, 902],
+      expected_revisions: { 901: 1, 902: 1 },
+      labels: ["support"],
+    });
+    expect("note" in labelsOnlyPayload).toBe(false);
+    render1.unmount();
+
+    // 2. Edit only note after checking blocks with same labels and differing notes -> sends note only.
+    api.mergeEvidenceBlocks.mockClear();
+    const diffNoteFirst: Annotation = {
+      ...diffLabelFirst,
+      evidence_block: {
+        ...diffLabelFirst.evidence_block!,
+        labels: ["support"],
+        note: "First note",
+      },
+    };
+    const diffNoteSecond: Annotation = {
+      ...diffLabelSecond,
+      evidence_block: {
+        ...diffLabelSecond.evidence_block!,
+        labels: ["support"],
+        note: "Second note",
+      },
+    };
+    const mergedNoteOnly: Annotation = {
+      ...mergedLabelsOnly,
+      evidence_block: {
+        ...mergedLabelsOnly.evidence_block!,
+        labels: ["support"],
+        note: "Merged note",
+      },
+    };
+    api.mergeEvidenceBlocks.mockResolvedValueOnce(mergedNoteOnly);
+
+    const render2 = render(
+      <StatefulCanvas initialAnnotations={[diffNoteFirst, diffNoteSecond]} />,
+    );
+    const r2First = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const r2Second = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(within(r2First.closest("article")!).getByRole("checkbox"));
+    await user.click(within(r2Second.closest("article")!).getByRole("checkbox"));
+    const noteInput2 = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.type(noteInput2, "  Merged note  ");
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    await waitFor(() => expect(api.mergeEvidenceBlocks).toHaveBeenCalledTimes(1));
+    const [noteOnlyPayload] = api.mergeEvidenceBlocks.mock.calls[0];
+    expect(noteOnlyPayload).toEqual({
+      annotation_ids: [901, 902],
+      expected_revisions: { 901: 1, 902: 1 },
+      note: "Merged note",
+    });
+    expect("labels" in noteOnlyPayload).toBe(false);
+    render2.unmount();
+
+    // 3. Edit both labels and note after checking blocks with differing labels and notes -> sends both.
+    api.mergeEvidenceBlocks.mockClear();
+    const diffBothSecond: Annotation = {
+      ...diffLabelSecond,
+      evidence_block: {
+        ...diffLabelSecond.evidence_block!,
+        labels: [],
+        note: "Different note",
+      },
+    };
+    api.mergeEvidenceBlocks.mockResolvedValueOnce(mergedNoteOnly);
+
+    const render3 = render(
+      <StatefulCanvas initialAnnotations={[diffNoteFirst, diffBothSecond]} />,
+    );
+    const r3First = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const r3Second = screen.getByRole("button", { name: /Sentences 2–2/ });
+    await user.click(within(r3First.closest("article")!).getByRole("checkbox"));
+    await user.click(within(r3Second.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "support" }));
+    const noteInput3 = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.type(noteInput3, "Combined note");
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    await waitFor(() => expect(api.mergeEvidenceBlocks).toHaveBeenCalledTimes(1));
+    expect(api.mergeEvidenceBlocks).toHaveBeenCalledWith({
+      annotation_ids: [901, 902],
+      expected_revisions: { 901: 1, 902: 1 },
+      labels: ["support"],
+      note: "Combined note",
+    });
+    render3.unmount();
+
+    // 4. Changing checkedBlockIds resets merge edit tracking so prior edits are not sent.
+    api.mergeEvidenceBlocks.mockClear();
+    const sameFirst: Annotation = {
+      ...diffLabelFirst,
+      evidence_block: {
+        ...diffLabelFirst.evidence_block!,
+        labels: ["support"],
+        note: "Shared",
+      },
+    };
+    const sameSecond: Annotation = {
+      ...diffLabelSecond,
+      evidence_block: {
+        ...diffLabelSecond.evidence_block!,
+        labels: ["support"],
+        note: "Shared",
+      },
+    };
+    const sameThird: Annotation = {
+      ...annotation(904),
+      start_offset: 31,
+      end_offset: 44,
+      text_span: "Gamma result.",
+      evidence_block: {
+        ...annotation(904).evidence_block!,
+        annotation_id: 904,
+        start_sentence_id: 703,
+        end_sentence_id: 703,
+        start_sentence_ordinal: 2,
+        end_sentence_ordinal: 2,
+        start_offset: 31,
+        end_offset: 44,
+        labels: ["support"],
+        note: "Shared",
+      },
+    };
+    api.mergeEvidenceBlocks.mockResolvedValueOnce({
+      ...mergedLabelsOnly,
+      evidence_block: {
+        ...mergedLabelsOnly.evidence_block!,
+        end_sentence_id: 703,
+        end_sentence_ordinal: 2,
+        note: "Shared",
+      },
+    });
+
+    render(<StatefulCanvas initialAnnotations={[sameFirst, sameSecond, sameThird]} />);
+    const r4First = await screen.findByRole("button", { name: /Sentences 1–1/ });
+    const r4Second = screen.getByRole("button", { name: /Sentences 2–2/ });
+    const r4Third = screen.getByRole("button", { name: /Sentences 3–3/ });
+    await user.click(within(r4First.closest("article")!).getByRole("checkbox"));
+    await user.click(within(r4Second.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "support" }));
+    await user.type(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }), "Stale edit");
+    await user.click(within(r4Third.closest("article")!).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "Merge checked" }));
+
+    await waitFor(() => expect(api.mergeEvidenceBlocks).toHaveBeenCalledTimes(1));
+    const [resetPayload] = api.mergeEvidenceBlocks.mock.calls[0];
+    expect(resetPayload).toEqual({
+      annotation_ids: [901, 902, 904],
+      expected_revisions: { 901: 1, 902: 1, 904: 1 },
+    });
+    expect("labels" in resetPayload).toBe(false);
+    expect("note" in resetPayload).toBe(false);
   });
 
   it("clears selection, note, labels, and deleted checkedBlockIds after delete", async () => {
@@ -1697,6 +2110,7 @@ describe("EvidenceBlockCanvas", () => {
     await user.type(noteInput, "Stale before undo");
 
     await user.click(await screen.findByRole("button", { name: "Undo" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard changes" }));
 
     await waitFor(() => expect(api.undoEvidenceCommand).toHaveBeenCalledWith("cmd-undo"));
     await waitFor(() => expect(screen.queryByRole("button", { name: /Sentences 1–2/ })).toBeNull());
@@ -1746,6 +2160,10 @@ describe("EvidenceBlockCanvas", () => {
     expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("true");
 
     fireEvent.keyDown(noteInput, { key: "Escape" });
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Draft edit");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard changes" }));
 
     expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
     expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
@@ -1761,5 +2179,302 @@ describe("EvidenceBlockCanvas", () => {
     expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
     expect(screen.getByRole("button", { name: /^Sentence 1,/i }).getAttribute("aria-pressed")).toBe("false");
     expect(firstCheckbox.checked).toBe(false);
+  });
+
+  it("resets save status to idle on unmount or scope change during an in-flight save", async () => {
+    const user = userEvent.setup();
+    const firstCreate = createDeferred<Annotation>();
+    api.createAnnotation.mockReturnValueOnce(firstCreate.promise);
+    const onSaveStatusChange = vi.fn();
+    const setBusy = vi.fn();
+
+    const firstRender = render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={setBusy}
+        setError={vi.fn()}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+        onSaveStatusChange={onSaveStatusChange}
+      />,
+    );
+
+    await user.click(await screen.findByRole("button", { name: /^Sentence 1,/i }));
+    await user.click(screen.getByRole("button", { name: "Create block" }));
+    await waitFor(() => expect(onSaveStatusChange).toHaveBeenCalledWith("saving"));
+
+    setBusy.mockClear();
+    onSaveStatusChange.mockClear();
+    firstRender.unmount();
+    expect(setBusy).toHaveBeenCalledWith(false);
+    expect(onSaveStatusChange).toHaveBeenCalledWith("idle");
+
+    const secondCreate = createDeferred<Annotation>();
+    api.createAnnotation.mockReturnValueOnce(secondCreate.promise);
+    setBusy.mockClear();
+    onSaveStatusChange.mockClear();
+
+    const props = {
+      projectId: 1,
+      task: TASK,
+      annotations: [],
+      annotatorId: "alice",
+      busy: false,
+      setBusy,
+      setError: vi.fn(),
+      onAnnotationsChanged: vi.fn(),
+      onRefreshAnnotations: vi.fn().mockResolvedValue(undefined),
+      onSaveStatusChange,
+    };
+    const { rerender } = render(
+      <EvidenceBlockCanvas {...props} document={DOCUMENT} assignments={[ASSIGNMENT]} />,
+    );
+
+    await user.click(await screen.findByRole("button", { name: /^Sentence 1,/i }));
+    await user.click(screen.getByRole("button", { name: "Create block" }));
+    await waitFor(() => expect(onSaveStatusChange).toHaveBeenCalledWith("saving"));
+
+    onSaveStatusChange.mockClear();
+    rerender(
+      <EvidenceBlockCanvas
+        {...props}
+        document={{ ...DOCUMENT, id: 42, active_structure_version_id: 202 }}
+        assignments={[{ ...ASSIGNMENT, document_id: 42, structure_version_id: 202 }]}
+      />,
+    );
+    await waitFor(() => expect(onSaveStatusChange).toHaveBeenCalledWith("idle"));
+
+    await act(async () => {
+      firstCreate.resolve(annotation(901));
+      secondCreate.resolve(annotation(902));
+      await Promise.resolve();
+    });
+  });
+
+  it("emits onDirtyChange, guards undo and Escape when edits are unsaved, and ignores Escape while typing in Note", async () => {
+    const user = userEvent.setup();
+    const onDirtyChange = vi.fn();
+    api.listEvidenceCommands.mockResolvedValue([
+      {
+        command_group_key: "cmd-undo-dirty",
+        operation: "create",
+        status: "applied",
+        project_id: 1,
+        document_id: 41,
+        target_version_id: 101,
+        structure_version_id: 201,
+        guideline_version_id: 301,
+        actor_user_id: 2,
+        created_at: "2026-07-15T12:00:00Z",
+      },
+    ]);
+    api.undoEvidenceCommand.mockResolvedValue({ affected_annotation_ids: [901] });
+
+    const { unmount } = render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[annotation(901)]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={vi.fn()}
+        setError={vi.fn()}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+        onDirtyChange={onDirtyChange}
+      />,
+    );
+
+    await user.click(await screen.findByRole("button", { name: /Sentences 1–2/ }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    const noteInput = screen.getByRole<HTMLInputElement>("textbox", { name: "Note" });
+    await user.clear(noteInput);
+    await user.type(noteInput, "Unsaved evidence edit");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    // Pressing Escape inside Note input must not discard unsaved edits.
+    fireEvent.keyDown(noteInput, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(noteInput.value).toBe("Unsaved evidence edit");
+
+    // Clicking Undo while dirty asks before discarding edits.
+    await user.click(await screen.findByRole("button", { name: "Undo" }));
+    const undoDialog = await screen.findByRole("alertdialog");
+    expect(undoDialog.textContent).toContain("Discard unsaved block changes?");
+    expect(api.undoEvidenceCommand).not.toHaveBeenCalled();
+    await user.click(within(undoDialog).getByRole("button", { name: "Cancel" }));
+    expect(noteInput.value).toBe("Unsaved evidence edit");
+
+    // Pressing Escape outside an input while dirty asks before discarding.
+    fireEvent.keyDown(window, { key: "Escape" });
+    const escDialog = await screen.findByRole("alertdialog");
+    expect(escDialog.textContent).toContain("Discard unsaved block changes?");
+    await user.click(within(escDialog).getByRole("button", { name: "Cancel" }));
+    expect(noteInput.value).toBe("Unsaved evidence edit");
+
+    // Unmounting while dirty notifies parent that dirty state is cleared.
+    onDirtyChange.mockClear();
+    unmount();
+    expect(onDirtyChange).toHaveBeenCalledWith(false);
+  });
+
+  it("resets editor labels and note when choosing a prediction so modifying it does not inherit the previous block's metadata", async () => {
+    const user = userEvent.setup();
+    const nonOverlappingPrediction: EvidenceCandidatePrediction = {
+      ...prediction(1000),
+      start_sentence_id: 703,
+      end_sentence_id: 703,
+      start_sentence_ordinal: 2,
+      end_sentence_ordinal: 2,
+      start_char: 31,
+      end_char: DOCUMENT.text.length,
+    };
+    api.listInferenceRuns.mockResolvedValue([INFERENCE_RUN]);
+    api.listInferencePredictions.mockResolvedValue([nonOverlappingPrediction]);
+    api.reviewInferencePrediction.mockResolvedValue({ resulting_annotation_id: null });
+
+    renderCanvas(ASSIGNMENT, [annotation(901)]);
+
+    // Select an existing human block with labels=["support"] and note="Useful".
+    await user.click(await screen.findByRole("button", { name: /Sentences 1–2/ }));
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("Useful");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("true");
+
+    // Choose a prediction candidate: editor labels and note must reset before modify.
+    const predictionSection = screen.getByRole("region", { name: "Model prediction candidates" });
+    await user.click(within(predictionSection).getByRole("button", { name: /Sentences 3–3/ }));
+
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Note" }).value).toBe("");
+    expect(screen.getByRole("button", { name: "support" }).getAttribute("aria-pressed")).toBe("false");
+
+    await user.click(
+      screen.getByRole("button", { name: "Modify prediction 1000 using selected sentences" }),
+    );
+    await waitFor(() =>
+      expect(api.reviewInferencePrediction).toHaveBeenCalledWith(
+        1000,
+        expect.objectContaining({
+          action: "modify",
+          start_sentence_id: 703,
+          end_sentence_id: 703,
+          labels: [],
+          note: null,
+        }),
+      ),
+    );
+  });
+
+  it("ignores non-primary pointer buttons and stops dragging on window pointercancel", async () => {
+    renderCanvas(ASSIGNMENT, []);
+    const s1 = await screen.findByRole("button", { name: /Sentence 1, .*Alpha evidence\./ });
+    const s2 = screen.getByRole("button", { name: /Sentence 2, .*Beta context\./ });
+    const s3 = screen.getByRole("button", { name: /Sentence 3, .*Gamma result\./ });
+
+    // Right-click must not select or start dragging.
+    fireEvent.pointerDown(s1, { button: 2 });
+    fireEvent.pointerEnter(s2);
+    expect(s1.getAttribute("aria-pressed")).toBe("false");
+    expect(s2.getAttribute("aria-pressed")).toBe("false");
+
+    // Primary button starts drag; pointercancel cancels drag so pointerEnter stops extending.
+    fireEvent.pointerDown(s1, { button: 0 });
+    expect(s1.getAttribute("aria-pressed")).toBe("true");
+    fireEvent(window, new Event("pointercancel"));
+    fireEvent.pointerEnter(s2);
+    expect(s1.getAttribute("aria-pressed")).toBe("true");
+    expect(s2.getAttribute("aria-pressed")).toBe("false");
+
+    // Right-clicking another sentence while a selection exists keeps the current selection intact.
+    fireEvent.pointerDown(s3, { button: 2 });
+    fireEvent.pointerEnter(s2);
+    expect(s1.getAttribute("aria-pressed")).toBe("true");
+    expect(s2.getAttribute("aria-pressed")).toBe("false");
+    expect(s3.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("surfaces review coverage load failures on initial load while keeping document structure rendered", async () => {
+    const setError = vi.fn();
+    api.getEvidenceReviewCoverage.mockRejectedValueOnce(new Error("Coverage service unavailable"));
+
+    render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={vi.fn()}
+        setError={setError}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    expect(await screen.findByText("Alpha evidence.")).toBeTruthy();
+    await waitFor(() =>
+      expect(setError).toHaveBeenCalledWith("Coverage service unavailable"),
+    );
+    expect(screen.getByText("Review incomplete")).toBeTruthy();
+  });
+
+  it("surfaces review coverage load failures after undo while finishing the command refresh", async () => {
+    const user = userEvent.setup();
+    const setError = vi.fn();
+    const onRefreshAnnotations = vi.fn().mockResolvedValue(undefined);
+    api.listEvidenceCommands.mockResolvedValue([
+      {
+        command_group_key: "cmd-cov-fail",
+        operation: "create",
+        status: "applied",
+        project_id: 1,
+        document_id: 41,
+        target_version_id: 101,
+        structure_version_id: 201,
+        guideline_version_id: 301,
+        actor_user_id: 2,
+        created_at: "2026-07-15T12:00:00Z",
+      },
+    ]);
+    api.undoEvidenceCommand.mockResolvedValue({ affected_annotation_ids: [901] });
+    api.getEvidenceReviewCoverage
+      .mockResolvedValueOnce({ ...COVERAGE, fully_reviewed: true })
+      .mockRejectedValueOnce(new Error("Coverage refresh failed"));
+
+    render(
+      <EvidenceBlockCanvas
+        projectId={1}
+        document={DOCUMENT}
+        task={TASK}
+        assignments={[ASSIGNMENT]}
+        annotations={[annotation(901)]}
+        annotatorId="alice"
+        busy={false}
+        setBusy={vi.fn()}
+        setError={setError}
+        onAnnotationsChanged={vi.fn()}
+        onRefreshAnnotations={onRefreshAnnotations}
+      />,
+    );
+
+    expect(await screen.findByText("Fully reviewed")).toBeTruthy();
+    await user.click(await screen.findByRole("button", { name: "Undo" }));
+
+    await waitFor(() => expect(api.undoEvidenceCommand).toHaveBeenCalledWith("cmd-cov-fail"));
+    await waitFor(() => expect(onRefreshAnnotations).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(setError).toHaveBeenCalledWith("Coverage refresh failed"),
+    );
+    expect(await screen.findByText("Review incomplete")).toBeTruthy();
   });
 });

@@ -35,8 +35,8 @@ it("counts visible modules and cascades disabling data to dependent modules afte
   const user = userEvent.setup();
   const onUpdateModules = vi.fn().mockResolvedValue(undefined);
   render(<SettingsScreen project={project} data={data} busy={false} onUpdateProject={vi.fn()} onUpdateModules={onUpdateModules} />);
-  expect(screen.getByText("5 selected for this project")).toBeTruthy();
-  expect(screen.getAllByRole("checkbox")).toHaveLength(5);
+  expect(screen.getByText("6 selected for this project")).toBeTruthy();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(6);
   await user.click(screen.getByRole("checkbox", { name: /^Data/ }));
   expect(onUpdateModules).not.toHaveBeenCalled();
   const dialog = screen.getByRole("alertdialog");
@@ -170,4 +170,204 @@ it("associates an empty project name with its inline error", () => {
   expect(name.getAttribute("aria-invalid")).toBe("true");
   expect(document.getElementById(name.getAttribute("aria-describedby") ?? "")?.textContent).toBe("Enter a project name.");
   expect(screen.queryByLabelText("Default export format")).toBeNull();
+});
+
+it("gates Active learning on workspace active_learning capability", () => {
+  const { rerender } = render(
+    <SettingsScreen
+      project={project}
+      data={data}
+      busy={false}
+      onUpdateProject={vi.fn()}
+      onUpdateModules={vi.fn()}
+    />,
+  );
+  expect(
+    (screen.getByRole("checkbox", { name: /^Active learning/ }) as HTMLInputElement).disabled,
+  ).toBe(true);
+
+  rerender(
+    <SettingsScreen
+      project={project}
+      data={{
+        ...data,
+        projectModules: {
+          ...data.projectModules,
+          workspace_capabilities: [...data.projectModules.workspace_capabilities, "active_learning"],
+        },
+      }}
+      busy={false}
+      onUpdateProject={vi.fn()}
+      onUpdateModules={vi.fn()}
+    />,
+  );
+  expect(
+    (screen.getByRole("checkbox", { name: /^Active learning/ }) as HTMLInputElement).disabled,
+  ).toBe(false);
+});
+
+it("enabling Active learning includes data and annotate dependencies and preserves hidden guidelines", async () => {
+  const user = userEvent.setup();
+  const onUpdateModules = vi.fn().mockResolvedValue(undefined);
+  render(
+    <SettingsScreen
+      project={project}
+      data={{
+        ...data,
+        projectModules: {
+          project_id: 7,
+          selected: ["models", "activity", "guidelines"],
+          effective: ["models", "activity"],
+          workspace_capabilities: ["annotation", "training", "inference", "lineage", "active_learning"],
+        },
+      }}
+      busy={false}
+      onUpdateProject={vi.fn()}
+      onUpdateModules={onUpdateModules}
+    />,
+  );
+
+  await user.click(screen.getByRole("checkbox", { name: /^Active learning/ }));
+  await waitFor(() => expect(onUpdateModules).toHaveBeenCalledTimes(1));
+  expect(new Set(onUpdateModules.mock.calls[0][0])).toEqual(
+    new Set(["models", "activity", "guidelines", "learning", "data", "annotate"]),
+  );
+});
+
+it("disabling Active learning confirms and preserves data, annotate, and hidden guidelines", async () => {
+  const user = userEvent.setup();
+  const onUpdateModules = vi.fn().mockResolvedValue(undefined);
+  render(
+    <SettingsScreen
+      project={project}
+      data={{
+        ...data,
+        projectModules: {
+          project_id: 7,
+          selected: ["data", "annotate", "learning", "guidelines"],
+          effective: ["data", "annotate", "learning"],
+          workspace_capabilities: ["annotation", "active_learning"],
+        },
+      }}
+      busy={false}
+      onUpdateProject={vi.fn()}
+      onUpdateModules={onUpdateModules}
+    />,
+  );
+
+  await user.click(screen.getByRole("checkbox", { name: /^Active learning/ }));
+  expect(onUpdateModules).not.toHaveBeenCalled();
+  const dialog = screen.getByRole("alertdialog");
+  await user.click(within(dialog).getByRole("button", { name: "Disable module" }));
+  await waitFor(() =>
+    expect(onUpdateModules).toHaveBeenCalledWith(["data", "annotate", "guidelines"]),
+  );
+});
+
+it("saveDefaults sends only changed default keys without resending existing settings or modules", async () => {
+  const user = userEvent.setup();
+  const onUpdateProject = vi.fn().mockResolvedValue(undefined);
+  const projectWithDefaults: Project = {
+    ...project,
+    settings: {
+      default_export_format: "parquet",
+      modules: ["data", "annotate", "models", "train"],
+      default_environment_id: 10,
+      default_storage_policy_id: 20,
+      default_evaluation_split: "validation",
+    },
+  };
+  const dataWithOptions: PlatformProjectData = {
+    ...data,
+    environments: [
+      {
+        id: 10,
+        project_id: 7,
+        name: "Local GPU",
+        environment_class: "local_gpu",
+        image_digest: null,
+        package_manifest: {},
+        hardware_constraints: {},
+        status: "ready",
+        verification_report: {},
+        verified_at: null,
+      },
+      {
+        id: 11,
+        project_id: 7,
+        name: "Cluster A100",
+        environment_class: "slurm_gpu",
+        image_digest: null,
+        package_manifest: {},
+        hardware_constraints: {},
+        status: "ready",
+        verification_report: {},
+        verified_at: null,
+      },
+    ],
+    storagePolicies: [
+      {
+        id: 20,
+        project_id: 7,
+        name: "Local disk",
+        backend: "local",
+        artifact_prefix: "local/",
+        retention_class: "standard",
+        encryption: {},
+        cache_policy: {},
+        is_default: true,
+      },
+      {
+        id: 21,
+        project_id: 7,
+        name: "MinIO bucket",
+        backend: "minio",
+        artifact_prefix: "s3/",
+        retention_class: "standard",
+        encryption: {},
+        cache_policy: {},
+        is_default: false,
+      },
+    ],
+  };
+
+  render(
+    <SettingsScreen
+      project={projectWithDefaults}
+      data={dataWithOptions}
+      busy={false}
+      onUpdateProject={onUpdateProject}
+      onUpdateModules={vi.fn()}
+    />,
+  );
+
+  // Unchanged save sends empty settings patch (never spreads modules or default_export_format)
+  await user.click(screen.getByRole("button", { name: "Save defaults" }));
+  await waitFor(() =>
+    expect(onUpdateProject).toHaveBeenNthCalledWith(1, { settings: {} }),
+  );
+  expect(screen.getByText("Training defaults saved.").getAttribute("role")).toBe("status");
+
+  // Changing only evaluation split sends ONLY default_evaluation_split
+  await user.selectOptions(screen.getByLabelText("Default evaluation split"), "test");
+  await user.click(screen.getByRole("button", { name: "Save defaults" }));
+  await waitFor(() =>
+    expect(onUpdateProject).toHaveBeenNthCalledWith(2, {
+      settings: { default_evaluation_split: "test" },
+    }),
+  );
+
+  // Changing runtime and clearing storage policy sends only the changed keys
+  await user.selectOptions(screen.getByLabelText("Default runtime"), "11");
+  await user.selectOptions(screen.getByLabelText("Default storage policy"), "");
+  await user.click(screen.getByRole("button", { name: "Save defaults" }));
+  await waitFor(() =>
+    expect(onUpdateProject).toHaveBeenNthCalledWith(3, {
+      settings: {
+        default_environment_id: 11,
+        default_storage_policy_id: null,
+        default_evaluation_split: "test",
+      },
+    }),
+  );
 });

@@ -807,6 +807,14 @@ def _train_real_checkpoint(
             label="staged base model",
         )
         config = config.model_copy(update={"local_model_path": str(model_root)})
+    random.seed(config.seed)
+    if hasattr(torch, "manual_seed"):
+        torch.manual_seed(config.seed)
+    cuda = getattr(torch, "cuda", None)
+    if cuda is not None and cuda.is_available():
+        cuda.manual_seed_all(config.seed)
+    if config.deterministic and hasattr(torch, "use_deterministic_algorithms"):
+        torch.use_deterministic_algorithms(True, warn_only=True)
     try:
         bundle = build_sentence_tagger(config)
     except (
@@ -841,12 +849,6 @@ def _train_real_checkpoint(
             class_weights = balanced_class_weights(label_sequences)
         except ValueError as exc:
             raise RunnerError(str(exc)) from exc
-    random.seed(config.seed)
-    torch.manual_seed(config.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(config.seed)
-    if config.deterministic:
-        torch.use_deterministic_algorithms(True, warn_only=True)
     device_name, runtime_device = _resolve_torch_device(torch, config.device)
     device = torch.device(runtime_device)
     model = bundle.model.to(device)

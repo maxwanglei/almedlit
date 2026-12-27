@@ -382,6 +382,8 @@ def create_annotation_round(
         cycle = _scoped(db, models.LearningCycle, data.cycle_id, data.project_id, "Learning cycle")
         if cycle.source_dataset_version_id != dataset.id or cycle.task_version_id != task.id:
             raise ValidationError("Annotation round must match its learning cycle")
+        if cycle.status == "cancelled":
+            raise ConflictError("Cannot create an annotation round on a cancelled learning cycle")
     if data.guideline_revision_id is not None:
         guideline = _scoped(
             db,
@@ -392,6 +394,10 @@ def create_annotation_round(
         )
         if guideline.task_version_id != task.id:
             raise ValidationError("Guideline revision must use the annotation task version")
+        if guideline.status == "retired":
+            raise ConflictError(
+                "Cannot create an annotation round with a retired guideline revision"
+            )
     selection_set = None
     selection_run = None
     if data.selection_set_version_id is not None:
@@ -693,6 +699,7 @@ def _round_work_context_payload(
             "name": guideline.name,
             "version_number": revision.version_number,
             "status": revision.status,
+            "markdown": revision.markdown,
         }
 
     return {
@@ -1090,6 +1097,7 @@ def _lock_round_for_open_transition(
     locked_user_ids: Iterable[int] | None,
 ) -> tuple[Project, models.AnnotationRound, list[int]]:
     if locked_user_ids is not None:
+        locked_set = set(locked_user_ids)
         project = (
             db.query(Project)
             .filter(Project.id == project_id)
@@ -1112,7 +1120,8 @@ def _lock_round_for_open_transition(
         if annotation_round is None:
             raise NotFoundError("Annotation round not found")
         actual_ids = list(annotation_round.annotator_user_ids or [])
-        if set(actual_ids) - set(locked_user_ids):
+        if set(actual_ids) - locked_set:
+            db.rollback()
             raise RoundAssigneesChangedError(
                 "Annotation round assignments changed; retry the transition"
             )
@@ -1131,7 +1140,14 @@ def _lock_round_for_open_transition(
         if candidate is None:
             raise NotFoundError("Annotation round not found")
         candidate_ids = sorted(set(candidate.annotator_user_ids or []))
-        project = _project(db, project_id)
+        project = (
+            db.query(Project)
+            .filter(Project.id == project_id)
+            .populate_existing()
+            .first()
+        )
+        if project is None:
+            raise NotFoundError("Project not found")
         if candidate_ids:
             for batch in _chunked(candidate_ids):
                 (
@@ -1178,7 +1194,10 @@ def _lock_round_for_open_transition(
         if annotation_round is None:
             raise NotFoundError("Annotation round not found")
         actual_ids = list(annotation_round.annotator_user_ids or [])
-        if set(actual_ids) - set(candidate_ids):
+        if (
+            locked_project.workspace_id != project.workspace_id
+            or set(actual_ids) - set(candidate_ids)
+        ):
             db.rollback()
             continue
         return locked_project, annotation_round, actual_ids
@@ -1258,6 +1277,38 @@ def transition_annotation_round(
             f"Cannot transition annotation round from {annotation_round.status} to {status}"
         )
     if status == "open":
+        if annotation_round.cycle_id is not None:
+            cycle = (
+                db.query(models.LearningCycle)
+                .filter(
+                    models.LearningCycle.id == annotation_round.cycle_id,
+                    models.LearningCycle.project_id == project_id,
+                )
+                .populate_existing()
+                .first()
+            )
+            if cycle is None:
+                raise NotFoundError("Learning cycle not found")
+            if cycle.status == "cancelled":
+                raise ConflictError(
+                    "Cannot open an annotation round on a cancelled learning cycle"
+                )
+        if annotation_round.guideline_revision_id is not None:
+            guideline_revision = (
+                db.query(models.GuidelineRevision)
+                .filter(
+                    models.GuidelineRevision.id == annotation_round.guideline_revision_id,
+                    models.GuidelineRevision.project_id == project_id,
+                )
+                .populate_existing()
+                .first()
+            )
+            if guideline_revision is None:
+                raise NotFoundError("Guideline revision not found")
+            if guideline_revision.status == "retired":
+                raise ConflictError(
+                    "Cannot open an annotation round with a retired guideline revision"
+                )
         has_items = (
             db.query(models.RoundItem.id)
             .filter(models.RoundItem.annotation_round_id == annotation_round.id)
@@ -1456,7 +1507,34 @@ def create_annotation_decision(
                 "Items drawn by the sampling protocol are always protocol_sampled; "
                 f"review_origin {data.review_origin!r} is not allowed for this item"
             )
+    server_is_initial_checkpoint = False
+    if (
+        data.decision_kind == "annotation"
+        and annotation_round.assistance_policy == "reveal_after_first_pass"
+    ):
+        has_exposure = (
+            db.query(models.FeedbackExposure.id)
+            .filter(
+                models.FeedbackExposure.project_id == data.project_id,
+                models.FeedbackExposure.round_item_id == item.id,
+                models.FeedbackExposure.user_id == actor.id,
+            )
+            .first()
+            is not None
+        )
+        has_prior_decision = (
+            db.query(models.RoundAnnotationDecision.id)
+            .filter(
+                models.RoundAnnotationDecision.project_id == data.project_id,
+                models.RoundAnnotationDecision.round_item_id == item.id,
+                models.RoundAnnotationDecision.annotator_user_id == actor.id,
+            )
+            .first()
+            is not None
+        )
+        server_is_initial_checkpoint = not has_exposure and not has_prior_decision
     decision_data = data.model_dump(exclude={"feedback_decision"})
+    decision_data["is_initial_checkpoint"] = server_is_initial_checkpoint
     content = {key: value for key, value in decision_data.items() if key != "project_id"}
     decision = models.RoundAnnotationDecision(
         **decision_data,

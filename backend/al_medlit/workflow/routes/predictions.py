@@ -3,9 +3,11 @@
 import csv
 import io
 import json
+import math
+import re
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -25,6 +27,8 @@ from al_medlit.workflow.services.feedback_scoring import (
 )
 
 router = APIRouter(tags=["predictions"])
+_PG_INT64_MAX = 2**63 - 1
+_SIGNED_NUMERIC_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
 
 
 def _authorize(
@@ -73,8 +77,8 @@ def _dispatch(db: Session, user: User, project_id: int, run_id: int) -> dict:
     status_code=202,
 )
 def create_prediction_run(
-    project_id: int,
-    payload: schemas.PredictionRunCreate,
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    payload: schemas.PredictionRunCreate = ...,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -89,7 +93,9 @@ def create_prediction_run(
     "/projects/{project_id}/prediction-runs", response_model=list[schemas.PredictionRunRead]
 )
 def list_prediction_runs(
-    project_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     _authorize(db, current_user, project_id)
     return [
@@ -101,8 +107,8 @@ def list_prediction_runs(
     "/projects/{project_id}/prediction-runs/{run_id}", response_model=schemas.PredictionRunRead
 )
 def get_prediction_run(
-    project_id: int,
-    run_id: int,
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    run_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -116,8 +122,8 @@ def get_prediction_run(
     status_code=202,
 )
 def retry_prediction_run(
-    project_id: int,
-    run_id: int,
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    run_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -133,8 +139,8 @@ def retry_prediction_run(
     response_model=schemas.PredictionResultPage,
 )
 def prediction_results(
-    project_id: int,
-    run_id: int,
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    run_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
@@ -161,19 +167,33 @@ def prediction_results(
 
 
 def _csv_cell(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return "'" + str(value)
+        return str(value)
     text = (
         json.dumps(value, ensure_ascii=False)
         if isinstance(value, (dict, list))
         else str(value if value is not None else "")
     )
+    if _SIGNED_NUMERIC_RE.fullmatch(text):
+        try:
+            if math.isfinite(float(text)):
+                return text
+        except ValueError:
+            pass
     # Downloaded text is untrusted spreadsheet content.
-    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else text
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")) or text.lstrip().startswith(
+        ("=", "+", "-", "@")
+    ):
+        return "'" + text
+    return text
 
 
 @router.get("/projects/{project_id}/prediction-runs/{run_id}/download")
 def download_predictions(
-    project_id: int,
-    run_id: int,
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    run_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
     format: Literal["csv", "jsonl"] = "csv",
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -216,9 +236,9 @@ def download_predictions(
     status_code=201,
 )
 def create_prediction_review(
-    project_id: int,
-    run_id: int,
-    payload: schemas.PredictionReviewCreate,
+    project_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    run_id: int = Path(..., ge=1, le=_PG_INT64_MAX),
+    payload: schemas.PredictionReviewCreate = ...,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

@@ -141,7 +141,12 @@ def _assert_document_not_holdout_protected(
         )
 
 
-def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection) -> ErrorPattern:
+def upsert_pattern_from_correction(
+    db: Session,
+    correction: AnnotationCorrection,
+    *,
+    commit: bool = True,
+) -> ErrorPattern:
     """Create or increment an ErrorPattern from an AnnotationCorrection.
 
     This is the first production hook: every adjudication/correction can feed the
@@ -166,11 +171,49 @@ def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection
     source_annotation = corrected or original
     task_type = source_annotation.annotation_type if source_annotation else "unknown"
     label_type = source_annotation.label if source_annotation else None
+    original_offsets = (
+        (original.start_offset, original.end_offset)
+        if original is not None
+        and (original.start_offset is not None or original.end_offset is not None)
+        else None
+    )
+    corrected_offsets = (
+        (corrected.start_offset, corrected.end_offset)
+        if corrected is not None
+        and (corrected.start_offset is not None or corrected.end_offset is not None)
+        else None
+    )
+    original_endpoints = (
+        (original.head_annotation_id, original.tail_annotation_id)
+        if original is not None and original.annotation_type == "relation"
+        else None
+    )
+    corrected_endpoints = (
+        (corrected.head_annotation_id, corrected.tail_annotation_id)
+        if corrected is not None and corrected.annotation_type == "relation"
+        else None
+    )
+    evidence_changed = bool(
+        original is not None
+        and corrected is not None
+        and (original.evidence or {}) != (corrected.evidence or {})
+    )
     error_type = correction.error_type or infer_error_type_from_correction(
         original_span=original.text_span if original else None,
         corrected_span=corrected.text_span if corrected else None,
         original_label=original.label if original else None,
         corrected_label=corrected.label if corrected else None,
+        evidence_changed=evidence_changed,
+        original_offsets=original_offsets,
+        corrected_offsets=corrected_offsets,
+        original_type=original.annotation_type if original else None,
+        corrected_type=corrected.annotation_type if corrected else None,
+        original_relation_endpoints=original_endpoints,
+        corrected_relation_endpoints=corrected_endpoints,
+        original_attributes=original.attributes if original else None,
+        corrected_attributes=corrected.attributes if corrected else None,
+        original_present=original is not None,
+        corrected_present=corrected is not None,
     )
 
     pattern = _find_active_error_pattern(
@@ -221,8 +264,11 @@ def upsert_pattern_from_correction(db: Session, correction: AnnotationCorrection
                     int(pattern.repeat_count_after_repair or 0) + 1
                 )
 
-    db.commit()
-    db.refresh(pattern)
+    if commit:
+        db.commit()
+        db.refresh(pattern)
+    else:
+        db.flush()
     return pattern
 
 
@@ -741,6 +787,27 @@ def approve_guideline_atom(db: Session, atom_id: int, approved_by: str) -> Guide
     # When a guideline atom is accepted, create a default micro-question and training action.
     _ensure_default_micro_question_template(db, atom)
     _ensure_default_training_action(db, atom)
+
+    db.commit()
+    db.refresh(atom)
+    return atom
+
+
+def reject_guideline_atom(db: Session, atom_id: int) -> GuidelineAtom:
+    atom = (
+        db.query(GuidelineAtom)
+        .filter(GuidelineAtom.id == atom_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if atom is None:
+        raise ValueError("GuidelineAtom not found")
+
+    if atom.status == "accepted":
+        raise ConflictError("Accepted guideline atoms cannot be rejected")
+    if atom.status != "rejected":
+        atom.status = "rejected"
 
     db.commit()
     db.refresh(atom)

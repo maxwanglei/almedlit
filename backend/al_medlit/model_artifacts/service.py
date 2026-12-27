@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from al_medlit.core.exceptions import ConflictError, NotFoundError, ValidationEr
 from al_medlit.core.storage import (
     ObjectNotFoundError,
     ObjectStorage,
+    ObjectStorageError,
     StoredObject,
     object_last_modified,
 )
@@ -296,6 +298,7 @@ def publish_artifact_package(
     reservation_id: int | None = None,
     keep_reservation_open: bool = False,
     commit: bool = True,
+    authorize_write: Callable[[], None] | None = None,
 ) -> ArtifactPackage:
     """Publish all files and their manifest.
 
@@ -305,7 +308,8 @@ def publish_artifact_package(
          take the keys to upload off the reclaim queue, then ``db.commit()`` to
          release locks.
       2. Stream missing/rehydrated blobs to object storage and verify reused
-         blobs outside any database transaction.
+         blobs outside any database transaction, extending the active
+         reservation lease while uploading.
       3. Re-acquire ``WorkspaceArtifactQuota`` -> ``Project`` (when lineage edges
          are created) -> blob/retention locks, confirm that no sweep removed an
          uploaded object meanwhile, persist rows, commit reservation.
@@ -314,6 +318,41 @@ def publish_artifact_package(
     savepoint/transaction (intended for small synchronous label-set uploads).
     """
 
+    package, _created = _publish_artifact_package_with_status(
+        db,
+        storage,
+        project_id=project_id,
+        data=data,
+        files=files,
+        actor_user_id=actor_user_id,
+        upstream_lineage_artifact_ids=upstream_lineage_artifact_ids,
+        verify_reused_blobs=verify_reused_blobs,
+        prepared_validator=prepared_validator,
+        reservation_id=reservation_id,
+        keep_reservation_open=keep_reservation_open,
+        commit=commit,
+        authorize_write=authorize_write,
+    )
+    return package
+
+
+def _publish_artifact_package_with_status(
+    db: Session,
+    storage: ObjectStorage,
+    *,
+    project_id: int,
+    data: ArtifactPackageCreate,
+    files: Sequence[PackageFileUpload],
+    actor_user_id: int | None,
+    upstream_lineage_artifact_ids: Iterable[int] = (),
+    verify_reused_blobs: bool = True,
+    prepared_validator: Callable[[Sequence[_PreparedFile]], None] | None = None,
+    pre_publish_check: Callable[[str], None] | None = None,
+    reservation_id: int | None = None,
+    keep_reservation_open: bool = False,
+    commit: bool = True,
+    authorize_write: Callable[[], None] | None = None,
+) -> tuple[ArtifactPackage, bool]:
     project = db.get(Project, project_id)
     if project is None:
         raise NotFoundError("Project not found")
@@ -364,8 +403,10 @@ def publish_artifact_package(
                 task_contract_hash=task_contract_hash,
                 actor_user_id=actor_user_id,
                 verify_reused_blobs=verify_reused_blobs,
+                pre_publish_check=pre_publish_check,
                 reservation_id=reservation_id,
                 keep_reservation_open=keep_reservation_open,
+                authorize_write=authorize_write,
             )
         return _publish_artifact_package_three_phase(
             db,
@@ -382,8 +423,10 @@ def publish_artifact_package(
             task_contract_hash=task_contract_hash,
             actor_user_id=actor_user_id,
             verify_reused_blobs=verify_reused_blobs,
+            pre_publish_check=pre_publish_check,
             reservation_id=reservation_id,
             keep_reservation_open=keep_reservation_open,
+            authorize_write=authorize_write,
         )
 
 
@@ -581,13 +624,19 @@ def _publish_artifact_package_single_tx(
     task_contract_hash: str,
     actor_user_id: int | None,
     verify_reused_blobs: bool,
+    pre_publish_check: Callable[[str], None] | None = None,
     reservation_id: int | None,
     keep_reservation_open: bool,
-) -> ArtifactPackage:
+    authorize_write: Callable[[], None] | None = None,
+) -> tuple[ArtifactPackage, bool]:
     candidates = [
         *((item.checksum_sha256, item.size_bytes) for item in prepared),
         (manifest_digest, len(manifest_bytes)),
     ]
+    if authorize_write is not None:
+        authorize_write()
+    if pre_publish_check is not None:
+        pre_publish_check(manifest_digest)
     artifact_quota.lock_workspace_artifact_quota(db, workspace_id=project.workspace_id)
     if _needs_project_lineage_lock(
         project.id,
@@ -626,7 +675,7 @@ def _publish_artifact_package_single_tx(
                     reservation_id=reservation_id,
                     keep_reservation_open=keep_reservation_open,
                 )
-        return existing_package
+        return existing_package, False
 
     with begin_savepoint(db):
         artifact_quota.admit_artifact_publication(
@@ -682,7 +731,7 @@ def _publish_artifact_package_single_tx(
             keep_reservation_open=keep_reservation_open,
         )
     db.refresh(package)
-    return package
+    return package, True
 
 
 def _upload_blobs_phase2(
@@ -698,7 +747,20 @@ def _upload_blobs_phase2(
     verify_reused_blobs: bool,
     uploaded_keys: list[str],
     uploaded_checksums: set[str],
+    active_reservation_id: int | None = None,
+    reservation_ttl_seconds: int | None = None,
 ) -> None:
+    heartbeat_interval = max(1.0, (reservation_ttl_seconds or 60) / 2.0)
+
+    def _extend_reservation() -> None:
+        if active_reservation_id is None:
+            return
+        artifact_quota.extend_active_artifact_reservation(
+            db,
+            reservation_id=active_reservation_id,
+        )
+        db.commit()
+
     def _upload_one(checksum: str, key: str) -> None:
         size_bytes = sizes[checksum]
         if checksum == manifest_digest:
@@ -709,13 +771,23 @@ def _upload_blobs_phase2(
             content_type = item.content_type
             stream_ctx = item.open_stream()
         with stream_ctx as source_stream:
+            upload_stream: BinaryIO = (
+                _HeartbeatBinaryReader(
+                    source_stream,
+                    on_heartbeat=_extend_reservation,
+                    interval_seconds=heartbeat_interval,
+                )
+                if active_reservation_id is not None
+                else source_stream
+            )
             stored = storage.put_stream(
                 key,
-                source_stream,
+                upload_stream,
                 length=size_bytes,
                 content_type=content_type,
             )
         uploaded_keys.append(key)
+        _extend_reservation()
         if stored.checksum_sha256 != checksum or stored.size_bytes != size_bytes:
             raise ConflictError("Object storage returned bytes that do not match their digest")
         uploaded_checksums.add(checksum)
@@ -732,6 +804,7 @@ def _upload_blobs_phase2(
                     checksum_sha256=checksum,
                     size_bytes=sizes[checksum],
                 )
+                _extend_reservation()
             except ConflictError:
                 has_live = _blob_has_live_package_reference(db, blob_id)
                 db.rollback()
@@ -770,6 +843,7 @@ def _existing_blobs_by_checksum(
             ArtifactBlob.workspace_id == workspace_id,
             ArtifactBlob.checksum_sha256.in_(checksums),
         )
+        .order_by(ArtifactBlob.id)
         .populate_existing()
         .with_for_update()
         .all()
@@ -805,6 +879,7 @@ def _reuse_existing_package_three_phase(
     verify_reused_blobs: bool,
     reservation_id: int | None,
     keep_reservation_open: bool,
+    authorize_write: Callable[[], None] | None = None,
 ) -> ArtifactPackage:
     _require_reusable_existing_package(db, existing_package.id)
     if not verify_reused_blobs:
@@ -852,6 +927,14 @@ def _reuse_existing_package_three_phase(
             checksum_sha256=expected_digest,
             size_bytes=expected_size,
         )
+        if reservation_id is not None:
+            artifact_quota.extend_active_artifact_reservation(
+                db,
+                reservation_id=reservation_id,
+            )
+            db.commit()
+    if authorize_write is not None:
+        authorize_write()
     artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
     _require_reusable_existing_package(db, existing_package_id)
     if reservation_id is not None:
@@ -985,11 +1068,8 @@ def _cleanup_failed_three_phase_publication(
                 db,
                 key,
                 include_purged_blobs=False,
+                lock_blobs=False,
             )
-            # Release ArtifactBlob FOR UPDATE locks before locking OrphanedStorageObject
-            # to match reclaim_orphaned_objects (OrphanedStorageObject -> ArtifactBlob).
-            # Another publisher of the same bytes may still be uploading this key;
-            # Phase 3 uploads it again if a sweep wins that race.
             db.rollback()
             if not referenced:
                 storage_reclaim_service.record_orphaned_object(
@@ -1020,9 +1100,11 @@ def _publish_artifact_package_three_phase(
     task_contract_hash: str,
     actor_user_id: int | None,
     verify_reused_blobs: bool,
+    pre_publish_check: Callable[[str], None] | None = None,
     reservation_id: int | None,
     keep_reservation_open: bool,
-) -> ArtifactPackage:
+    authorize_write: Callable[[], None] | None = None,
+) -> tuple[ArtifactPackage, bool]:
     candidates = [
         *((item.checksum_sha256, item.size_bytes) for item in prepared),
         (manifest_digest, len(manifest_bytes)),
@@ -1037,26 +1119,37 @@ def _publish_artifact_package_three_phase(
     uploaded_checksums: set[str] = set()
 
     try:
-        # Phase 1: lock quota & references briefly, reserve capacity, and commit
-        # so WorkspaceArtifactQuota is free during Phase 2 object storage I/O.
-        artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
+        # Phase 1: lock member (if authorized), quota & references briefly,
+        # reserve capacity, and commit so locks are free during Phase 2 I/O.
+        if authorize_write is not None:
+            authorize_write()
+        if pre_publish_check is not None:
+            pre_publish_check(manifest_digest)
+        quota_row = artifact_quota.lock_workspace_artifact_quota(
+            db, workspace_id=workspace_id
+        )
+        reservation_ttl_seconds = quota_row.reservation_ttl_seconds
         _lock_and_verify_references(db, reference_target_ids)
         existing_package = _existing_package_by_digest(
             db, project_id=project_id, manifest_digest=manifest_digest
         )
         if existing_package is not None:
-            return _reuse_existing_package_three_phase(
-                db,
-                storage,
-                existing_package=existing_package,
-                workspace_id=workspace_id,
-                project_id=project_id,
-                candidates=candidates,
-                package_kind=data.package_kind,
-                actor_user_id=actor_user_id,
-                verify_reused_blobs=verify_reused_blobs,
-                reservation_id=reservation_id,
-                keep_reservation_open=keep_reservation_open,
+            return (
+                _reuse_existing_package_three_phase(
+                    db,
+                    storage,
+                    existing_package=existing_package,
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    candidates=candidates,
+                    package_kind=data.package_kind,
+                    actor_user_id=actor_user_id,
+                    verify_reused_blobs=verify_reused_blobs,
+                    reservation_id=reservation_id,
+                    keep_reservation_open=keep_reservation_open,
+                    authorize_write=authorize_write,
+                ),
+                False,
             )
 
         missing_or_purged, ready_existing, physical_delta = _collect_phase1_blob_plan(
@@ -1072,6 +1165,9 @@ def _publish_artifact_package_three_phase(
         )
         temp_reservation_id = (
             pending_temp_reservation.id if pending_temp_reservation is not None else None
+        )
+        active_reservation_id = (
+            reservation_id if reservation_id is not None else temp_reservation_id
         )
         claimed_keys.extend(
             storage_reclaim_service.claim_queued_objects(db, missing_or_purged.values())
@@ -1091,11 +1187,16 @@ def _publish_artifact_package_three_phase(
             verify_reused_blobs=verify_reused_blobs,
             uploaded_keys=uploaded_keys,
             uploaded_checksums=uploaded_checksums,
+            active_reservation_id=active_reservation_id,
+            reservation_ttl_seconds=reservation_ttl_seconds,
         )
 
-        # Phase 3: re-lock quota -> Project (if lineage) -> retentions/blobs -> commit.
+        # Phase 3: re-lock member (if authorized) -> quota -> Project (if lineage)
+        # -> retentions/blobs -> commit.
         max_phase3_attempts = 3
         for attempt in range(max_phase3_attempts):
+            if authorize_write is not None:
+                authorize_write()
             artifact_quota.lock_workspace_artifact_quota(db, workspace_id=workspace_id)
             if needs_project_lock:
                 _lock_project_for_lineage(db, project_id)
@@ -1125,7 +1226,7 @@ def _publish_artifact_package_three_phase(
                     )
                 db.commit()
                 db.refresh(existing_package)
-                return existing_package
+                return existing_package, False
 
             existing_by_checksum = _existing_blobs_by_checksum(
                 db, workspace_id=workspace_id, checksums=sizes
@@ -1174,6 +1275,8 @@ def _publish_artifact_package_three_phase(
                     verify_reused_blobs=False,
                     uploaded_keys=uploaded_keys,
                     uploaded_checksums=uploaded_checksums,
+                    active_reservation_id=active_reservation_id,
+                    reservation_ttl_seconds=reservation_ttl_seconds,
                 )
                 continue
 
@@ -1226,7 +1329,7 @@ def _publish_artifact_package_three_phase(
                 )
             db.commit()
             db.refresh(package)
-            return package
+            return package, True
         raise ConflictError("Artifact publication exceeded retry attempts")
     except Exception as exc:
         _cleanup_failed_three_phase_publication(
@@ -1425,6 +1528,22 @@ def artifact_storage_usage(
     )
 
 
+def open_package_blob_stream_by_key(
+    storage: ObjectStorage,
+    storage_key: str,
+    *,
+    chunk_size: int = DEFAULT_COPY_CHUNK_SIZE,
+) -> Iterator[bytes]:
+    """Pre-probe a blob's first chunk by storage key without touching a DB session."""
+
+    stream = _probed_blob_chunks(storage, storage_key, chunk_size=chunk_size)
+    try:
+        next(stream)
+    except ObjectNotFoundError as exc:
+        raise NotFoundError("Package file payload not found in object storage") from exc
+    return stream
+
+
 def open_package_blob_stream(
     storage: ObjectStorage,
     blob: ArtifactBlob | None,
@@ -1435,12 +1554,11 @@ def open_package_blob_stream(
 
     if blob is None or blob.status == "purged":
         raise ConflictError("Package file payload is no longer available")
-    stream = _probed_blob_chunks(storage, blob.storage_key, chunk_size=chunk_size)
-    try:
-        next(stream)
-    except ObjectNotFoundError as exc:
-        raise NotFoundError("Package file payload not found in object storage") from exc
-    return stream
+    return open_package_blob_stream_by_key(
+        storage,
+        blob.storage_key,
+        chunk_size=chunk_size,
+    )
 
 
 def _probed_blob_chunks(
@@ -1499,6 +1617,34 @@ def iter_package_file(
     )
 
 
+def _package_verify_targets(package: ArtifactPackage) -> list[tuple[str, str, int]]:
+    _require_package_payload_available(package)
+    return [
+        (
+            package.manifest_blob.storage_key,
+            package.manifest_digest,
+            len(canonical_json_bytes(package.manifest)),
+        ),
+        *(
+            (item.blob.storage_key, item.checksum_sha256, item.size_bytes)
+            for item in package.files
+        ),
+    ]
+
+
+def _verify_storage_targets(
+    storage: ObjectStorage,
+    targets: Sequence[tuple[str, str, int]],
+) -> None:
+    for storage_key, expected_digest, expected_size in targets:
+        _verify_storage_blob(
+            storage,
+            storage_key,
+            checksum_sha256=expected_digest,
+            size_bytes=expected_size,
+        )
+
+
 def verify_artifact_package(
     db: Session,
     storage: ObjectStorage,
@@ -1507,21 +1653,121 @@ def verify_artifact_package(
     package_id: int,
 ) -> ArtifactPackage:
     package = get_artifact_package(db, project_id=project_id, package_id=package_id)
-    _require_package_payload_available(package)
-    _verify_storage_blob(
-        storage,
-        package.manifest_blob.storage_key,
-        checksum_sha256=package.manifest_digest,
-        size_bytes=len(canonical_json_bytes(package.manifest)),
-    )
-    for item in package.files:
-        _verify_storage_blob(
-            storage,
-            item.blob.storage_key,
-            checksum_sha256=item.checksum_sha256,
-            size_bytes=item.size_bytes,
-        )
+    _verify_storage_targets(storage, _package_verify_targets(package))
     return package
+
+
+def _check_base_model_revision_conflict(
+    db: Session,
+    *,
+    project_id: int,
+    data: BaseModelCatalogFields,
+    manifest_digest: str,
+) -> None:
+    existing = (
+        db.query(BaseModelAsset)
+        .filter(
+            BaseModelAsset.project_id == project_id,
+            BaseModelAsset.provider == data.provider,
+            BaseModelAsset.source_model_id == data.source_model_id,
+            BaseModelAsset.exact_revision == data.exact_revision,
+        )
+        .first()
+    )
+    if (
+        existing is not None
+        and existing.package is not None
+        and existing.package.manifest_digest != manifest_digest
+    ):
+        raise ConflictError("This exact base-model revision has different package bytes")
+
+
+def _reclaim_rejected_base_model_package(
+    db: Session,
+    storage: ObjectStorage,
+    *,
+    workspace_id: int,
+    package_id: int,
+    actor_user_id: int | None,
+    reason: str,
+) -> None:
+    """Archive, purge, and reclaim unique blobs of a newly created rejected package."""
+
+    db.rollback()
+    try:
+        artifact_quota.lock_workspace_artifact_quota(
+            db,
+            workspace_id=workspace_id,
+        )
+        retention = _locked_package_retention(db, package_id)
+        package = db.get(ArtifactPackage, package_id)
+        if package is None or _package_retention_blockers(db, package):
+            db.rollback()
+            return
+        effective_now = datetime.now(UTC)
+        if retention.archived_at is None:
+            retention.archived_at = effective_now
+            retention.archived_by_user_id = actor_user_id
+            retention.archive_reason = reason
+            retention.purge_after = effective_now
+        if retention.purged_at is None:
+            retention.purged_at = effective_now
+            retention.purged_by_user_id = actor_user_id
+            retention.purge_reason = reason
+        retention.updated_by_user_id = actor_user_id
+        retention.updated_at = max(
+            effective_now,
+            _as_utc(retention.updated_at) + timedelta(microseconds=1),
+        )
+        blob_ids = sorted(
+            {
+                package.manifest_blob_id,
+                *(item.blob_id for item in package.files),
+            }
+        )
+        db.flush()
+        reclaimed_bytes = 0
+        blobs = (
+            db.query(ArtifactBlob)
+            .filter(
+                ArtifactBlob.workspace_id == workspace_id,
+                ArtifactBlob.id.in_(blob_ids),
+                ArtifactBlob.status == "ready",
+            )
+            .order_by(ArtifactBlob.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        for blob in blobs:
+            if _blob_has_live_package_reference(db, blob.id):
+                continue
+            try:
+                storage.delete(blob.storage_key)
+            except (OSError, ObjectStorageError) as exc:
+                logger.warning(
+                    "Skipping rejected base-model blob %s (%s) after storage delete failure: %s",
+                    blob.id,
+                    blob.storage_key,
+                    exc,
+                )
+                continue
+            blob.status = "purged"
+            reclaimed_bytes += blob.size_bytes
+        if reclaimed_bytes:
+            artifact_quota.record_reclaimed_artifact_bytes(
+                db,
+                workspace_id=workspace_id,
+                reclaimed_bytes=reclaimed_bytes,
+            )
+        db.flush()
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "Failed to reclaim rejected base-model package %s",
+            package_id,
+        )
 
 
 def publish_uploaded_base_model(
@@ -1532,12 +1778,13 @@ def publish_uploaded_base_model(
     data: BaseModelUploadCreate,
     sources: Sequence[BinaryIO],
     actor_user_id: int | None,
+    authorize_write: Callable[[], None] | None = None,
 ) -> BaseModelAsset:
     """Publish uploaded base-model files and register their exact revision."""
 
     if len(sources) != len(data.files):
         raise ValidationError("Each base-model file descriptor requires one upload")
-    package = publish_artifact_package(
+    package, package_created = _publish_artifact_package_with_status(
         db,
         storage,
         project_id=project_id,
@@ -1573,21 +1820,40 @@ def publish_uploaded_base_model(
             data,
             prepared,
         ),
+        pre_publish_check=lambda digest: _check_base_model_revision_conflict(
+            db,
+            project_id=project_id,
+            data=data,
+            manifest_digest=digest,
+        ),
+        authorize_write=authorize_write,
     )
-    verify_artifact_package(
-        db,
-        storage,
-        project_id=project_id,
-        package_id=package.id,
-    )
-    return _register_base_model_asset(
-        db,
-        project_id=project_id,
-        package=package,
-        data=data,
-        actor_user_id=actor_user_id,
-        action="uploaded",
-    )
+    package_id = package.id
+    workspace_id = package.workspace_id
+    verify_targets = _package_verify_targets(package)
+    db.rollback()
+    try:
+        _verify_storage_targets(storage, verify_targets)
+        return _register_base_model_asset(
+            db,
+            project_id=project_id,
+            package_id=package_id,
+            data=data,
+            actor_user_id=actor_user_id,
+            action="uploaded",
+            authorize_write=authorize_write,
+        )
+    except Exception:
+        if package_created:
+            _reclaim_rejected_base_model_package(
+                db,
+                storage,
+                workspace_id=workspace_id,
+                package_id=package_id,
+                actor_user_id=actor_user_id,
+                reason="Rolled back rejected base-model upload",
+            )
+        raise
 
 
 def import_base_model_from_package(
@@ -1597,6 +1863,7 @@ def import_base_model_from_package(
     project_id: int,
     data: BaseModelImportCreate,
     actor_user_id: int | None,
+    authorize_write: Callable[[], None] | None = None,
 ) -> BaseModelAsset:
     """Catalog an existing ready package under new immutable base-model metadata.
 
@@ -1623,67 +1890,112 @@ def import_base_model_from_package(
         or source_access.execution_only and not requested_access.execution_only
     ):
         raise ConflictError("A base-model import cannot broaden source package access")
-    verify_artifact_package(
-        db,
-        storage,
-        project_id=project_id,
-        package_id=source_package.id,
-    )
+    source_verify_targets = _package_verify_targets(source_package)
+    source_package_id = source_package.id
+    source_package_format = source_package.package_format
+    source_loader_policy = source_package.loader_policy
+    source_task_contract = dict(source_package.task_contract or {})
+    source_runtime = dict(source_package.runtime or {})
+    source_lineage_artifact_id = source_package.lineage_artifact_id
+    source_file_specs = [
+        (
+            item.relative_path,
+            item.blob.storage_key,
+            item.role,
+            item.content_type,
+            item.checksum_sha256,
+            item.size_bytes,
+            dict(item.metadata_ or {}),
+        )
+        for item in source_package.files
+    ]
+    if authorize_write is not None:
+        db.rollback()
+    _verify_storage_targets(storage, source_verify_targets)
 
-    package = publish_artifact_package(
+    package, package_created = _publish_artifact_package_with_status(
         db,
         storage,
         project_id=project_id,
         data=ArtifactPackageCreate(
             package_kind="base_model",
-            package_format=source_package.package_format,
+            package_format=source_package_format,
             display_name=data.display_name,
             model_family=data.model_family,
             model_type=data.model_type,
             readiness="ready",
             deployable=True,
-            loader_policy=source_package.loader_policy,
-            task_contract=source_package.task_contract,
+            loader_policy=source_loader_policy,
+            task_contract=source_task_contract,
             sensitivity="restricted" if data.access_mode == "manager_only" else "project",
             license_info=_base_model_license_info(data),
-            runtime=source_package.runtime,
+            runtime=source_runtime,
             metadata=_base_model_package_metadata(data),
             references=[
                 ArtifactPackageReferenceCreate(
-                    target_package_id=source_package.id,
+                    target_package_id=source_package_id,
                     relationship_type="imported_from",
                 )
             ],
         ),
         files=[
             PackageFileUpload(
-                relative_path=item.relative_path,
-                source=_IteratorBinaryReader(storage.iter_bytes(item.blob.storage_key)),
-                role=item.role,
-                content_type=item.content_type,
-                expected_checksum_sha256=item.checksum_sha256,
-                expected_size_bytes=item.size_bytes,
-                metadata=item.metadata_,
+                relative_path=relative_path,
+                source=_IteratorBinaryReader(
+                    lambda key=storage_key: storage.iter_bytes(key)
+                ),
+                role=role,
+                content_type=content_type,
+                expected_checksum_sha256=checksum_sha256,
+                expected_size_bytes=size_bytes,
+                metadata=metadata,
             )
-            for item in source_package.files
+            for (
+                relative_path,
+                storage_key,
+                role,
+                content_type,
+                checksum_sha256,
+                size_bytes,
+                metadata,
+            ) in source_file_specs
         ],
         actor_user_id=actor_user_id,
-        upstream_lineage_artifact_ids=(source_package.lineage_artifact_id,),
+        upstream_lineage_artifact_ids=(source_lineage_artifact_id,),
+        pre_publish_check=lambda digest: _check_base_model_revision_conflict(
+            db,
+            project_id=project_id,
+            data=data,
+            manifest_digest=digest,
+        ),
+        authorize_write=authorize_write,
     )
-    verify_artifact_package(
-        db,
-        storage,
-        project_id=project_id,
-        package_id=package.id,
-    )
-    return _register_base_model_asset(
-        db,
-        project_id=project_id,
-        package=package,
-        data=data,
-        actor_user_id=actor_user_id,
-        action="imported",
-    )
+    package_id = package.id
+    workspace_id = package.workspace_id
+    verify_targets = _package_verify_targets(package)
+    db.rollback()
+    try:
+        _verify_storage_targets(storage, verify_targets)
+        return _register_base_model_asset(
+            db,
+            project_id=project_id,
+            package_id=package_id,
+            data=data,
+            actor_user_id=actor_user_id,
+            action="imported",
+            authorize_write=authorize_write,
+        )
+    except Exception:
+        if package_created:
+            _reclaim_rejected_base_model_package(
+                db,
+                storage,
+                workspace_id=workspace_id,
+                package_id=package_id,
+                actor_user_id=actor_user_id,
+                reason="Rolled back rejected base-model import",
+            )
+        raise
 
 
 def get_base_model_asset(
@@ -2153,7 +2465,16 @@ def garbage_collect_artifact_blobs(
     for blob in candidates:
         if _blob_has_live_package_reference(db, blob.id):
             continue
-        storage.delete(blob.storage_key)
+        try:
+            storage.delete(blob.storage_key)
+        except (OSError, ObjectStorageError) as exc:
+            logger.warning(
+                "Skipping artifact blob %s (%s) during GC after storage delete failure: %s",
+                blob.id,
+                blob.storage_key,
+                exc,
+            )
+            continue
         if _blob_has_any_package_reference(db, blob.id):
             blob.status = "purged"
         else:
@@ -2200,9 +2521,10 @@ def sweep_unregistered_artifact_objects(
     workspaces = db.query(Workspace.id).order_by(Workspace.id)
     if workspace_id is not None:
         workspaces = workspaces.filter(Workspace.id == workspace_id)
+    workspace_ids = [candidate_workspace_id for (candidate_workspace_id,) in workspaces.all()]
     reclaimed = 0
     bounded_limit = min(max(limit, 1), 10_000)
-    for (candidate_workspace_id,) in workspaces.all():
+    for candidate_workspace_id in workspace_ids:
         prefixes = [
             workspace_blob_prefix(candidate_workspace_id) + "/",
             f"workspaces/{candidate_workspace_id}/inference/",
@@ -2218,22 +2540,36 @@ def sweep_unregistered_artifact_objects(
                     f"projects/{project_id}/documents/",
                 ]
             )
+        if commit_batches:
+            # Close the read transaction before listing object storage.
+            db.rollback()
         candidates = []
         for prefix in prefixes:
+            listed_items = []
             for item in storage.list_objects(prefix):
                 if should_stop is not None and should_stop():
                     return reclaimed
                 if not item.key.startswith(prefix) or _as_utc(item.last_modified) > cutoff:
                     continue
-                if not storage_key_is_referenced(db, item.key, include_purged_blobs=False):
-                    candidates.append(item.key)
+                listed_items.append(item.key)
+            for key in listed_items:
+                if should_stop is not None and should_stop():
+                    return reclaimed
+                # Pre-scan without ArtifactBlob FOR UPDATE locks so canonical
+                # lock order (WorkspaceArtifactQuota -> ArtifactBlob) is kept.
+                if not storage_key_is_referenced(
+                    db, key, include_purged_blobs=False, lock_blobs=False
+                ):
+                    candidates.append(key)
                     if len(candidates) + reclaimed >= bounded_limit:
                         break
+            if commit_batches:
+                db.rollback()
             if len(candidates) + reclaimed >= bounded_limit:
                 break
         if not candidates:
             if commit_batches:
-                db.commit()
+                db.rollback()
             continue
         artifact_quota.lock_workspace_artifact_quota(db, workspace_id=candidate_workspace_id)
         for key in candidates:
@@ -2244,19 +2580,39 @@ def sweep_unregistered_artifact_objects(
             modified_at = object_last_modified(storage, key)
             if modified_at is None or modified_at > cutoff:
                 continue
-            if not storage_key_is_referenced(db, key, include_purged_blobs=False):
-                storage.delete(key)
+            if not storage_key_is_referenced(
+                db, key, include_purged_blobs=False, lock_blobs=True
+            ):
+                try:
+                    storage.delete(key)
+                except (OSError, ObjectStorageError) as exc:
+                    logger.warning(
+                        "Skipping unregistered object %s during sweep after delete failure: %s",
+                        key,
+                        exc,
+                    )
+                    continue
                 reclaimed += 1
         if commit_batches:
             db.commit()
         if reclaimed >= bounded_limit:
             return reclaimed
     if workspace_id is None:
+        if commit_batches:
+            db.rollback()
         for item in storage.list_objects("runtime-preflight/"):
             if should_stop is not None and should_stop():
                 break
             if item.key.startswith("runtime-preflight/") and _as_utc(item.last_modified) <= cutoff:
-                storage.delete(item.key)
+                try:
+                    storage.delete(item.key)
+                except (OSError, ObjectStorageError) as exc:
+                    logger.warning(
+                        "Skipping stale preflight object %s during sweep after delete failure: %s",
+                        item.key,
+                        exc,
+                    )
+                    continue
                 reclaimed += 1
                 if reclaimed >= bounded_limit:
                     break
@@ -2293,12 +2649,14 @@ def garbage_collect_purged_package_payloads(
         .with_for_update(skip_locked=True)
         .all()
     )
+    processed_count = 0
     for retention in retentions:
         checkpoints = (
             db.query(ModelCheckpoint)
             .filter(ModelCheckpoint.package_id == retention.package_id)
             .all()
         )
+        all_deleted = True
         for checkpoint in checkpoints:
             storage_key = checkpoint.artifact.storage_key
             content_addressed = (
@@ -2307,11 +2665,22 @@ def garbage_collect_purged_package_payloads(
                 .first()
             )
             if content_addressed is None:
-                storage.delete(storage_key)
-        retention.payload_gc_processed_at = datetime.now(UTC)
+                try:
+                    storage.delete(storage_key)
+                except (OSError, ObjectStorageError) as exc:
+                    all_deleted = False
+                    logger.warning(
+                        "Skipping legacy payload %s for purged package %s after delete failure: %s",
+                        storage_key,
+                        retention.package_id,
+                        exc,
+                    )
+        if all_deleted:
+            retention.payload_gc_processed_at = datetime.now(UTC)
+            processed_count += 1
     db.flush()
     return PurgedPackagePayloadCollectionResult(
-        processed_package_count=len(retentions),
+        processed_package_count=processed_count,
         last_scanned_retention_id=retentions[-1].id if retentions else None,
     )
 
@@ -2352,12 +2721,22 @@ def _package_retention_blockers(
     """Return fail-closed protection categories without leaking foreign project IDs."""
 
     # Lazy imports keep the immutable artifact model usable without forcing the
-    # training and inference modules to import during standalone storage tools.
+    # training, inference, and workflow modules to import during standalone storage tools.
     from al_medlit.inference.models import InferenceRun
+    from al_medlit.model_artifacts.models import ArtifactStorageReservation
     from al_medlit.training.models import (
         ModelCheckpoint,
         ModelCheckpointPin,
         ModelReleaseAlias,
+        TrainingJobArtifact,
+    )
+    from al_medlit.workflow.models import (
+        DatasetVersion,
+        FeedbackSetVersion,
+        LabelSetVersion,
+        ModelEvaluation,
+        ModelVersion,
+        TrainingDatasetVersion,
     )
 
     retention = _locked_package_retention(db, package.id)
@@ -2423,6 +2802,58 @@ def _package_retention_blockers(
     )
     if active_base_model:
         blockers.append("active base-model catalog entry")
+    active_reservation = (
+        db.query(ArtifactStorageReservation.id)
+        .filter(
+            ArtifactStorageReservation.artifact_package_id == package.id,
+            ArtifactStorageReservation.status == "active",
+        )
+        .first()
+    )
+    if active_reservation:
+        blockers.append("active storage reservation")
+    if (
+        db.query(TrainingJobArtifact.id)
+        .filter(TrainingJobArtifact.package_id == package.id)
+        .first()
+    ):
+        blockers.append("training job artifact")
+    if (
+        db.query(ModelVersion.id)
+        .filter(ModelVersion.checkpoint_package_id == package.id)
+        .first()
+    ):
+        blockers.append("registered model version")
+    if (
+        db.query(DatasetVersion.id)
+        .filter(DatasetVersion.artifact_package_id == package.id)
+        .first()
+    ):
+        blockers.append("dataset version")
+    if (
+        db.query(LabelSetVersion.id)
+        .filter(LabelSetVersion.artifact_package_id == package.id)
+        .first()
+    ):
+        blockers.append("label set version")
+    if (
+        db.query(TrainingDatasetVersion.id)
+        .filter(TrainingDatasetVersion.artifact_package_id == package.id)
+        .first()
+    ):
+        blockers.append("training dataset version")
+    if (
+        db.query(FeedbackSetVersion.id)
+        .filter(FeedbackSetVersion.artifact_package_id == package.id)
+        .first()
+    ):
+        blockers.append("feedback set version")
+    if (
+        db.query(ModelEvaluation.id)
+        .filter(ModelEvaluation.artifact_package_id == package.id)
+        .first()
+    ):
+        blockers.append("model evaluation")
     return blockers
 
 
@@ -2493,23 +2924,27 @@ def migrate_legacy_checkpoints(
     actor_user_id: int | None,
     checkpoint_id: int | None = None,
     limit: int = 100,
+    authorize_write: Callable[[], None] | None = None,
 ) -> LegacyCheckpointMigrationRead:
     """Wrap legacy checkpoint ZIP bytes without extracting or rewriting them."""
 
     # Imported lazily to avoid coupling artifact model registration to training.
     from al_medlit.training.models import ModelCheckpoint
 
-    query = db.query(ModelCheckpoint).filter(ModelCheckpoint.project_id == project_id)
+    query = db.query(ModelCheckpoint.id).filter(ModelCheckpoint.project_id == project_id)
     if checkpoint_id is not None:
         query = query.filter(ModelCheckpoint.id == checkpoint_id)
     else:
         query = query.filter(ModelCheckpoint.readiness == "legacy_unverified")
-    checkpoints = query.order_by(ModelCheckpoint.id).limit(limit).all()
-    if checkpoint_id is not None and not checkpoints:
+    checkpoint_ids = [row_id for (row_id,) in query.order_by(ModelCheckpoint.id).limit(limit).all()]
+    if checkpoint_id is not None and not checkpoint_ids:
         raise NotFoundError("Model checkpoint not found in project")
 
     items: list[LegacyCheckpointMigrationItemRead] = []
-    for checkpoint in checkpoints:
+    for current_checkpoint_id in checkpoint_ids:
+        checkpoint = db.get(ModelCheckpoint, current_checkpoint_id)
+        if checkpoint is None or checkpoint.project_id != project_id:
+            continue
         if checkpoint.package_id is not None:
             package = db.get(ArtifactPackage, checkpoint.package_id)
             if package is not None and package.package_format == "legacy_zip":
@@ -2532,6 +2967,17 @@ def migrate_legacy_checkpoints(
             continue
 
         artifact = checkpoint.artifact
+        cp_id = checkpoint.id
+        cp_model_type = checkpoint.model_type
+        cp_task_contract_key = checkpoint.task_contract_key
+        cp_task_contract_version = checkpoint.task_contract_version
+        artifact_id = artifact.id
+        artifact_storage_key = artifact.storage_key
+        artifact_content_hash = artifact.content_hash
+        artifact_size_bytes = artifact.size_bytes
+        if authorize_write is not None:
+            db.rollback()
+
         package = publish_artifact_package(
             db,
             storage,
@@ -2539,63 +2985,63 @@ def migrate_legacy_checkpoints(
             data=ArtifactPackageCreate(
                 package_kind="trained_model",
                 package_format="legacy_zip",
-                display_name=f"Legacy checkpoint {checkpoint.id}",
-                model_family=_legacy_model_family(checkpoint.model_type),
-                model_type=checkpoint.model_type,
+                display_name=f"Legacy checkpoint {cp_id}",
+                model_family=_legacy_model_family(cp_model_type),
+                model_type=cp_model_type,
                 readiness="legacy_unverified",
                 deployable=False,
                 loader_policy="isolated_internal",
                 task_contract={
-                    "key": checkpoint.task_contract_key,
-                    "version": checkpoint.task_contract_version,
+                    "key": cp_task_contract_key,
+                    "version": cp_task_contract_version,
                 },
                 sensitivity="project",
                 metadata={
-                    "legacy_checkpoint_id": checkpoint.id,
-                    "legacy_lineage_artifact_id": artifact.id,
+                    "legacy_checkpoint_id": cp_id,
+                    "legacy_lineage_artifact_id": artifact_id,
                 },
             ),
             files=[
                 PackageFileUpload(
                     relative_path="checkpoint.zip",
-                    source=_IteratorBinaryReader(storage.iter_bytes(artifact.storage_key)),
+                    source=_IteratorBinaryReader(
+                        lambda key=artifact_storage_key: storage.iter_bytes(key)
+                    ),
                     role="legacy_checkpoint_archive",
                     content_type="application/zip",
-                    expected_checksum_sha256=artifact.content_hash,
-                    expected_size_bytes=artifact.size_bytes,
+                    expected_checksum_sha256=artifact_content_hash,
+                    expected_size_bytes=artifact_size_bytes,
                 )
             ],
             actor_user_id=actor_user_id,
-            upstream_lineage_artifact_ids=(artifact.id,),
+            upstream_lineage_artifact_ids=(artifact_id,),
+            authorize_write=authorize_write,
         )
-        verify_artifact_package(
-            db,
-            storage,
-            project_id=project_id,
-            package_id=package.id,
-        )
+        migrated_package_id = package.id
+        package_file = package.files[0]
+        checksum_sha256 = package_file.checksum_sha256
+        size_bytes = package_file.size_bytes
+        verify_targets = _package_verify_targets(package)
+        db.rollback()
+        _verify_storage_targets(storage, verify_targets)
+        if authorize_write is not None:
+            authorize_write()
         result = db.execute(
             update(ModelCheckpoint)
             .where(
-                ModelCheckpoint.id == checkpoint.id,
+                ModelCheckpoint.id == cp_id,
                 ModelCheckpoint.package_id.is_(None),
             )
-            .values(package_id=package.id, readiness="legacy_unverified")
+            .values(package_id=migrated_package_id, readiness="legacy_unverified")
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
             db.rollback()
             raise ConflictError("Legacy checkpoint was concurrently migrated")
-        db.expire(checkpoint)
-        migrated_checkpoint_id = checkpoint.id
-        migrated_package_id = package.id
-        package_file = package.files[0]
-        checksum_sha256 = package_file.checksum_sha256
-        size_bytes = package_file.size_bytes
         db.commit()
         items.append(
             LegacyCheckpointMigrationItemRead(
-                checkpoint_id=migrated_checkpoint_id,
+                checkpoint_id=cp_id,
                 package_id=migrated_package_id,
                 checksum_sha256=checksum_sha256,
                 size_bytes=size_bytes,
@@ -2614,25 +3060,35 @@ def _register_base_model_asset(
     db: Session,
     *,
     project_id: int,
-    package: ArtifactPackage,
+    package: ArtifactPackage | None = None,
+    package_id: int | None = None,
     data: BaseModelCatalogFields,
     actor_user_id: int | None,
     action: str,
+    authorize_write: Callable[[], None] | None = None,
 ) -> BaseModelAsset:
+    if authorize_write is not None:
+        authorize_write()
+    target_package_id = package.id if package is not None else package_id
+    if target_package_id is None:
+        raise ConflictError("Base model assets require a ready project base-model package")
     project = db.get(Project, project_id)
     if project is None:
         raise NotFoundError("Project not found")
-    retention = _locked_package_retention(db, package.id)
+    retention = _locked_package_retention(db, target_package_id)
+    loaded_package = db.get(ArtifactPackage, target_package_id)
     if (
-        package.project_id != project_id
-        or package.workspace_id != project.workspace_id
-        or package.package_kind != "base_model"
-        or package.readiness != "ready"
-        or not package.deployable
+        loaded_package is None
+        or loaded_package.project_id != project_id
+        or loaded_package.workspace_id != project.workspace_id
+        or loaded_package.package_kind != "base_model"
+        or loaded_package.readiness != "ready"
+        or not loaded_package.deployable
         or retention.archived_at is not None
         or retention.purged_at is not None
     ):
         raise ConflictError("Base model assets require a ready project base-model package")
+    package = loaded_package
     existing = (
         db.query(BaseModelAsset)
         .filter(
@@ -2737,6 +3193,32 @@ def _legacy_model_family(model_type: str) -> str | None:
     return "deep_learning"
 
 
+def _validate_content_type(value: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 120
+        or not value.isascii()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise ValidationError("Invalid package file content type")
+
+
+def _validate_no_path_prefix_collisions(paths: Iterable[str]) -> None:
+    path_set = set(paths)
+    for relative_path in path_set:
+        parent = PurePosixPath(relative_path).parent
+        while str(parent) not in {".", ""}:
+            parent_str = str(parent)
+            if parent_str in path_set:
+                raise ValidationError(
+                    f"Package file path {relative_path!r} conflicts with file {parent_str!r}"
+                )
+            if parent.parent == parent:
+                break
+            parent = parent.parent
+
+
 def _prepare_files(
     files: Sequence[PackageFileUpload],
     *,
@@ -2754,23 +3236,23 @@ def _prepare_files(
         cleanup_tracker = None
 
     paths: set[str] = set()
+    normalized_paths: list[str] = []
     prepared: list[_PreparedFile] = []
     total_size = 0
     try:
-        for index, upload in enumerate(files):
+        for upload in files:
             relative_path = validate_relative_path(upload.relative_path)
             if relative_path in paths:
                 raise ValidationError(f"Duplicate package file path: {relative_path!r}")
             paths.add(relative_path)
+            normalized_paths.append(relative_path)
+        _validate_no_path_prefix_collisions(paths)
+        for index, (upload, relative_path) in enumerate(
+            zip(files, normalized_paths, strict=True)
+        ):
             if not IDENTIFIER_RE.fullmatch(upload.role) or len(upload.role) > 80:
                 raise ValidationError(f"Invalid package file role: {upload.role!r}")
-            if (
-                not upload.content_type
-                or len(upload.content_type) > 120
-                or "\r" in upload.content_type
-                or "\n" in upload.content_type
-            ):
-                raise ValidationError("Invalid package file content type")
+            _validate_content_type(upload.content_type)
             if upload.expected_checksum_sha256 is not None and not SHA256_RE.fullmatch(
                 upload.expected_checksum_sha256
             ):
@@ -2849,6 +3331,8 @@ def _open_source(source: bytes | bytearray | BinaryIO | str | Path) -> tuple[Bin
         return _BytesReader(source), False
     if isinstance(source, bytearray):
         return _BytesReader(bytes(source)), False
+    if isinstance(source, _IteratorBinaryReader):
+        return source, True
     if isinstance(source, (str, Path)):
         path = Path(source)
         if path.is_symlink() or not path.is_file():
@@ -3636,29 +4120,98 @@ class _BytesReader:
         return chunk
 
 
-class _IteratorBinaryReader:
-    """Adapt an object-store chunk iterator to the binary ``read`` contract."""
+class _HeartbeatBinaryReader:
+    """Wrap a binary stream and periodically invoke a heartbeat during reads."""
 
-    def __init__(self, chunks: Iterator[bytes]) -> None:
-        self._chunks = iter(chunks)
-        self._buffer = bytearray()
-        self._exhausted = False
+    def __init__(
+        self,
+        stream: BinaryIO,
+        *,
+        on_heartbeat: Callable[[], None],
+        interval_seconds: float,
+    ) -> None:
+        self._stream = stream
+        self._on_heartbeat = on_heartbeat
+        self._interval_seconds = max(1.0, interval_seconds)
+        self._last_heartbeat = time.monotonic()
 
     def read(self, size: int = -1) -> bytes:
-        if size == 0:
+        now = time.monotonic()
+        if now - self._last_heartbeat >= self._interval_seconds:
+            self._on_heartbeat()
+            self._last_heartbeat = time.monotonic()
+        return self._stream.read(size)
+
+
+class _IteratorBinaryReader:
+    """Adapt an object-store chunk iterator (or lazy factory) to binary ``read``."""
+
+    def __init__(
+        self,
+        chunks: Iterator[bytes] | Callable[[], Iterator[bytes]],
+    ) -> None:
+        if callable(chunks):
+            self._chunks_factory: Callable[[], Iterator[bytes]] | None = chunks
+            self._chunks: Iterator[bytes] | None = None
+        else:
+            self._chunks_factory = None
+            self._chunks = iter(chunks)
+        self._buffer = bytearray()
+        self._exhausted = False
+        self._closed = False
+
+    def _ensure_open(self) -> Iterator[bytes] | None:
+        if self._closed or self._exhausted:
+            return None
+        if self._chunks is None:
+            if self._chunks_factory is None:
+                self._exhausted = True
+                return None
+            self._chunks = iter(self._chunks_factory())
+        return self._chunks
+
+    def _close_chunks(self) -> None:
+        chunks = self._chunks
+        self._chunks = None
+        if chunks is not None:
+            close_fn = getattr(chunks, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def close(self) -> None:
+        self._closed = True
+        self._exhausted = True
+        self._buffer.clear()
+        self._close_chunks()
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed or size == 0:
             return b""
         if size < 0:
-            for chunk in self._chunks:
-                self._buffer.extend(chunk)
-            self._exhausted = True
+            chunks = self._ensure_open()
+            if chunks is not None:
+                try:
+                    for chunk in chunks:
+                        self._buffer.extend(chunk)
+                finally:
+                    self._exhausted = True
+                    self._close_chunks()
             result = bytes(self._buffer)
             self._buffer.clear()
             return result
         while len(self._buffer) < size and not self._exhausted:
+            chunks = self._ensure_open()
+            if chunks is None:
+                break
             try:
-                self._buffer.extend(next(self._chunks))
+                self._buffer.extend(next(chunks))
             except StopIteration:
                 self._exhausted = True
+                self._close_chunks()
+            except BaseException:
+                self._exhausted = True
+                self._close_chunks()
+                raise
         result = bytes(self._buffer[:size])
         del self._buffer[:size]
         return result
