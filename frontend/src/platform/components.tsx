@@ -48,9 +48,10 @@ const TERM_LABELS: Record<string, string> = {
 };
 
 const ACRONYMS: Record<string, string> = {
-  api: "API", cpu: "CPU", csv: "CSV", f1: "F1", gpu: "GPU", id: "ID",
-  json: "JSON", jsonl: "JSONL", llm: "LLM", ml: "ML", ner: "NER", nlp: "NLP",
-  pmid: "PMID", pmc: "PMC", sha256: "SHA-256", tfidf: "TF-IDF", uri: "URI",
+  api: "API", cpu: "CPU", csv: "CSV", f1: "F1", gpu: "GPU", hpc: "HPC",
+  iaa: "IAA", id: "ID", ipw: "IPW", json: "JSON", jsonl: "JSONL", llm: "LLM",
+  ml: "ML", ner: "NER", nlp: "NLP", pmid: "PMID", pmc: "PMC",
+  sha256: "SHA-256", tfidf: "TF-IDF", ucb: "UCB", uri: "URI",
 };
 
 export function statusVariant(status: string): StatusTone {

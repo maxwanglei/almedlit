@@ -1239,7 +1239,7 @@ export default function LearningScreen({
             detail="Create at least one source dataset version and task version before running active-learning acquisition."
           />
         ) : (
-          <div className="platform-settings-form">
+          <div className="platform-settings-form platform-learning-form">
             <div className="platform-form-grid">
               <label>
                 <span>Dataset version</span>
@@ -1712,7 +1712,7 @@ export default function LearningScreen({
             detail="Close a positive-propensity annotation round, with every sampled item submitted, before evaluating error certificates."
           />
         ) : (
-          <div className="platform-settings-form">
+          <div className="platform-settings-form platform-learning-form">
             <fieldset
               className="platform-module-options"
               role="radiogroup"

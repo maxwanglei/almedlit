@@ -8,8 +8,8 @@
     "Segoe UI",
     sans-serif
   );
-  --font-reading: Georgia, "Times New Roman", serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-reading: var(--ae-font-sans);
+  --font-mono: var(--ae-font-mono);
   --annotation-label-1: #36583d;
   --annotation-label-2: #8e3a3a;
   --annotation-label-3: #8a6d2a;
@@ -109,7 +109,6 @@
   background: var(--surface-canvas);
   color-scheme: light;
   font-family: var(--font-ui);
-  font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
 
@@ -1520,7 +1519,7 @@
 }
 
 .platform-table code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
 }
 
@@ -1909,7 +1908,7 @@
   background: var(--surface-muted);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.5;
   white-space: pre-wrap;
@@ -2861,11 +2860,6 @@ select:disabled {
 :where([popover]:has([role="listbox"])) {
   opacity: 1 !important;
   animation: none !important;
-}
-
-:where([popover]:has([role="listbox"]) > [role="dialog"]),
-:where([popover] [role="listbox"]) {
-  background: var(--surface-raised) !important;
 }
 
 :where([popover]:has([role="listbox"]) > [role="dialog"]) {

@@ -335,7 +335,14 @@ export default function InferenceScreen({ projectId, data, currentUserId, canRev
             <label><span>Trained model</span><NativeSelect required name="prediction-model" value={modelVersionId || ""} onChange={(event) => { const next = Number(event.target.value); setModelVersionId(next); saveDraft({ modelVersionId: next }); }}>
               <option value="">Select a model</option>{compatibleModels.map((version) => <option key={version.id} value={version.id}>{modelName(version.id)}</option>)}
             </NativeSelect></label>
-          </> : <dl><dt>Prediction run</dt><dd>{name}</dd><dt>Source dataset</dt><dd>{datasetName(datasetVersionId)}</dd><dt>Trained model</dt><dd>{modelName(modelVersionId)}</dd><dt>Examples to predict</dt><dd>{datasets.find((item) => item.id === datasetVersionId)?.item_count ?? 0}</dd></dl>}
+          </> : (
+            <dl className="platform-review-grid">
+              <div><dt>Prediction run</dt><dd>{name}</dd></div>
+              <div><dt>Source dataset</dt><dd>{datasetName(datasetVersionId)}</dd></div>
+              <div><dt>Trained model</dt><dd>{modelName(modelVersionId)}</dd></div>
+              <div><dt>Examples to predict</dt><dd>{datasets.find((item) => item.id === datasetVersionId)?.item_count ?? 0}</dd></div>
+            </dl>
+          )}
           <div className="platform-dialog-actions">{step > 0 ? <Button label="Back" type="button" isDisabled={busy} onClick={() => moveStep(step - 1)} /> : null}<Button label={busyAction === "create" ? "Starting predictions…" : step === 0 ? "Continue to model" : step === 1 ? "Review predictions" : "Run predictions"} type="submit" variant="primary" isDisabled={busy} isLoading={busyAction === "create"} /></div>
         </ValidatedForm>}
     </PlatformSection>

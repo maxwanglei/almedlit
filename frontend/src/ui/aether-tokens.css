@@ -17,6 +17,7 @@
   /* Color — ink (WCAG 2 AA calibrated on pearl & white glass) */
   --ae-ink: #1d1d1f;
   --ae-ink-secondary: #54545a;
+  --ae-ink-2: var(--ae-ink-secondary);
   --ae-ink-tertiary: #5e5e65;
   --ae-ink-placeholder: #73737a;
   --ae-ink-inverse: #f5f5f7;
@@ -77,7 +78,13 @@
   --ae-text-h1: 2rem;
   --ae-text-h2: 1.375rem;
   --ae-text-body: 0.9375rem;
+  --ae-text-control: 0.875rem;
   --ae-text-label: 0.8125rem;
+
+  /* Control geometry */
+  --ae-control-h-sm: 36px;
+  --ae-control-h: 44px;
+  --ae-control-h-lg: 52px;
 
   --ae-tracking-display: -0.022em;
   --ae-tracking-heading: -0.014em;

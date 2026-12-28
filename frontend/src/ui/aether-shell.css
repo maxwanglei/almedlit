@@ -6,6 +6,7 @@
 
 :root {
   --font-ui: var(--ae-font-sans);
+  --font-reading: var(--ae-font-sans);
   --font-mono: var(--ae-font-mono);
   --surface-canvas: var(--ae-bg);
   --surface-raised: rgba(255, 255, 255, 0.88);
@@ -124,7 +125,7 @@ body::before {
 
 .unified-topbar .brand-subtitle {
   margin-top: 1px;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.2;
   color: var(--ae-ink-tertiary);
   white-space: nowrap;
@@ -418,13 +419,56 @@ body::before {
   border: 1px solid var(--ae-hairline);
   border-radius: var(--ae-radius-xl);
   box-shadow: var(--ae-bevel-inset), var(--ae-shadow-floating);
+}
+
+.confirm-dialog {
   padding: 24px;
 }
 
+.platform-dialog {
+  padding: 0;
+}
+
 .platform-dialog > header {
+  padding: 18px 24px;
+  margin-bottom: 0;
   border-bottom: 1px solid var(--ae-hairline);
-  padding-bottom: 14px;
-  margin-bottom: 16px;
+}
+
+.platform-dialog.workspace-access-dialog > header > div {
+  display: grid;
+  align-items: start;
+  gap: 4px;
+}
+
+.workspace-access-dialog > header p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ae-ink-secondary);
+  line-height: 1.45;
+}
+
+.platform-dialog .platform-dialog-form {
+  padding: 20px 24px 24px;
+}
+
+.platform-dialog > .platform-dialog-error {
+  margin: 16px 24px 0;
+}
+
+.platform-dialog-form .platform-dialog-error {
+  margin: 0;
+}
+
+.platform-dialog-form .platform-form-success {
+  margin: 0;
+  padding: 12px 16px;
+  color: var(--ae-success-ink);
+  background: var(--ae-success-surface);
+  border: 1px solid var(--ae-success-border);
+  border-radius: var(--ae-radius-lg);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .platform-dialog h2,
@@ -469,10 +513,12 @@ body::before {
 
 .workspace-access-modes {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   gap: 4px;
+  max-width: calc(100% - 48px);
   padding: 4px;
-  margin-bottom: 12px;
+  margin: 16px 24px 0;
   background: var(--ae-glass);
   border: 1px solid var(--ae-hairline);
   border-radius: var(--ae-radius-full);
@@ -489,6 +535,82 @@ body::before {
   background: rgba(255, 255, 255, 0.65);
   border: 1px solid var(--ae-hairline);
   border-radius: var(--ae-radius-lg);
+}
+
+/* ----- Route & Preload Recovery Actions --------------------------------- */
+
+.recovery-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: var(--ae-control-h, 44px);
+  padding: 0 20px;
+  font-family: var(--ae-font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--ae-ink);
+  background: var(--ae-glass-strong);
+  -webkit-backdrop-filter: var(--ae-blur-soft);
+  backdrop-filter: var(--ae-blur-soft);
+  border: 1px solid var(--ae-hairline);
+  border-radius: var(--ae-radius-full);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
+  transition: transform var(--ae-dur-fast) var(--ae-ease-out),
+    box-shadow var(--ae-dur-med) var(--ae-ease-out),
+    background-color var(--ae-dur-med) var(--ae-ease-out),
+    color var(--ae-dur-med) var(--ae-ease-out),
+    border-color var(--ae-dur-med) var(--ae-ease-out);
+}
+
+.recovery-actions button:hover:not(:disabled) {
+  transform: translateY(-1px);
+  background: var(--ae-raised);
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-raised);
+}
+
+.recovery-actions button:active:not(:disabled) {
+  transform: scale(0.97);
+  box-shadow: var(--ae-bevel-pressed), var(--ae-shadow-resting);
+}
+
+.recovery-actions button:focus-visible {
+  outline: none;
+  box-shadow: var(--ae-bevel-inset), var(--ae-shadow-raised), var(--ae-focus-ring);
+}
+
+.recovery-actions button:first-child {
+  color: var(--ae-ink-inverse);
+  background: var(--ae-ink);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-color: rgba(15, 23, 42, 0.65);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 -1px 0 rgba(0, 0, 0, 0.35) inset,
+    0 10px 24px -8px rgba(15, 23, 42, 0.42);
+}
+
+.recovery-actions button:first-child:hover:not(:disabled) {
+  background: #2c2c30;
+  color: var(--ae-ink-inverse);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.2) inset,
+    0 -1px 0 rgba(0, 0, 0, 0.35) inset,
+    0 14px 28px -8px rgba(15, 23, 42, 0.48);
+}
+
+.recovery-actions button:first-child:active:not(:disabled) {
+  background: #141416;
+  color: var(--ae-ink-inverse);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset,
+    0 6px 14px -6px rgba(15, 23, 42, 0.42);
+}
+
+.recovery-actions button:first-child:focus-visible {
+  outline: none;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 10px 24px -8px rgba(15, 23, 42, 0.42),
+    var(--ae-focus-ring);
 }
 
 .shell-banner {
@@ -577,11 +699,22 @@ body::before {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .recovery-actions button {
+    transition-duration: 1ms !important;
+  }
+}
+
 @media (forced-colors: active) {
   .topbar.unified-topbar,
   .platform-dialog,
   .confirm-dialog,
-  .module-navigation-drawer {
+  .module-navigation-drawer,
+  .recovery-actions button {
     border: 1px solid CanvasText;
+  }
+
+  .recovery-actions button:first-child {
+    outline: 2px solid Highlight;
   }
 }

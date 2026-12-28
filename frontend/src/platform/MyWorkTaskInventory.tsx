@@ -93,7 +93,7 @@ export default function MyWorkTaskInventory({ project, contexts, canReadAllTasks
       <h2 id={headingId}>{canReadAllTasks ? "Annotation tasks" : "Assigned annotation tasks"} <span>{savedTaskCount}</span></h2>
     </header>
     {loading ? <LoadingState label="Loading saved annotation tasks…" /> : null}
-    {error ? <p role="alert">{error} <button type="button" onClick={() => setAttempt((current) => current + 1)}>Retry loading tasks</button></p> : null}
+    {error ? <p role="alert" className="platform-error"><span>{error}</span>{" "}<button type="button" className="platform-text-action" onClick={() => setAttempt((current) => current + 1)}>Retry loading tasks</button></p> : null}
     <div className="paper-task-list">
       {definitions.map((task) => {
         const version = latestVersions.get(task.id);

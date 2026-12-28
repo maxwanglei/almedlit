@@ -317,7 +317,7 @@ describe("AnnotatorWorkspace legacy API Unicode offsets", () => {
     render(<Harness text={text} sentences={[[0, Array.from(text).length]]}
       annotations={[annotation({ text_span: null })]} />);
 
-    const inspector = screen.getByRole("tabpanel", { name: /^annotations\s*1$/ });
+    const inspector = screen.getByRole("tabpanel", { name: /^Annotations\s*1$/ });
     expect(within(inspector).getByRole("button", { name: "Disease: disease" })).toBeTruthy();
   });
 

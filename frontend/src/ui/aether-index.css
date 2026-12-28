@@ -182,16 +182,10 @@
   mix-blend-mode: multiply;
 }
 
-.index-hero-badge {
-  margin-bottom: 20px;
-  padding: 5px 14px;
-  font-size: 13px;
-}
-
 .index-hero h1 {
   margin: 0;
   font-family: var(--ae-font-sans);
-  font-size: clamp(2rem, 4.4vw, 3.1rem);
+  font-size: clamp(2rem, 4.2vw, 3rem);
   font-weight: 600;
   line-height: 1.12;
   letter-spacing: var(--ae-tracking-display);
@@ -202,7 +196,7 @@
 .index-hero-lead {
   margin: 20px 0 0;
   max-width: 660px;
-  font-size: clamp(1rem, 1.4vw, 1.125rem);
+  font-size: 15px;
   line-height: 1.62;
   color: var(--ae-ink-secondary);
 }
@@ -213,24 +207,6 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 12px;
-}
-
-.index-highlights {
-  list-style: none;
-  margin: 28px 0 0;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 10px;
-}
-
-.index-highlight-pill {
-  padding: 5px 12px;
-  font-size: 13px;
-  color: var(--ae-ink-secondary);
-  white-space: normal;
-  text-align: center;
 }
 
 /* ----- Section Headings ------------------------------------------------- */
@@ -244,19 +220,10 @@
   margin: 0 auto 30px;
 }
 
-.index-eyebrow {
-  margin: 0 0 10px;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--ae-accent-ink);
-}
-
 .index-section-header h2 {
   margin: 0;
   font-family: var(--ae-font-sans);
-  font-size: clamp(1.55rem, 3vw, 2.15rem);
+  font-size: clamp(1.5rem, 2.6vw, 2rem);
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: var(--ae-tracking-heading);
@@ -266,7 +233,7 @@
 
 .index-section-lead {
   margin: 12px 0 0;
-  font-size: 1rem;
+  font-size: 15px;
   line-height: 1.6;
   color: var(--ae-ink-secondary);
 }
@@ -299,8 +266,8 @@
 
 .index-loop-brand p {
   margin: 0;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 15px;
+  line-height: 1.55;
   color: var(--ae-ink-secondary);
 }
 
@@ -340,7 +307,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 34px;
+  min-width: 28px;
   height: 28px;
   padding: 0 8px;
   border-radius: var(--ae-radius-full);
@@ -364,17 +331,17 @@
 .index-loop-step h3 {
   margin: 4px 0 0;
   font-family: var(--ae-font-sans);
-  font-size: 1.0625rem;
+  font-size: 1.125rem;
   font-weight: 600;
   line-height: 1.3;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.012em;
   color: var(--ae-ink);
 }
 
 .index-loop-step p {
   margin: 0;
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: 15px;
+  line-height: 1.58;
   color: var(--ae-ink-secondary);
 }
 
@@ -411,17 +378,6 @@
   color: var(--ae-ink-secondary);
 }
 
-.index-cap-meta {
-  display: inline-block;
-  margin-top: 6px;
-  padding-top: 12px;
-  border-top: 1px solid var(--ae-hairline);
-  font-size: 13px;
-  line-height: 1.4;
-  letter-spacing: 0.02em;
-  color: var(--ae-ink-tertiary);
-}
-
 /* ----- Architecture Grid ------------------------------------------------ */
 
 .index-arch-grid {
@@ -440,7 +396,7 @@
 .index-arch-card h3 {
   margin: 4px 0 0;
   font-family: var(--ae-font-sans);
-  font-size: 1.2rem;
+  font-size: 1.125rem;
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: -0.012em;
@@ -450,7 +406,7 @@
 .index-arch-card p {
   margin: 0;
   font-size: 15px;
-  line-height: 1.6;
+  line-height: 1.58;
   color: var(--ae-ink-secondary);
 }
 
@@ -483,9 +439,9 @@
 .index-cta-copy h2 {
   margin: 0;
   font-family: var(--ae-font-sans);
-  font-size: clamp(1.375rem, 2.5vw, 1.8rem);
+  font-size: clamp(1.5rem, 2.6vw, 2rem);
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 1.2;
   letter-spacing: var(--ae-tracking-heading);
   color: var(--ae-ink);
 }
@@ -493,7 +449,7 @@
 .index-cta-copy p {
   margin: 8px 0 0;
   font-size: 15px;
-  line-height: 1.55;
+  line-height: 1.58;
   color: var(--ae-ink-secondary);
 }
 
@@ -530,7 +486,7 @@
 .index-funding-heading h2 {
   margin: 0;
   font-family: var(--ae-font-sans);
-  font-size: 1.15rem;
+  font-size: 1.125rem;
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: -0.012em;
@@ -678,8 +634,7 @@
     text-align: left;
   }
 
-  .index-hero-actions,
-  .index-highlights {
+  .index-hero-actions {
     justify-content: flex-start;
   }
 
@@ -706,10 +661,6 @@
 @media (max-width: 420px) {
   .index-topbar {
     gap: 8px;
-  }
-
-  .index-highlight-pill {
-    font-size: 13px;
   }
 }
 

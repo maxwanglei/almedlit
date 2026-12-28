@@ -159,7 +159,7 @@ export default function ModelScoringPanel({
       }
     >
       {error ? (
-        <p className="form-error" role="alert">
+        <p className="platform-error form-error" role="alert">
           {error}
         </p>
       ) : null}

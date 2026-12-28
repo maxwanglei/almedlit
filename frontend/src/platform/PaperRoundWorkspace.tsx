@@ -441,7 +441,7 @@ export default function PaperRoundWorkspace({ context, contexts, currentUserId, 
   if (fallbackNonPaperClosed || (genericRound && !loading)) return <RoundWorkbench round={context.round} task={context.task_version} currentUserId={currentUserId} canManage={canManage} onClose={onClose} onRefresh={reload} />;
 
   return <div className="paper-round-workspace">
-    {loadError ? <div role="alert" className="platform-error">{loadError}<button type="button" onClick={() => { setLoading(true); void reload(); }}>Retry loading papers</button></div> : null}
+    {loadError ? <div role="alert" className="platform-error"><span>{loadError}</span>{" "}<button type="button" className="platform-text-action" onClick={() => { setLoading(true); void reload(); }}>Retry loading papers</button></div> : null}
     {editorError ? <p role="alert" className="platform-error">{editorError}</p> : null}
     {loading ? <LoadingState label="Loading saved papers and task decisions…" /> : null}
     {!loading && rounds.length > 0 ? <>

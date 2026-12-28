@@ -126,7 +126,6 @@ export default function LoginPage({
         <div className="auth-heading">
           <BrandLogo size="hero" />
           <div>
-            <span className="auth-eyebrow">An active learning platform</span>
             <h1 id="auth-title">AL-MedLit</h1>
             <p>{mode === "register" ? "Create your workspace" : "Sign in to your workspace"}</p>
           </div>

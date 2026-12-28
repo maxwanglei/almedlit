@@ -133,6 +133,7 @@ export default function AddWorkspaceDialog({
         <Button
           label="Create a team"
           variant={mode === "create" ? "primary" : "ghost"}
+          size="sm"
           isDisabled={busy}
           aria-pressed={mode === "create"}
           onClick={() => {
@@ -145,6 +146,7 @@ export default function AddWorkspaceDialog({
         <Button
           label="Join a team"
           variant={mode === "join" ? "primary" : "ghost"}
+          size="sm"
           isDisabled={busy}
           aria-pressed={mode === "join"}
           onClick={() => {
@@ -204,7 +206,6 @@ export default function AddWorkspaceDialog({
 
         {error ? (
           <Banner
-            className="platform-dialog-error"
             status="error"
             title="Workspace action failed"
             description={error}

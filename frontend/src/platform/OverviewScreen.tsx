@@ -403,7 +403,7 @@ export default function OverviewScreen({
             description={!onOpenLearning ? "Your role does not have access to active learning." : "Launch propensity-governed selections, inspect 3-pool holdout budgets, and evaluate honest error certificates."}
             action={onOpenLearning ? { href: `/projects/${projectId}/learning`, label: "Open active learning", onNavigate: onOpenLearning } : undefined} /> : null}
         </div>
-        {effectiveModules.has("data") ? <p><PlatformRouteLink href={`/projects/${projectId}/data?tab=source`} onNavigate={onOpenData}>View source datasets and imports</PlatformRouteLink></p> : null}
+        {effectiveModules.has("data") ? <p className="platform-section-link"><PlatformRouteLink className="platform-text-action" href={`/projects/${projectId}/data?tab=source`} onNavigate={onOpenData}>View source datasets and imports</PlatformRouteLink></p> : null}
       </PlatformSection>
 
       {effectiveModules.has("annotate") && taskCount > 0 ? (
@@ -420,13 +420,13 @@ export default function OverviewScreen({
                     return <tr key={`round-task:${task.id}`}>
                       <td data-label="Task" data-priority="identity"><strong>{task.name}</strong><span>{latestVersion ? `${formatTaskKind(latestVersion.task_kind, latestVersion.annotation_ui?.preset)} · v${latestVersion.version_number}` : "Task setup incomplete"}</span></td>
                       <td data-label="Annotation work">{assignedRounds.length ? `${assignedRounds.length} open ${assignedRounds.length === 1 ? "round" : "rounds"} for you` : data.rounds.some((round) => versions.has(round.task_version_id)) ? "No open round assigned to you" : "No annotation round yet"}</td>
-                      <td data-label="Actions" data-priority="action">{assignedRounds.length ? assignedRounds.map((round) => <p key={round.id}><PlatformRouteLink href={`/my-work/rounds/${round.id}`} onNavigate={() => onContinueAnnotation?.(round.id)}>Continue {task.name} — {round.name}</PlatformRouteLink></p>) : latestVersion && onSetupTask ? <PlatformRouteLink href={`/projects/${projectId}/data?tab=source&taskVersionId=${latestVersion.id}`} onNavigate={() => onSetupTask(latestVersion.id)}>Set up {task.name}</PlatformRouteLink> : null}</td>
+                      <td data-label="Actions" data-priority="action">{assignedRounds.length ? assignedRounds.map((round) => <p key={round.id}><PlatformRouteLink className="platform-text-action" href={`/my-work/rounds/${round.id}`} onNavigate={() => onContinueAnnotation?.(round.id)}>Continue {task.name} — {round.name}</PlatformRouteLink></p>) : latestVersion && onSetupTask ? <PlatformRouteLink className="platform-text-action" href={`/projects/${projectId}/data?tab=source&taskVersionId=${latestVersion.id}`} onNavigate={() => onSetupTask(latestVersion.id)}>Set up {task.name}</PlatformRouteLink> : null}</td>
                     </tr>;
                   })}
                   {projectTasks.map((task) => <tr key={`document-task:${task.id}`}>
                     <td data-label="Task" data-priority="identity"><strong>{task.display_name}</strong><span>{task.annotation_type === "entity" ? "Named entity recognition" : task.annotation_type.replace(/_/g, " ")}</span></td>
                     <td data-label="Annotation work">{!task.enabled ? "Disabled" : documents.length ? `${documents.length} project papers · document editor` : "Import papers to start"}</td>
-                    <td data-label="Actions" data-priority="action">{task.enabled && documents.length && onOpenDocumentTask ? <PlatformRouteLink href={`/my-work?project=${projectId}&view=annotate&task=${task.id}&tool=${task.annotation_type === "evidence_block" ? "evidence" : "legacy"}`} onNavigate={() => onOpenDocumentTask(task)}>Open {task.display_name}</PlatformRouteLink> : null}</td>
+                    <td data-label="Actions" data-priority="action">{task.enabled && documents.length && onOpenDocumentTask ? <PlatformRouteLink className="platform-text-action" href={`/my-work?project=${projectId}&view=annotate&task=${task.id}&tool=${task.annotation_type === "evidence_block" ? "evidence" : "legacy"}`} onNavigate={() => onOpenDocumentTask(task)}>Open {task.display_name}</PlatformRouteLink> : null}</td>
                   </tr>)}
                 </tbody>
               </table>

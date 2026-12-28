@@ -60,7 +60,7 @@
 /* ----- Buttons ---------------------------------------------------------- */
 
 .ae-btn {
-  --ae-btn-h: 44px;
+  --ae-btn-h: var(--ae-control-h, 44px);
   --ae-btn-px: 1.25rem;
   position: relative;
   display: inline-flex;
@@ -70,7 +70,7 @@
   min-height: var(--ae-btn-h);
   padding: 0 var(--ae-btn-px);
   font-family: var(--ae-font-sans);
-  font-size: var(--ae-text-body);
+  font-size: 14px;
   font-weight: 500;
   line-height: 1.2;
   letter-spacing: var(--ae-tracking-body);
@@ -119,23 +119,23 @@
 
 /* Primary with embedded charcoal icon chip */
 .ae-btn--primary {
-  --ae-btn-h: 50px;
-  --ae-btn-px: 1.375rem;
-  padding-right: 6px;
+  --ae-btn-h: var(--ae-control-h, 44px);
+  --ae-btn-px: 1.25rem;
+  padding-right: 5px;
   background: var(--ae-glass-strong);
   color: var(--ae-ink);
 }
 
 .ae-btn--primary.ae-btn--sm {
-  --ae-btn-h: 36px;
-  --ae-btn-px: 0.9rem;
+  --ae-btn-h: var(--ae-control-h-sm, 36px);
+  --ae-btn-px: 0.9375rem;
   padding-right: 4px;
 }
 
 .ae-btn--primary.ae-btn--lg {
-  --ae-btn-h: 54px;
+  --ae-btn-h: var(--ae-control-h-lg, 52px);
   --ae-btn-px: 1.625rem;
-  padding-right: 6px;
+  padding-right: 5px;
 }
 
 .ae-btn-chip {
@@ -143,8 +143,8 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 38px;
-  height: 38px;
+  width: 32px;
+  height: 32px;
   margin-left: 6px;
   border-radius: var(--ae-radius-full);
   background: var(--ae-ink);
@@ -157,6 +157,11 @@
 .ae-btn--sm .ae-btn-chip {
   width: 28px;
   height: 28px;
+}
+
+.ae-btn--lg .ae-btn-chip {
+  width: 40px;
+  height: 40px;
 }
 
 .ae-btn--primary:hover:not(:disabled) .ae-btn-chip,
@@ -248,18 +253,19 @@
 
 /* Sizes */
 .ae-btn--sm {
-  --ae-btn-h: 36px;
+  --ae-btn-h: var(--ae-control-h-sm, 36px);
   --ae-btn-px: 0.9375rem;
   font-size: var(--ae-text-label);
 }
 
 .ae-btn--md {
-  --ae-btn-h: 44px;
+  --ae-btn-h: var(--ae-control-h, 44px);
   --ae-btn-px: 1.25rem;
+  font-size: 14px;
 }
 
 .ae-btn--lg {
-  --ae-btn-h: 52px;
+  --ae-btn-h: var(--ae-control-h-lg, 52px);
   --ae-btn-px: 1.625rem;
   font-size: 1rem;
 }
@@ -333,7 +339,7 @@
   gap: 10px;
   width: 100%;
   min-width: 0;
-  height: 46px;
+  height: var(--ae-control-h, 44px);
   padding: 0 18px;
   overflow: hidden;
   background: var(--ae-glass-strong);
@@ -378,7 +384,7 @@
   outline: none;
   background: transparent;
   font-family: var(--ae-font-sans);
-  font-size: var(--ae-text-body);
+  font-size: 14px;
   line-height: 1.4;
   letter-spacing: var(--ae-tracking-body);
   color: var(--ae-ink);
@@ -431,7 +437,7 @@
   gap: 10px;
   width: 100%;
   min-width: 0;
-  height: 46px;
+  height: var(--ae-control-h, 44px);
   padding: 0 14px 0 18px;
   overflow: hidden;
   background: var(--ae-glass-strong);
@@ -439,7 +445,7 @@
   border-radius: var(--ae-radius-full);
   box-shadow: var(--ae-bevel-inset), var(--ae-shadow-resting);
   font-family: var(--ae-font-sans);
-  font-size: var(--ae-text-body);
+  font-size: 14px;
   font-weight: 500;
   color: var(--ae-ink);
   text-align: left;
@@ -529,6 +535,8 @@
   font-weight: 500;
   color: var(--ae-ink);
   cursor: pointer;
+  transition: background-color var(--ae-dur-fast) var(--ae-ease-out),
+    color var(--ae-dur-fast) var(--ae-ease-out);
 }
 
 .ae-select-option[data-highlighted="true"],
@@ -925,6 +933,7 @@
   .ae-btn-chip,
   .ae-input,
   .ae-select-trigger,
+  .ae-select-option,
   .ae-clickable-card,
   .ae-tab,
   .ae-btn-spinner,

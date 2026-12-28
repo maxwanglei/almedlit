@@ -331,7 +331,7 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
 
   return <><PlatformPageHeader title="Source dataset setup" description={`${projectName} · Import papers, save a source dataset, and choose the next action.`} /><PlatformSection title={version ? "Choose the next action" : "Import PMIDs"}
     description="Import papers once. Use a saved source dataset for annotation, predictions, or training preparation.">
-    <p><PlatformRouteLink href={`/projects/${projectId}/data?tab=source`} onNavigate={() => onNavigate(`/projects/${projectId}/data?tab=source`)}>Back to source datasets</PlatformRouteLink></p>
+    <p className="platform-section-link"><PlatformRouteLink className="platform-text-action" href={`/projects/${projectId}/data?tab=source`} onNavigate={() => onNavigate(`/projects/${projectId}/data?tab=source`)}>Back to source datasets</PlatformRouteLink></p>
     <ol className="platform-page-actions" aria-label="Source setup steps"><li aria-current={!version && !documentIds.length ? "step" : undefined}>1. Import papers</li><li aria-current={!version && documentIds.length ? "step" : undefined}>2. Save dataset</li><li aria-current={version ? "step" : undefined}>3. Choose next action</li></ol>
     {error ? <p role="alert" className="platform-form-warning">{error}</p> : null}
     {message ? <p role="status" aria-label="Source dataset status">{message}</p> : null}
@@ -394,8 +394,8 @@ export default function SourceDatasetSetup({ projectId, projectName, data, curre
         <p>{existingRound ? `Continue your open round: ${existingRound.name}.` : "This starts a blind round for source records not already assigned to this task. Earlier rounds and their work are preserved."}</p>
         <Button label={busy ? "Starting annotation…" : existingRound ? "Continue annotation" : "Start annotating"} variant="primary" isDisabled={busy || !version.item_count || currentUserId === null || Boolean(taskId && !compatibility?.supported) || (!taskId && (!taskName.trim() || labelValues.length < (taskMode === "entities" ? 1 : 2)))} onClick={() => void startAnnotation()} />
       </div> : null}
-      {canInfer ? <p><PlatformRouteLink href={`/projects/${projectId}/inference?datasetVersionId=${version.id}`} onNavigate={() => onNavigate(`/projects/${projectId}/inference?datasetVersionId=${version.id}`)}>Run predictions on this source</PlatformRouteLink></p> : null}
-      {data.projectModules.effective.includes("train") ? <p><PlatformRouteLink href={`/training/data?projectId=${projectId}&flow=prepare&datasetVersionId=${version.id}`} onNavigate={() => onNavigate(`/training/data?projectId=${projectId}&flow=prepare&datasetVersionId=${version.id}`)}>Prepare training data</PlatformRouteLink></p> : null}
+      {canInfer ? <p className="platform-section-link"><PlatformRouteLink className="platform-text-action" href={`/projects/${projectId}/inference?datasetVersionId=${version.id}`} onNavigate={() => onNavigate(`/projects/${projectId}/inference?datasetVersionId=${version.id}`)}>Run predictions on this source</PlatformRouteLink></p> : null}
+      {data.projectModules.effective.includes("train") ? <p className="platform-section-link"><PlatformRouteLink className="platform-text-action" href={`/training/data?projectId=${projectId}&flow=prepare&datasetVersionId=${version.id}`} onNavigate={() => onNavigate(`/training/data?projectId=${projectId}&flow=prepare&datasetVersionId=${version.id}`)}>Prepare training data</PlatformRouteLink></p> : null}
     </>}
   </PlatformSection></>;
 }

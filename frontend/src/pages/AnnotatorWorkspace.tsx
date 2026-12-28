@@ -83,6 +83,13 @@ const INSPECTOR_TABS = [
   "guideline",
 ] as const satisfies readonly InspectorTab[];
 
+const INSPECTOR_TAB_LABELS: Record<InspectorTab, string> = {
+  annotations: "Annotations",
+  relations: "Relations",
+  sentence: "Sentences",
+  guideline: "Guidelines",
+};
+
 function handleTabKey<T extends string>(
   event: ReactKeyboardEvent<HTMLButtonElement>,
   tabs: readonly T[],
@@ -4129,7 +4136,7 @@ export default function AnnotatorWorkspace({
                     )
                   }
                 >
-                  {tab}
+                  {INSPECTOR_TAB_LABELS[tab]}
                   {tab === "annotations" ? <span>{spanAnnotations.length}</span> : null}
                   {tab === "relations" ? <span>{relationAnnotations.length}</span> : null}
                   {tab === "sentence" ? <span>{sentenceLabelAnnotations.length}</span> : null}

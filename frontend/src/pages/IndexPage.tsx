@@ -37,7 +37,6 @@ interface LoopStep {
 interface CapabilityItem {
   title: string;
   description: string;
-  meta: string;
   icon: LucideIcon;
 }
 
@@ -54,37 +53,30 @@ const SECTION_LINKS = [
   { href: "#architecture", label: "Architecture" },
 ] as const;
 
-const HIGHLIGHTS = [
-  "PubMed & local corpora",
-  "Entities, relations & Evidence Blocks",
-  "Immutable provenance",
-  "Self-hostable (MIT)",
-] as const;
-
 const LOOP_STEPS = [
   {
-    number: "01",
+    number: "1",
     title: "Curate & annotate",
     description:
       "Import PubMed PMIDs or local corpora and label documents, entities, relations, sentences, and Evidence Blocks against versioned Markdown guidelines.",
     icon: FileText,
   },
   {
-    number: "02",
+    number: "2",
     title: "Adjudicate & measure IAA",
     description:
       "Coordinate team annotation rounds, compute Cohen's Kappa, Fleiss' Kappa, and span F1 agreement, and resolve disagreements into gold-standard sets.",
     icon: Scale,
   },
   {
-    number: "03",
+    number: "3",
     title: "Train & predict",
     description:
       "Train models locally or on SSH/SLURM clusters, register immutable checkpoints, and run versioned batch predictions with append-only human review.",
     icon: BrainCircuit,
   },
   {
-    number: "04",
+    number: "4",
     title: "Reflect & co-learn",
     description:
       "Turn recurrent corrections and disagreements into structured guideline updates and retraining cycles; the error-guideline foundation is live while automated selection and critique are staged.",
@@ -97,42 +89,36 @@ const CAPABILITIES = [
     title: "Multi-layer biomedical annotation",
     description:
       "Document classification, named entities, directed relations, sentence/passage labels, and target-conditioned Evidence Blocks with PubMed PMID import and schema-driven UI.",
-    meta: "DOC · ENTITY · RELATION · EVIDENCE",
     icon: Highlighter,
   },
   {
     title: "Multi-annotator teams & IAA",
     description:
       "Isolated individual and team workspaces with role-based permissions, structured assignment rounds, inter-annotator agreement metrics, and manager-authorized adjudication.",
-    meta: "ROUNDS · KAPPA · F1 · ADJUDICATION",
     icon: Users,
   },
   {
     title: "Training & model registry",
     description:
       "Dedicated Training and Models workspaces supporting local execution and SSH/SLURM compute backends, versioned training datasets, evaluation splits, and immutable checkpoints.",
-    meta: "LOCAL · SSH/SLURM · CHECKPOINTS",
     icon: BrainCircuit,
   },
   {
     title: "Predictions & human review",
     description:
       "Versioned batch prediction runs linked to saved checkpoints, candidate-window review queues, and append-only human verification records.",
-    meta: "BATCH INFERENCE · CANDIDATE REVIEW",
     icon: ScanSearch,
   },
   {
     title: "Error-guideline & co-learning",
     description:
       "Living Markdown annotation guidelines with version history and correction-derived learning records laying the foundation for disagreement review and annotator calibration.",
-    meta: "GUIDELINES · CO-LEARNING LOOP",
     icon: BookOpenCheck,
   },
   {
     title: "Reproducible provenance",
     description:
       "Every annotation, prediction review, checkpoint, and authenticated export pins its exact corpus snapshot, structure schema, and guideline version for publishable research.",
-    meta: "SNAPSHOTS · LINEAGE · EXPORTS",
     icon: GitBranch,
   },
 ] as const satisfies readonly CapabilityItem[];
@@ -234,9 +220,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
           <div className="index-hero-emblem ae-glass-raised ae-refraction">
             <BrandLogo size="hero" />
           </div>
-          <span className="ae-badge ae-badge--accent index-hero-badge">
-            Active Learning · Biomedical NLP
-          </span>
           <h1 id="index-hero-title">
             Active learning for biomedical NLP, built for humans and models
             to improve together.
@@ -273,13 +256,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
               />
             )}
           </div>
-          <ul className="index-highlights" aria-label="Platform highlights">
-            {HIGHLIGHTS.map((highlight) => (
-              <li key={highlight} className="ae-badge ae-mono index-highlight-pill">
-                {highlight}
-              </li>
-            ))}
-          </ul>
         </section>
 
         <section
@@ -288,7 +264,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
           aria-labelledby="index-loop-title"
         >
           <div className="index-section-header">
-            <p className="index-eyebrow">Bidirectional co-learning</p>
             <h2 id="index-loop-title">Beyond one-way active learning</h2>
             <p className="index-section-lead">
               Traditional active learning improves only the model from human
@@ -302,7 +277,7 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
             <div className="index-loop-brand">
               <BrandLogo size="mark" />
               <p>
-                <strong>AL-MedLit Bidirectional Loop</strong> — human expertise
+                <strong>AL-MedLit Bidirectional Loop</strong>: human expertise
                 and model performance evolve together across biomedical
                 literature.
               </p>
@@ -335,7 +310,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
           aria-labelledby="index-capabilities-title"
         >
           <div className="index-section-header">
-            <p className="index-eyebrow">Platform capabilities</p>
             <h2 id="index-capabilities-title">
               One workspace from raw papers to reproducible models
             </h2>
@@ -359,7 +333,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
                   </span>
                   <h3>{item.title}</h3>
                   <p>{item.description}</p>
-                  <span className="index-cap-meta ae-mono">{item.meta}</span>
                 </article>
               );
             })}
@@ -372,7 +345,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
           aria-labelledby="index-arch-title"
         >
           <div className="index-section-header">
-            <p className="index-eyebrow">Architecture &amp; deployment</p>
             <h2 id="index-arch-title">
               Scaled from a single laptop to a hosted lab
             </h2>
@@ -441,9 +413,6 @@ export default function IndexPage({ onOpenAuth }: IndexPageProps): ReactElement 
             </span>
             <div className="index-funding-heading">
               <h2 id="index-funding-title">Funding acknowledgment</h2>
-              <span className="ae-badge ae-badge--accent ae-mono">
-                NIH / NLM · 1R50LM014942-01
-              </span>
             </div>
           </div>
           <p className="index-funding-body">

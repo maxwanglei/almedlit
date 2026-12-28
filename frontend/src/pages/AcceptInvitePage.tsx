@@ -350,7 +350,6 @@ export default function AcceptInvitePage({
           <div className="auth-heading">
             <BrandLogo size="hero" />
             <div>
-              <span className="auth-eyebrow">An active learning platform</span>
               <h1 id="invite-title">Accept your invite</h1>
             </div>
           </div>

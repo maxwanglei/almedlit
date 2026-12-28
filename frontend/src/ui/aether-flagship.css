@@ -471,7 +471,7 @@
 }
 
 .aw .paper-progress-summary strong {
-  font-family: var(--ae-font-mono);
+  font-family: var(--ae-font-sans);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   color: var(--ae-ink);
@@ -637,6 +637,7 @@
 }
 
 .aw .aw-doc-check {
+  flex: 0 0 34px;
   width: 34px;
   height: 34px;
   border-radius: var(--ae-radius-full);
@@ -668,6 +669,8 @@
 }
 
 .aw .aw-mini-status {
+  flex: 0 0 auto;
+  white-space: nowrap;
   color: var(--ae-ink-secondary);
   font-weight: 500;
 }
@@ -940,6 +943,7 @@
 }
 
 .platform-stats > div,
+.platform-stats > div:nth-child(n),
 .platform-stats > div:not(:nth-child(4n + 1)),
 .platform-stats > div:nth-child(n + 5) {
   padding: 20px 22px;

@@ -100,6 +100,8 @@ export default function WorkspaceSettings({
   onManageWorkspaces: () => void;
 }): React.ReactElement {
   const inviteTokenId = useId();
+  const presetSelectId = useId();
+  const presetHelpId = useId();
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [joinRequests, setJoinRequests] = useState<WorkspaceJoinRequest[]>([]);
   const [governance, setGovernance] = useState<WorkspaceGovernance | null>(null);
@@ -415,9 +417,11 @@ export default function WorkspaceSettings({
               description="Capabilities determine which released modules and infrastructure are available. Individual ownership does not bypass this policy."
             >
               <div className="workspace-capability-settings">
-                <label>
-                  <span>Capability preset</span>
+                <div className="workspace-capability-field">
+                  <label htmlFor={presetSelectId}>Capability preset</label>
                   <NativeSelect
+                    id={presetSelectId}
+                    aria-describedby={presetHelpId}
                     value={preset ?? ""}
                     disabled={loading || busy || capabilities === null}
                     onChange={(event) => setPreset(event.target.value)}
@@ -430,17 +434,17 @@ export default function WorkspaceSettings({
                       </option>
                     ))}
                   </NativeSelect>
-                  <small>
-                    {CAPABILITY_PRESETS.find((item) => item.value === preset)
-                      ?.description ?? "Custom workspace capability policy."}
-                  </small>
-                </label>
+                </div>
                 <Button
                   label={busy ? "Saving…" : "Save capabilities"}
                   variant="primary"
                   isDisabled={loading || busy || capabilities === null || preset === null || preset === capabilities.preset}
                   onClick={() => void saveCapabilities()}
                 />
+                <small id={presetHelpId} className="workspace-capability-hint">
+                  {CAPABILITY_PRESETS.find((item) => item.value === preset)
+                    ?.description ?? "Custom workspace capability policy."}
+                </small>
               </div>
               {capabilities ? (
                 <div
@@ -448,15 +452,21 @@ export default function WorkspaceSettings({
                   aria-label="Effective capabilities"
                 >
                   {capabilities.effective.map((capability) => (
-                    <span key={capability}>
+                    <span
+                      key={capability}
+                      className="workspace-capability-pill"
+                    >
                       {formatStatus(capability)}
                     </span>
                   ))}
                   {Object.entries(capabilities.blocked).map(
                     ([capability, reason]) => (
-                      <span key={capability}>
-                        <span>{formatStatus(capability)} unavailable</span>
-                        <span className="platform-footnote">{reason}</span>
+                      <span
+                        key={capability}
+                        className="workspace-capability-pill workspace-capability-pill--blocked"
+                      >
+                        <strong>{formatStatus(capability)} unavailable</strong>{" "}
+                        <span className="workspace-capability-reason">{reason}</span>
                       </span>
                     ),
                   )}

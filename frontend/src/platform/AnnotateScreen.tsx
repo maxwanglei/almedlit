@@ -85,18 +85,18 @@ export default function AnnotateScreen({
         }
       />
 
-      {error ? <p role="alert">{error}</p> : null}
+      {error ? <p className="platform-error" role="alert">{error}</p> : null}
       {showingTasks && projectTasks.length ? (
         <PlatformSection title="Document tasks" description="Annotation tasks for documents in this project.">
           {projectTasks.map((task) => (
-            <p key={task.id}>
+            <div key={task.id} className="platform-doc-task-row">
               <strong>{task.display_name}</strong>
               {task.enabled && onOpenDocumentTask ? (
                 <button type="button" className="platform-text-action" onClick={() => onOpenDocumentTask(task)}>
                   Open {task.display_name}
                 </button>
-              ) : <span>{task.enabled ? "Annotation access required" : "Disabled"}</span>}
-            </p>
+              ) : <span className="platform-doc-task-status">{task.enabled ? "Annotation access required" : "Disabled"}</span>}
+            </div>
           ))}
         </PlatformSection>
       ) : null}
@@ -204,24 +204,26 @@ export default function AnnotateScreen({
                       </td>
                       <td data-label="Reason">{round.reason ?? "Initial annotation"}</td>
                       <td data-label="Action" data-priority="action">
-                        {canManage && round.status === "draft" ? (
-                          <>
-                            <button type="button" disabled={pendingRound !== null} onClick={() => void recoverRound(round.id, "open")}>
-                              Open draft {round.name}
-                            </button>
-                            <button type="button" disabled={pendingRound !== null} onClick={() => void recoverRound(round.id, "cancelled")}>
-                              Cancel draft {round.name}
-                            </button>
-                          </>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="platform-text-action"
-                          disabled={!canOpen}
-                          onClick={() => onOpenRound(round.id)}
-                        >
-                          {round.status === "open" && assigned ? "Annotate" : "Review"}
-                        </button>
+                        <div className="platform-row-actions">
+                          {canManage && round.status === "draft" ? (
+                            <>
+                              <button type="button" className="platform-text-action" disabled={pendingRound !== null} onClick={() => void recoverRound(round.id, "open")}>
+                                Open draft {round.name}
+                              </button>
+                              <button type="button" className="platform-text-action" disabled={pendingRound !== null} onClick={() => void recoverRound(round.id, "cancelled")}>
+                                Cancel draft {round.name}
+                              </button>
+                            </>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="platform-text-action"
+                            disabled={!canOpen}
+                            onClick={() => onOpenRound(round.id)}
+                          >
+                            {round.status === "open" && assigned ? "Annotate" : "Review"}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                     );

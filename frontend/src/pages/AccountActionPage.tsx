@@ -42,21 +42,18 @@ function formatDate(value: string): string {
 
 function actionCopy(preview: AccountActionPreview): {
   title: string;
-  eyebrow: string;
   instruction: string;
   submit: string;
 } {
   if (preview.purpose === "activation") {
     return {
       title: "Activate your account",
-      eyebrow: "Account activation",
       instruction: "Choose a password to activate your account and sign in.",
       submit: "Activate account",
     };
   }
   return {
     title: "Reset your password",
-    eyebrow: "Account recovery",
     instruction: "Choose a new password. Completing this reset signs out your other sessions.",
     submit: "Reset password",
   };
@@ -183,9 +180,6 @@ export default function AccountActionPage({
           <div className="auth-heading">
             <BrandLogo size="hero" />
             <div>
-              <span className="auth-eyebrow">
-                {copy?.eyebrow ?? "One-time account link"}
-              </span>
               <h1 id="account-action-title">
                 {copy?.title ?? "Checking your link"}
               </h1>

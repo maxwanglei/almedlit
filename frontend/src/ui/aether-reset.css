@@ -41,17 +41,16 @@
   }
 
   :where(b, strong) {
-    font-weight: bolder;
+    font-weight: 600;
   }
 
   :where(code, kbd, samp, pre) {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-      "Liberation Mono", "Courier New", monospace;
+    font-family: var(--ae-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
     font-size: 1em;
   }
 
   :where(small) {
-    font-size: 80%;
+    font-size: var(--ae-text-label, 0.8125rem);
   }
 
   :where(sub, sup) {
